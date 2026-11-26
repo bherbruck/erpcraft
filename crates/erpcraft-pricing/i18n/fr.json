@@ -1,6 +1,6 @@
 {
   "A customer, vendor or item, in one group of its kind at most.": "Un client, un fournisseur ou un article, dans au plus un groupe de son genre.",
-  "A quantity break: the line applies from this quantity on.": "Un seuil de quantité : la ligne s'applique à partir de cette quantité.",
+  "A quantity break: the line applies from this quantity on, in the line's unit.": "Un palier de quantité : la ligne s'applique à partir de cette quantité, dans l'unité de la ligne.",
   "An item, or a group of items.": "Un article, ou un groupe d'articles.",
   "Change percent": "Variation en pourcentage",
   "Empty: everyone on its side.": "Vide : tous ceux de son côté.",
@@ -12,6 +12,7 @@
   "Member": "Membre",
   "Of": "De",
   "Off the price, this list's or one found elsewhere.": "Sur le prix, celui de cette liste ou un prix trouvé ailleurs.",
+  "One of the item's units, such as a box: the price and the quantity break are per it. Empty: the item's stock unit.": "Une des unités de l'article, par exemple une boîte : le prix et le palier de quantité s'entendent par cette unité. Vide : l'unité de stock de l'article.",
   "Price": "Prix",
   "Price group": "Groupe de prix",
   "Price group member": "Membre du groupe de prix",
@@ -33,5 +34,6 @@
   "the % of a price group member does not exist": "le % d'un membre de groupe de prix n'existe pas",
   "the price differs from the price list": "le prix diffère de la liste de prix",
   "the price group does not exist": "le groupe de prix n'existe pas",
-  "the price list is for a % that does not exist": "la liste de prix est pour un % qui n'existe pas"
+  "the price list is for a % that does not exist": "la liste de prix est pour un % qui n'existe pas",
+  "the unit % is not one of the item's units; leave it empty for the stock unit": "l'unité % n'est pas une unité de l'article; laissez vide pour l'unité de stock"
 }

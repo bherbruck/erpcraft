@@ -56,6 +56,11 @@ impl Module for PricingModule {
                 name: "line_company",
                 sql: include_str!("../migrations/0002_line_company.sql"),
             },
+            Migration {
+                version: 3,
+                name: "unit",
+                sql: include_str!("../migrations/0003_unit.sql"),
+            },
         ]
     }
 
@@ -162,9 +167,20 @@ impl Module for PricingModule {
                     FieldType::link("price_group").filter("kind", "item"),
                 ))
                 .field(
+                    FieldMeta::new("uom", "Unit", FieldType::Text)
+                        .unit_of("item_id", "uom")
+                        .help(
+                            "One of the item's units, such as a box: the price and the quantity \
+                         break are per it. Empty: the item's stock unit.",
+                        ),
+                )
+                .field(
                     FieldMeta::new("min_qty", "From quantity", FieldType::Decimal)
                         .quantity()
-                        .help("A quantity break: the line applies from this quantity on."),
+                        .help(
+                            "A quantity break: the line applies from this quantity on, in the \
+                             line's unit.",
+                        ),
                 )
                 .field(
                     FieldMeta::new("unit_price", "Unit price", FieldType::Decimal)
@@ -242,9 +258,9 @@ impl Side {
     }
 }
 
-/// What a line's price is proposed from. Prices are per the item's stock
-/// unit, and `qty` is in it; a line in another unit scales the proposal by
-/// its factor ([`Proposal::per`]).
+/// What a line's price is proposed from: the line's quantity in its own
+/// unit (`uom`, `None` for the stock unit), and how many stock units one of
+/// it is. The proposal is per the line's unit.
 #[derive(Debug, Clone)]
 pub struct Query {
     pub company_id: Uuid,
@@ -253,6 +269,9 @@ pub struct Query {
     pub party_id: Uuid,
     pub item_id: Uuid,
     pub qty: Decimal,
+    pub uom: Option<String>,
+    /// Stock units per one of `uom`; 1 for the stock unit.
+    pub factor: Decimal,
     pub currency: String,
     /// The order's date: lists valid on it count.
     pub date: NaiveDate,
@@ -273,7 +292,7 @@ impl Proposal {
     /// The proposal for a line in a unit of `factor` stock units: the
     /// price per stock unit times the factor, rounded to the six places of
     /// a unit price.
-    pub fn per(mut self, factor: Decimal) -> Self {
+    fn per(mut self, factor: Decimal) -> Self {
         // The last price paid is per stock unit exactly (10 for a box of 3
         // is 3.333...), so that a box comes back at 10, not 9.999999.
         self.unit_price = self
@@ -284,11 +303,33 @@ impl Proposal {
 }
 
 /// The price and discount the lists propose for a line, and on a purchase
-/// without a listed price the last price paid. `None` when nothing says.
+/// without a listed price the last price paid, per the line's unit. `None`
+/// when nothing says.
+///
+/// Of the lists that apply (the party's first, then its group's, then the
+/// company's; within one, the item's lines before its group's), a line for
+/// the line's own unit comes before a stock-unit line: its price is taken
+/// as it stands and its break compared with the line's quantity. A
+/// stock-unit line's break is compared with the quantity in stock units,
+/// and its price is times the unit's factor.
 pub async fn propose(conn: &mut PgConnection, q: &Query) -> Result<Option<Proposal>> {
+    let found = list_price(conn, q).await?;
+    Ok(found.map(|(proposal, per_stock_unit)| {
+        if per_stock_unit {
+            proposal.per(q.factor)
+        } else {
+            proposal
+        }
+    }))
+}
+
+/// [`propose`], and whether its price is per stock unit.
+async fn list_price(conn: &mut PgConnection, q: &Query) -> Result<Option<(Proposal, bool)>> {
     let party = q.side.party();
-    let rows: Vec<(Uuid, Option<Decimal>, Option<Decimal>)> = sqlx::query_as(
-        "SELECT l.id, l.unit_price, l.discount_percent
+    let uom = q.uom.as_deref();
+    let stock_qty = q.qty * q.factor;
+    let rows: Vec<(Uuid, Option<Decimal>, Option<Decimal>, bool)> = sqlx::query_as(
+        "SELECT l.id, l.unit_price, l.discount_percent, l.uom IS NULL
          FROM price_list p
          JOIN price_list_line l ON l.price_list_id = p.id
          WHERE p.company_id = $1 AND p.side = $2 AND p.currency = $3 AND p.active
@@ -301,9 +342,9 @@ pub async fn propose(conn: &mut PgConnection, q: &Query) -> Result<Option<Propos
            AND (l.item_id = $7
                 OR l.item_group_id IN (SELECT group_id FROM price_group_member
                                        WHERE kind = 'item' AND member_id = $7))
-           AND l.min_qty <= $8
+           AND ((l.uom IS NULL AND l.min_qty <= $8) OR (l.uom = $9 AND l.min_qty <= $10))
          ORDER BY CASE WHEN p.scope_type = $5 THEN 0 WHEN p.scope_type IS NOT NULL THEN 1 ELSE 2 END,
-                  l.item_id IS NULL, l.min_qty DESC, p.code",
+                  l.item_id IS NULL, l.uom IS NULL, l.min_qty DESC, p.code",
     )
     .bind(q.company_id)
     .bind(q.side.as_str())
@@ -312,34 +353,47 @@ pub async fn propose(conn: &mut PgConnection, q: &Query) -> Result<Option<Propos
     .bind(party)
     .bind(q.party_id)
     .bind(q.item_id)
+    .bind(stock_qty)
+    .bind(uom)
     .bind(q.qty)
     .fetch_all(&mut *conn)
     .await?;
-    let price = rows.iter().find_map(|r| r.1.map(|p| (r.0, p)));
+    let price = rows.iter().find_map(|r| r.1.map(|p| (r.0, p, r.3)));
     let discount = rows.iter().find_map(|r| r.2.map(|d| (r.0, d)));
-    if let Some((line, price)) = price {
-        return Ok(Some(Proposal {
-            unit_price: Some(price),
-            discount_percent: discount.map(|d| d.1),
-            source: "list",
-            price_list_line_id: Some(line),
-        }));
+    if let Some((line, price, per_stock_unit)) = price {
+        return Ok(Some((
+            Proposal {
+                unit_price: Some(price),
+                discount_percent: discount.map(|d| d.1),
+                source: "list",
+                price_list_line_id: Some(line),
+            },
+            per_stock_unit,
+        )));
     }
     if q.side == Side::Purchase
         && let Some((price, last_discount)) = last_paid(conn, q).await?
     {
-        return Ok(Some(Proposal {
-            unit_price: Some(price),
-            discount_percent: discount.map(|d| d.1).or(last_discount),
-            source: "last_paid",
-            price_list_line_id: discount.map(|d| d.0),
-        }));
+        return Ok(Some((
+            Proposal {
+                unit_price: Some(price),
+                discount_percent: discount.map(|d| d.1).or(last_discount),
+                source: "last_paid",
+                price_list_line_id: discount.map(|d| d.0),
+            },
+            true,
+        )));
     }
-    Ok(discount.map(|(line, d)| Proposal {
-        unit_price: None,
-        discount_percent: Some(d),
-        source: "list",
-        price_list_line_id: Some(line),
+    Ok(discount.map(|(line, d)| {
+        (
+            Proposal {
+                unit_price: None,
+                discount_percent: Some(d),
+                source: "list",
+                price_list_line_id: Some(line),
+            },
+            true,
+        )
     }))
 }
 

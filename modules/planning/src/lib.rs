@@ -41,7 +41,14 @@ impl Module for PlanningModule {
     }
 
     fn depends_on(&self) -> Vec<&'static str> {
-        vec!["stock", "inventory", "sales", "purchasing", "manufacturing"]
+        vec![
+            "stock",
+            "inventory",
+            "sales",
+            "purchasing",
+            "pricing",
+            "manufacturing",
+        ]
     }
 
     fn migrations(&self) -> Vec<Migration> {
@@ -472,8 +479,12 @@ pub struct Suggestion {
     /// The price a purchase order would ask: the rule's, else the last
     /// price paid on an open or closed purchase order of the company.
     /// Absent when there is none, and for a caller who may not read reorder
-    /// rules.
+    /// rules. Per stock unit.
     pub unit_price: Option<Decimal>,
+    /// With `purchase_uom`: the price per that unit, as the vendor's price
+    /// list has it for that unit (or per stock unit times the factor), else
+    /// the rule's or the last price paid times the factor.
+    pub purchase_unit_price: Option<Decimal>,
     /// Why the suggestion cannot be drafted as it stands, such as an item
     /// to be made that has no active bill of materials.
     pub note: Option<String>,
@@ -514,6 +525,7 @@ pub async fn suggestions(
         for s in &mut out {
             s.vendor_id = None;
             s.unit_price = None;
+            s.purchase_unit_price = None;
         }
     }
     Ok(out)
@@ -587,9 +599,50 @@ async fn plan(
         };
         let note = (source == "make" && !has_bill)
             .then(|| "to be made, but the item has no active bill of materials".to_owned());
+        // Bought in another unit: whole units of it, and what that brings
+        // in beyond the need.
+        let unit = rule
+            .filter(|_| source == "buy")
+            .and_then(|r| r.purchase_uom.clone().zip(r.purchase_factor));
+        let (purchase_qty, extra) = match &unit {
+            Some((_, factor)) => {
+                let whole = (qty / factor).ceil();
+                (Some(whole.normalize()), (whole * factor - qty).normalize())
+            }
+            None => (None, Decimal::ZERO),
+        };
+        // The vendor's price list, in the unit it is bought in, when the
+        // rule names no price.
+        let vendor = rule.and_then(|r| r.vendor_id).filter(|_| source == "buy");
+        let listed = match (rule.and_then(|r| r.unit_price), vendor) {
+            (None, Some(vendor)) => {
+                let base = erpcraft_kernel::company::base_currency(&mut *ctx.conn, company).await?;
+                erpcraft_pricing::propose(
+                    &mut *ctx.conn,
+                    &erpcraft_pricing::Query {
+                        company_id: company,
+                        side: erpcraft_pricing::Side::Purchase,
+                        party_id: vendor,
+                        item_id: row.item_id,
+                        qty: purchase_qty.unwrap_or(qty),
+                        uom: unit.as_ref().map(|u| u.0.clone()),
+                        factor: unit.as_ref().map_or(Decimal::ONE, |u| u.1),
+                        currency: base,
+                        date: chrono::Utc::now().date_naive(),
+                    },
+                )
+                .await?
+                .and_then(|p| p.unit_price)
+            }
+            _ => None,
+        };
         // The last price paid: on an order placed, not on a draft.
         let unit_price = match rule.and_then(|r| r.unit_price) {
             Some(price) => Some(price),
+            None if listed.is_some() => listed.map(|p| match &unit {
+                Some((_, factor)) => (p / factor).round_dp(6),
+                None => p,
+            }),
             None if source == "buy" => {
                 sqlx::query_scalar(
                     // Per stock unit, whatever unit it was bought in.
@@ -607,19 +660,13 @@ async fn plan(
             }
             None => None,
         };
-        // Bought in another unit: whole units of it, and what that brings
-        // in beyond the need.
-        let unit = rule
-            .filter(|_| source == "buy")
-            .and_then(|r| r.purchase_uom.clone().zip(r.purchase_factor));
-        let (purchase_qty, extra) = match &unit {
-            Some((_, factor)) => {
-                let whole = (qty / factor).ceil();
-                (Some(whole.normalize()), (whole * factor - qty).normalize())
-            }
-            None => (None, Decimal::ZERO),
-        };
+        let purchase_unit_price = unit.as_ref().and_then(|(_, factor)| {
+            listed
+                .or_else(|| unit_price.map(|p| (p * factor).round_dp(6)))
+                .map(|p| p.normalize())
+        });
         out.push(Suggestion {
+            purchase_unit_price,
             purchase_uom: unit.as_ref().map(|u| u.0.clone()),
             purchase_factor: unit.as_ref().map(|u| u.1.normalize()),
             purchase_qty,
@@ -786,7 +833,8 @@ impl Command for DraftPurchaseOrders {
                             "warehouse_id": s.warehouse_id,
                             "qty": qty,
                             "uom": uom,
-                            "unit_price": s.unit_price.map(|p| (p * factor).round_dp(6).normalize()),
+                            "unit_price": s.purchase_unit_price
+                                .or_else(|| s.unit_price.map(|p| (p * factor).round_dp(6).normalize())),
                         }),
                         _ => json!({
                             "item_id": s.item_id,

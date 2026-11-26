@@ -940,14 +940,14 @@ impl DocumentHandler for PurchaseOrder {
                             side: erpcraft_pricing::Side::Purchase,
                             party_id: body.vendor_id,
                             item_id: item,
-                            // Lists are per stock unit, breaks too.
-                            qty: line.qty * units[index].1,
+                            qty: line.qty,
+                            uom: units[index].0.clone(),
+                            factor: units[index].1,
                             currency: order_currency.clone(),
                             date: doc.doc_date,
                         },
                     )
                     .await?
-                    .map(|p| p.per(units[index].1))
                 }
                 None => None,
             };

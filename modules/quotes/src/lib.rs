@@ -313,6 +313,8 @@ impl DocumentHandler for Quote {
                             party_id: body.customer_id,
                             item_id: item,
                             qty: line.qty,
+                            uom: None,
+                            factor: Decimal::ONE,
                             currency: quote_currency.clone(),
                             date: doc.doc_date,
                         },
