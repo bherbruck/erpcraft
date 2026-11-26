@@ -26,6 +26,7 @@ pub mod expression {
     pub use erpcraft_rules::Expression;
 }
 pub mod input;
+pub mod jobs;
 pub mod maintenance;
 pub mod numbering;
 pub mod outbox;

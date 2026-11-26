@@ -103,6 +103,11 @@ impl Module for KernelModule {
                 name: "delegation_ended",
                 sql: include_str!("../migrations/0013_delegation_ended.sql"),
             },
+            Migration {
+                version: 14,
+                name: "job",
+                sql: include_str!("../migrations/0014_job.sql"),
+            },
         ]
     }
 

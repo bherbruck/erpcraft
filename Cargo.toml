@@ -86,6 +86,10 @@ http-body-util = "0.1"
 # The aws-lc-rs backend is the one the TLS stack already brings in.
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# SFTP for EDI (modules/edi, phase 5): pure Rust, on aws-lc-rs as the TLS
+# stack is, with a server side the tests run in-process.
+russh = { version = "0.65", default-features = false, features = ["aws-lc-rs", "rsa"] }
+russh-sftp = "4"
 rust_decimal = "1"
 # `preserve_order` publishes a struct's properties in the order they are
 # declared, so forms ask in that order. It turns on serde_json's

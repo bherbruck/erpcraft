@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 erpcraft-kernel.workspace = true
+erpcraft-core.workspace = true
 chrono.workspace = true
 hmac.workspace = true
 reqwest.workspace = true

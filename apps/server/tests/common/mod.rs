@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod sftp;
 pub mod upgrade;
 
 use std::str::FromStr;

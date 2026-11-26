@@ -102,7 +102,7 @@ Versions and licences are as crates.io showed them on 18 November 2026.
 
 The tokenizer for both syntaxes is about 500 lines, the X12 envelopes 550 and the EDIFACT ones 250, and this module needs them bounded against hostile input in ways it must control: that decided it.
 
-**For SFTP (phase 5): `russh` 0.65 with `russh-sftp` 3.0**, both Apache-2.0, pure Rust, maintained (releases in November and September 2026), and with a server side that the tests can run in-process. `ssh2` (0.9.7) binds the C library libssh2; `openssh-sftp-client` (0.15, MIT) drives an `ssh` program on the machine. Neither fits a server that should carry no C library and start no process. Not checked: which cryptographic backend `russh` should be built with here; prefer the one the TLS stack already brings in.
+**For SFTP (phase 5, built with `russh` 0.65.4 and `russh-sftp` 4.0.0): `russh` 0.65 with `russh-sftp` 3.0**, both Apache-2.0, pure Rust, maintained (releases in November and September 2026), and with a server side that the tests can run in-process. `ssh2` (0.9.7) binds the C library libssh2; `openssh-sftp-client` (0.15, MIT) drives an `ssh` program on the machine. Neither fits a server that should carry no C library and start no process. Not checked: which cryptographic backend `russh` should be built with here; prefer the one the TLS stack already brings in.
 
 **For AS2 (phase 6): one young crate exists**, `asx-rs` (0.19.0, first published June 2026, one author, MIT OR Apache-2.0, HTTP client on OpenSSL); the crate named `as2` is something else. Evaluate it when the phase starts. The plan assumes building from parts:
 

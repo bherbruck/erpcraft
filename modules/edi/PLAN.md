@@ -211,6 +211,8 @@ Until here every partner is read and written the standard's way. Now what differ
 
 ## Phase 5: SFTP
 
+**Built** (2026-11-26). Where it differs from what follows: the migration is `0007_transport.sql` (0004 to 0006 went to other phases); `russh-sftp` is 4.0, which works over any stream and pairs with `russh` 0.65; `edi_transport.test` is a query (it changes nothing, so nothing is audited); a file for no partner of ours is stored as unroutable and left in the mailbox for its receiver, and one from a partner of another transport is refused and left there too; the kernel gained `Module::jobs()` (with `job_run`) and `Ctx::publish` for `edi.send_failed`; the allow-list moved to `erpcraft_core::net`. Done-when as tested: two erpcraft servers take their own files from one shared SFTP inbox and leave each other's, and the seller's drafts and approves the order and sends its 997 and 855 back through the mailbox by the background jobs alone (`sftp_two_servers_share_a_mailbox_unattended`). A buyer's side that writes 850s does not exist yet, so the second server is another seller, not the buyer.
+
 SFTP comes before AS2 on purpose. Walmart, Target and Amazon require AS2 software on Drummond's certification list, which ours is not, so those partners are reached over SFTP: their own where they offer it, a VAN's mailbox, or a certified gateway that forwards the bytes unchanged. Phase 5 must therefore be complete enough to run a large retailer on: acceptance below includes a mailbox with other parties' files in it.
 
 **Crate**: see README.md, "Crates". Host keys pinned; no agent, no known_hosts file.

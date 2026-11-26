@@ -59,6 +59,9 @@ sqlx.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# The EDI transport tests run an SFTP server in-process.
+russh.workspace = true
+russh-sftp.workspace = true
 http-body-util.workspace = true
 # Checks real command outputs against the schemas the server publishes.
 jsonschema = { version = "0.61", default-features = false }
