@@ -76,6 +76,11 @@ pub trait Module: Send + Sync + 'static {
         vec![]
     }
 
+    /// Work the module does by itself at an interval. See [`crate::jobs`].
+    fn jobs(&self) -> Vec<Arc<dyn crate::jobs::Job>> {
+        vec![]
+    }
+
     /// How callers prove who they are. At most one registered module may
     /// supply this.
     fn authenticator(&self) -> Option<Arc<dyn Authenticator>> {
@@ -1054,11 +1059,12 @@ pub struct Registry {
     reversal_hooks: Vec<Arc<dyn crate::document::ReversalHook>>,
     subscribers: Vec<Arc<dyn Subscriber>>,
     blocker_checks: Vec<Arc<dyn crate::blockers::BlockerCheck>>,
+    jobs: Vec<Arc<dyn crate::jobs::Job>>,
     authenticator: Option<Arc<dyn Authenticator>>,
     catalogues: crate::i18n::Catalogues,
 }
 
-fn is_ident(s: &str) -> bool {
+pub(crate) fn is_ident(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
@@ -1082,6 +1088,7 @@ impl Registry {
             reversal_hooks: vec![],
             subscribers: vec![],
             blocker_checks: vec![],
+            jobs: vec![],
             authenticator: None,
             catalogues: crate::i18n::Catalogues::default(),
         };
@@ -1191,6 +1198,19 @@ impl Registry {
             reg.ledgers.extend(module.ledgers());
             reg.reversal_hooks.extend(module.reversal_hooks());
             reg.blocker_checks.extend(module.blocker_checks());
+            for job in module.jobs() {
+                let job_name = job.name();
+                let well_formed = job_name.split('.').all(is_ident) && !job_name.is_empty();
+                if !well_formed {
+                    return Err(bad(format!(
+                        "job name '{job_name}' is not lowercase and dotted"
+                    )));
+                }
+                if reg.jobs.iter().any(|j| j.name() == job_name) {
+                    return Err(bad(format!("job '{job_name}' is registered twice")));
+                }
+                reg.jobs.push(job);
+            }
             for subscriber in module.subscribers() {
                 let subscriber_name = subscriber.name();
                 if !is_ident(subscriber_name) {
@@ -1581,6 +1601,10 @@ impl Registry {
 
     pub fn reversal_hooks(&self) -> &[Arc<dyn crate::document::ReversalHook>] {
         &self.reversal_hooks
+    }
+
+    pub fn jobs(&self) -> &[Arc<dyn crate::jobs::Job>] {
+        &self.jobs
     }
 
     pub fn blocker_checks(&self) -> &[Arc<dyn crate::blockers::BlockerCheck>] {

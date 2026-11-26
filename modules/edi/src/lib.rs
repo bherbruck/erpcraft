@@ -52,6 +52,7 @@ pub mod shipment;
 pub mod standalone;
 pub mod store;
 pub mod subscriber;
+pub mod transport;
 
 pub use segment::{Delimiters, EdiError, Element, Segment};
 
@@ -131,6 +132,11 @@ impl Module for EdiModule {
                 sql: include_str!("../migrations/0006_guide.sql"),
             },
             Migration {
+                version: 7,
+                name: "transport",
+                sql: include_str!("../migrations/0007_transport.sql"),
+            },
+            Migration {
                 version: 8,
                 name: "phase7",
                 sql: include_str!("../migrations/0008_phase7.sql"),
@@ -177,6 +183,21 @@ impl Module for EdiModule {
             command(remittance::ProposeRemittance),
             command(remittance::DraftRemittance),
             command(remit_out::AdviseRemittance),
+            command(transport::Poll),
+            command(transport::SendPending),
+            command(transport::Test),
+            command(transport::Save {
+                name: "edi_transport.create",
+            }),
+            command(transport::Save {
+                name: "edi_transport.update",
+            }),
+            command(transport::SetSecret),
+            command(transport::Delete),
         ]
+    }
+
+    fn jobs(&self) -> Vec<Arc<dyn erpcraft_kernel::jobs::Job>> {
+        transport::jobs()
     }
 }

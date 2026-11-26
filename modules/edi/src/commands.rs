@@ -59,6 +59,12 @@ pub struct ReceiveInput {
     /// Only a partner of this company may receive it.
     #[schemars(extend("x-field-type" = { "kind": "link", "entity": "company", "key": "id" }))]
     company_id: Option<Uuid>,
+    /// The transport the file came by (edi.poll gives it): only a partner
+    /// that uses this transport may have sent it.
+    #[schemars(extend("x-field-type" = { "kind": "link", "entity": "edi_transport", "key": "id" }))]
+    transport_id: Option<Uuid>,
+    /// The file's name in the transport's mailbox, recorded.
+    remote_name: Option<String>,
 }
 
 pub struct Receive;
@@ -92,7 +98,50 @@ impl Command for Receive {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: ReceiveInput) -> Result<ReceiveOutput> {
         let bytes = bytes_of(input.content, input.content_base64)?;
-        inbound::receive(ctx, bytes, input.company_id).await
+        let Some(transport_id) = input.transport_id else {
+            return inbound::receive(ctx, bytes, input.company_id).await;
+        };
+        // Came by a transport: received for its company, from a partner of
+        // that transport only, and recorded with it.
+        let transport = crate::transport::load(&mut *ctx.conn, transport_id).await?;
+        if input.company_id.is_some_and(|c| c != transport.company_id) {
+            return Err(Error::field(
+                "transport_id",
+                "is a transport of another company",
+            ));
+        }
+        let received = inbound::receive(ctx, bytes, Some(transport.company_id)).await?;
+        if let Some(partner) = received.interchange.partner_id {
+            let carried: Option<Uuid> =
+                sqlx::query_scalar("SELECT transport_id FROM edi_partner WHERE id = $1")
+                    .bind(partner)
+                    .fetch_one(&mut *ctx.conn)
+                    .await?;
+            if carried != Some(transport.id) {
+                return Err(Error::conflict(format!(
+                    "the interchange is from a partner that does not use transport {}: it is \
+                     not taken from this mailbox",
+                    transport.code
+                )));
+            }
+        }
+        let name = input.remote_name.map(|n| {
+            n.chars()
+                .filter(|c| !c.is_control())
+                .take(255)
+                .collect::<String>()
+        });
+        sqlx::query(
+            "UPDATE edi_interchange SET transport = 'sftp', transport_id = $2,
+                 transport_ref = COALESCE(transport_ref, $3)
+             WHERE id = $1 AND transport_id IS NULL",
+        )
+        .bind(received.interchange.id)
+        .bind(transport.id)
+        .bind(name)
+        .execute(&mut *ctx.conn)
+        .await?;
+        Ok(received)
     }
 }
 
@@ -523,24 +572,31 @@ impl Command for MarkSent {
                 "this interchange is {state}: only one ready is marked sent"
             )));
         }
-        sqlx::query("UPDATE edi_interchange SET state = 'sent', sent_at = now() WHERE id = $1")
-            .bind(input.id)
-            .execute(&mut *ctx.conn)
-            .await?;
-        // Acknowledgements are never acknowledged, so nothing is due for
-        // them.
-        sqlx::query(
-            "UPDATE edi_message m SET state = 'sent',
-                 ack_due_at = CASE WHEN m.message IN ('997', '999', 'TA1', 'CONTRL') THEN NULL
-                     ELSE now() + make_interval(hours => p.ack_hours) END
-             FROM edi_partner p
-             WHERE m.interchange_id = $1 AND m.state = 'ready' AND p.id = m.partner_id",
-        )
-        .bind(input.id)
-        .execute(&mut *ctx.conn)
-        .await?;
+        mark_sent(&mut *ctx.conn, input.id).await?;
         inbound::interchange_out(&mut *ctx.conn, input.id).await
     }
+}
+
+/// An interchange ready to send is sent: by hand, or by a transport. Its
+/// messages count as sent from now, and the partner's acknowledgement is
+/// due within the partner's hours.
+pub(crate) async fn mark_sent(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<()> {
+    sqlx::query("UPDATE edi_interchange SET state = 'sent', sent_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    // Acknowledgements are never acknowledged, so nothing is due for them.
+    sqlx::query(
+        "UPDATE edi_message m SET state = 'sent',
+             ack_due_at = CASE WHEN m.message IN ('997', '999', 'TA1', 'CONTRL') THEN NULL
+                 ELSE now() + make_interval(hours => p.ack_hours) END
+         FROM edi_partner p
+         WHERE m.interchange_id = $1 AND m.state = 'ready' AND p.id = m.partner_id",
+    )
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 // ------------------------------------------------------------------- purge

@@ -68,6 +68,7 @@ const CLEAN_EVERY: Duration = Duration::from_secs(3600);
 /// events and cleaning up. Runs until the task is dropped.
 pub async fn background(kernel: Kernel) {
     let mut last_clean: Option<tokio::time::Instant> = None;
+    let mut last_jobs: Option<tokio::time::Instant> = None;
     // Documents written before their type kept a summary get one, a batch
     // per pass, until none remain or a batch makes no progress.
     let mut summaries = Summaries::Missing(None);
@@ -93,6 +94,18 @@ pub async fn background(kernel: Kernel) {
             }
         };
 
+        // Modules' jobs say how often they run; this is how often they
+        // are asked whether they are due.
+        if last_jobs.is_none_or(|at| at.elapsed() >= JOBS_EVERY) {
+            last_jobs = Some(tokio::time::Instant::now());
+            match erpcraft_kernel::jobs::run_due(&kernel).await {
+                Ok(ran) if !ran.ran.is_empty() || !ran.failed.is_empty() => {
+                    tracing::debug!(?ran, "background jobs ran")
+                }
+                Ok(_) => {}
+                Err(error) => tracing::error!(%error, "background jobs could not run"),
+            }
+        }
         if last_clean.is_none_or(|at| at.elapsed() >= CLEAN_EVERY) {
             last_clean = Some(tokio::time::Instant::now());
             match maintenance::clean(&kernel, Retention::default()).await {
@@ -105,6 +118,9 @@ pub async fn background(kernel: Kernel) {
         }
     }
 }
+
+/// How often the background task asks modules' jobs whether they are due.
+const JOBS_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Documents whose summary one background pass works out.
 const SUMMARY_BATCH: i64 = 200;

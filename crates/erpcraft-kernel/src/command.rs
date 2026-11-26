@@ -127,6 +127,26 @@ impl Ctx<'_> {
 }
 
 impl Ctx<'_> {
+    /// Publish an event of the module's own, besides the command's: an
+    /// `edi.send_failed` that a webhook or a subscriber can react to. It is
+    /// written in the command's transaction, so it goes out only if the
+    /// command commits. The topic is `module.event`; the payload says what
+    /// happened, never a secret.
+    pub async fn publish(&mut self, topic: &str, payload: Value) -> Result<()> {
+        if !topic.contains('.') || !topic.split('.').all(crate::registry::is_ident) {
+            return Err(Error::internal(format!(
+                "event topic '{topic}' is not module.event"
+            )));
+        }
+        sqlx::query("INSERT INTO outbox_event (id, topic, payload) VALUES ($1, $2, $3)")
+            .bind(new_id())
+            .bind(topic)
+            .bind(json!({ "event": topic, "user_id": self.actor.user_id, "payload": payload }))
+            .execute(&mut *self.conn)
+            .await?;
+        Ok(())
+    }
+
     /// Declare that this run changed nothing, for example because it
     /// repeated a command that had already taken effect. No outbox event is
     /// published for it, so subscribers see each change once.
