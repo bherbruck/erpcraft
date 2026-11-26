@@ -1509,6 +1509,7 @@ dependencies = [
  "erpcraft-inventory",
  "erpcraft-kernel",
  "erpcraft-manufacturing",
+ "erpcraft-pricing",
  "erpcraft-purchasing",
  "erpcraft-sales",
  "erpcraft-stock",

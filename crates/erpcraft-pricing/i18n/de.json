@@ -1,6 +1,6 @@
 {
   "A customer, vendor or item, in one group of its kind at most.": "Ein Debitor, Kreditor oder Artikel, in höchstens einer Gruppe seiner Art.",
-  "A quantity break: the line applies from this quantity on.": "Eine Mengenstaffel: die Zeile gilt ab dieser Menge.",
+  "A quantity break: the line applies from this quantity on, in the line's unit.": "Eine Mengenstaffel: die Zeile gilt ab dieser Menge, in der Einheit der Zeile.",
   "An item, or a group of items.": "Ein Artikel oder eine Artikelgruppe.",
   "Change percent": "Änderung in Prozent",
   "Empty: everyone on its side.": "Leer: alle auf dieser Seite.",
@@ -12,6 +12,7 @@
   "Member": "Mitglied",
   "Of": "Von",
   "Off the price, this list's or one found elsewhere.": "Vom Preis, dem dieser Liste oder einem anderswo gefundenen.",
+  "One of the item's units, such as a box: the price and the quantity break are per it. Empty: the item's stock unit.": "Eine der Einheiten des Artikels, etwa ein Karton: Preis und Mengenstaffel gelten je Einheit. Leer: die Lagereinheit des Artikels.",
   "Price": "Preis",
   "Price group": "Preisgruppe",
   "Price group member": "Mitglied der Preisgruppe",
@@ -33,5 +34,6 @@
   "the % of a price group member does not exist": "der Datensatz (%) eines Mitglieds der Preisgruppe existiert nicht",
   "the price differs from the price list": "der Preis weicht von der Preisliste ab",
   "the price group does not exist": "die Preisgruppe existiert nicht",
-  "the price list is for a % that does not exist": "die Preisliste gilt für einen Datensatz (%), der nicht existiert"
+  "the price list is for a % that does not exist": "die Preisliste gilt für einen Datensatz (%), der nicht existiert",
+  "the unit % is not one of the item's units; leave it empty for the stock unit": "die Einheit % ist keine Einheit des Artikels; für die Lagereinheit leer lassen"
 }

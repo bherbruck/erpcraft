@@ -11,6 +11,7 @@ chrono.workspace = true
 erpcraft-inventory.workspace = true
 erpcraft-kernel.workspace = true
 erpcraft-manufacturing.workspace = true
+erpcraft-pricing.workspace = true
 erpcraft-purchasing.workspace = true
 erpcraft-sales.workspace = true
 erpcraft-stock.workspace = true

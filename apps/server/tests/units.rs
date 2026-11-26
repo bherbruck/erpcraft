@@ -689,3 +689,143 @@ async fn planning_buys_steel_in_whole_tonnes_and_counts_the_extra() {
     );
     t.stop().await;
 }
+
+/// The price a sales order line in `uom` (`None`: the stock unit) of `qty`
+/// is proposed.
+async fn proposed(s: &Shop, t: &TestApp, item: &str, qty: &str, uom: Option<&str>) -> f64 {
+    let mut line = json!({ "item_id": item, "warehouse_id": s.plant, "qty": qty });
+    if let Some(uom) = uom {
+        line["uom"] = json!(uom);
+    }
+    let (status, draft) = s
+        .draft(
+            t,
+            "sales_order",
+            json!({ "customer_id": s.customer, "lines": [line] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    dec(&draft["body"]["lines"][0]["unit_price"])
+}
+
+#[tokio::test]
+async fn a_line_is_priced_per_its_unit_or_per_stock_unit_times_the_factor() {
+    let t = TestApp::start().await;
+    let s = shop(&t).await;
+    let list = t
+        .create(
+            "price_list",
+            json!({ "company_id": s.c, "code": "BASE", "name": "Base", "side": "sales",
+                    "currency": "USD" }),
+        )
+        .await;
+    let line = |item: &str, uom: Option<&str>, min: &str, price: &str| {
+        json!({ "price_list_id": list, "item_id": item, "uom": uom, "min_qty": min,
+                "unit_price": price })
+    };
+    // Bolts: 0.10 each, from 1000 each 0.08; a box of 100 is 9.00, from 5
+    // boxes 8.50.
+    for (uom, min, price) in [
+        (None, "0", "0.10"),
+        (None, "1000", "0.08"),
+        (Some("box"), "0", "9.00"),
+        (Some("box"), "5", "8.50"),
+    ] {
+        t.create("price_list_line", line(&s.bolt, uom, min, price))
+            .await;
+    }
+    // A unit the item does not have is refused.
+    let (status, body) = t
+        .post(
+            &t.admin,
+            "/api/entities/price_list_line",
+            line(&s.bolt, Some("crate"), "0", "1.00"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // In boxes: the box price, the break counted in boxes.
+    assert_eq!(proposed(&s, &t, &s.bolt, "2", Some("box")).await, 9.0);
+    assert_eq!(proposed(&s, &t, &s.bolt, "6", Some("box")).await, 8.5);
+    // Each: the stock-unit price, its break in stock units.
+    assert_eq!(proposed(&s, &t, &s.bolt, "50", None).await, 0.1);
+    assert_eq!(proposed(&s, &t, &s.bolt, "1200", None).await, 0.08);
+
+    // Without a price for the box: per stock unit times the factor, the
+    // break counted in stock units (12 boxes are 1200 each).
+    let only_each = t
+        .create(
+            "price_list",
+            json!({ "company_id": s.c, "code": "SHOP", "name": "The shop's", "side": "sales",
+                    "currency": "USD", "scope_type": "customer", "scope_id": s.customer }),
+        )
+        .await;
+    for (min, price) in [("0", "0.09"), ("1000", "0.07")] {
+        t.create(
+            "price_list_line",
+            json!({ "price_list_id": only_each, "item_id": s.bolt, "min_qty": min,
+                    "unit_price": price }),
+        )
+        .await;
+    }
+    // The customer's own list comes first, though it prices only each.
+    assert_eq!(proposed(&s, &t, &s.bolt, "2", Some("box")).await, 9.0);
+    assert_eq!(proposed(&s, &t, &s.bolt, "12", Some("box")).await, 7.0);
+    t.stop().await;
+}
+
+#[tokio::test]
+async fn planning_drafts_at_the_vendors_price_for_the_unit_it_is_bought_in() {
+    let t = TestApp::start().await;
+    let s = shop(&t).await;
+    let list = t
+        .create(
+            "price_list",
+            json!({ "company_id": s.c, "code": "MILL", "name": "Mill", "side": "purchase",
+                    "currency": "USD", "scope_type": "vendor", "scope_id": s.vendor }),
+        )
+        .await;
+    // 0.95 a kilogram, but 850 a tonne.
+    for (uom, price) in [(None, "0.95"), (Some("t"), "850")] {
+        t.create(
+            "price_list_line",
+            json!({ "price_list_id": list, "item_id": s.steel, "uom": uom,
+                    "unit_price": price }),
+        )
+        .await;
+    }
+    t.create(
+        "reorder_rule",
+        json!({ "company_id": s.c, "item_id": s.steel, "warehouse_id": s.plant,
+                "min_qty": "1500", "vendor_id": s.vendor, "purchase_uom": "t" }),
+    )
+    .await;
+    let plan = s
+        .ok(&t, "planning.suggestions", json!({ "company_id": s.c }))
+        .await;
+    let steel = plan["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["item_id"] == json!(s.steel))
+        .unwrap()
+        .clone();
+    assert_eq!(dec(&steel["purchase_unit_price"]), 850.0, "{steel}");
+    assert_eq!(dec(&steel["unit_price"]), 0.85, "{steel}");
+    let drafted = s
+        .ok(
+            &t,
+            "planning.draft_purchase_orders",
+            json!({ "company_id": s.c }),
+        )
+        .await;
+    let order = drafted["purchase_order_ids"][0].as_str().unwrap();
+    let (_, po) = t
+        .get(&t.admin, &format!("/api/documents/purchase_order/{order}"))
+        .await;
+    let line = &po["body"]["lines"][0];
+    assert_eq!(line["uom"], "t", "{po}");
+    assert_eq!(dec(&line["qty"]), 2.0);
+    assert_eq!(dec(&line["unit_price"]), 850.0);
+    t.stop().await;
+}
