@@ -1,4 +1,5 @@
 //! Shared types for erpcraft: errors, identifiers, and money rounding.
+pub mod net;
 
 pub use chrono::{DateTime, NaiveDate, Utc};
 pub use rust_decimal::Decimal;

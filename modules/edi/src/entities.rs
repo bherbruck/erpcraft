@@ -29,7 +29,48 @@ pub fn all() -> Vec<EntityMeta> {
         settings(),
         guide(),
         guide_message(),
+        transport(),
     ]
+}
+
+/// A transport is read like any record; it is written with its own
+/// sensitive commands (edi_transport.create and the rest), and its secret
+/// is no field of it.
+fn transport() -> EntityMeta {
+    let text = |name: &str, label: &str| FieldMeta::new(name, label, FieldType::Text).readonly();
+    EntityMeta::new("edi_transport", "EDI transport")
+        .field(FieldMeta::new("company_id", "Company", FieldType::link("company")).readonly())
+        .field(text("code", "Code"))
+        .field(text("name", "Name"))
+        .field(FieldMeta::new("kind", "Kind", FieldType::options(&["manual", "sftp"])).readonly())
+        .field(text("host", "Host"))
+        .field(FieldMeta::new("port", "Port", FieldType::Int).readonly())
+        .field(text("username", "Username"))
+        .field(text("host_key_sha256", "Host key"))
+        .field(text("inbound_dir", "Inbound directory"))
+        .field(text("outbound_dir", "Outbound directory"))
+        .field(text("inbound_pattern", "Inbound files"))
+        .field(text("outbound_name", "Outbound file name"))
+        .field(
+            FieldMeta::new(
+                "after_read",
+                "After reading",
+                FieldType::options(&["delete", "rename", "leave"]),
+            )
+            .readonly(),
+        )
+        .field(FieldMeta::new("poll_minutes", "Poll every (minutes)", FieldType::Int).readonly())
+        .field(FieldMeta::new("run_as_user_id", "Runs as", FieldType::link("user")).readonly())
+        .field(FieldMeta::new("active", "Active", FieldType::Bool).readonly())
+        .field(FieldMeta::new("last_polled_at", "Last polled", FieldType::Timestamp).readonly())
+        .field(FieldMeta::new("last_error", "Last error", FieldType::Text).readonly())
+        .field(created())
+        .order_by(&["code"])
+        .search(&["code", "name", "host"])
+        .display(&["code", "name"])
+        .plural("EDI transports")
+        .company_field("company_id")
+        .read_only()
 }
 
 fn partner() -> EntityMeta {
@@ -196,6 +237,17 @@ fn partner() -> EntityMeta {
                 "The user automation acts as for this partner, with that user's permissions.",
             ),
         )
+        .field(
+            FieldMeta::new(
+                "transport_id",
+                "Transport",
+                FieldType::link("edi_transport"),
+            )
+            .help(
+                "How files travel to and from the partner without a person: a transport of the \
+                 company. Empty: by hand.",
+            ),
+        )
         .field(FieldMeta::new("active", "Active", FieldType::Bool))
         .field(created())
         .order_by(&["code"])
@@ -328,6 +380,17 @@ fn interchange() -> EntityMeta {
         .field(FieldMeta::new("size", "Bytes", FieldType::Int).readonly())
         .field(FieldMeta::new("transport", "Transport", FieldType::Text).readonly())
         .field(FieldMeta::new("transport_ref", "Transport reference", FieldType::Text).readonly())
+        .field(
+            FieldMeta::new(
+                "transport_id",
+                "Transport",
+                FieldType::link("edi_transport"),
+            )
+            .readonly(),
+        )
+        .field(FieldMeta::new("attempts", "Attempts", FieldType::Int).readonly())
+        .field(FieldMeta::new("next_attempt_at", "Next attempt", FieldType::Timestamp).readonly())
+        .field(FieldMeta::new("last_error", "Last error", FieldType::Text).readonly())
         .field(
             FieldMeta::new(
                 "state",

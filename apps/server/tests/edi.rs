@@ -2650,3 +2650,538 @@ async fn an_820_pays_three_invoices_and_its_deduction_reaches_a_person() {
     assert_eq!(findings(&p, "paid_before_invoice").len(), 1, "{p}");
     t.stop().await;
 }
+// ------------------------------------------------------------------ SFTP
+//
+// Phase 5: a partner's mailbox over SFTP, against an SFTP server in this
+// process (tests/common/sftp.rs) on 127.0.0.1, which the transport may
+// reach only with ERPCRAFT_EDI_ALLOW_PRIVATE=1. The refusal without it is
+// tested in edi_sftp_private.rs, a process of its own.
+
+use common::sftp::{CLIENT_KEY, SftpServer};
+
+const PASSWORD_OF_THE_MAILBOX: &str = "s3cret-pass-for-the-van";
+
+fn allow_private() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: set once, before any transport connects, to the one value
+    // every test of this file wants; nothing else reads it.
+    ONCE.call_once(|| unsafe { std::env::set_var("ERPCRAFT_EDI_ALLOW_PRIVATE", "1") });
+}
+
+async fn admin_id(t: &TestApp) -> String {
+    sqlx::query_scalar("SELECT id::text FROM app_user WHERE email = $1")
+        .bind(common::ADMIN_EMAIL)
+        .fetch_one(&t.pool)
+        .await
+        .unwrap()
+}
+
+/// A transport to the server's mailbox for the fixture's partner: files in
+/// `in`, out to `out`, ours by `*.x12`, run as the administrator.
+async fn mailbox(t: &TestApp, f: &Fixture, server: &SftpServer, extra: Value) -> String {
+    allow_private();
+    let mut input = json!({
+        "company_id": f.c.id, "code": "VAN", "name": "VAN mailbox", "kind": "sftp",
+        "host": "127.0.0.1", "port": server.port, "username": "owi",
+        "host_key_sha256": server.fingerprint, "inbound_dir": "in", "outbound_dir": "out",
+        "inbound_pattern": "*.x12", "run_as_user_id": admin_id(t).await,
+        "secret": PASSWORD_OF_THE_MAILBOX, "auth_method": "password",
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        input[key] = value.clone();
+    }
+    let transport = run(t, "edi_transport.create", input).await;
+    assert_eq!(transport["has_secret"], true, "{transport}");
+    assert!(transport.get("secret").is_none());
+    let (status, body) = t
+        .patch(
+            &t.admin,
+            &format!("/api/entities/edi_partner/{}", f.partner),
+            json!({ "transport_id": transport["id"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    transport["id"].as_str().unwrap().to_owned()
+}
+
+async fn poll(t: &TestApp, transport: &str) -> Value {
+    run(t, "edi.poll", json!({ "id": transport })).await
+}
+
+async fn send(t: &TestApp, transport: &str) -> Value {
+    run(t, "edi.send_pending", json!({ "id": transport })).await
+}
+
+fn outcomes(polled: &Value) -> Vec<(String, String)> {
+    polled["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["name"].as_str().unwrap().to_owned(),
+                f["outcome"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn sftp_a_mailbox_is_emptied_and_answered() {
+    let t = TestApp::start().await;
+    let f = setup(&t).await;
+    let server = SftpServer::start("owi", PASSWORD_OF_THE_MAILBOX).await;
+    let transport = mailbox(&t, &f, &server, json!({})).await;
+    server.put("in/PO_417.x12", PO850.as_bytes());
+    // Two interchanges in one file: each received on its own.
+    let two = format!("{}\n{}", renumbered(PO850, 418), renumbered(PO850, 419));
+    server.put("in/PO_418_419.x12", two.as_bytes());
+
+    let polled = poll(&t, &transport).await;
+    assert_eq!(polled["error"], Value::Null, "{polled}");
+    assert_eq!(
+        outcomes(&polled),
+        [
+            ("PO_417.x12".to_owned(), "received".to_owned()),
+            ("PO_418_419.x12".to_owned(), "received".to_owned())
+        ],
+        "{polled}"
+    );
+    assert_eq!(
+        polled["files"][1]["interchanges"].as_array().unwrap().len(),
+        2
+    );
+    assert!(server.names("in").is_empty(), "stored, then deleted");
+    let (transport_kind, name): (String, String) = sqlx::query_as(
+        "SELECT transport, transport_ref FROM edi_interchange
+         WHERE direction = 'in' AND control = '000000417'",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (transport_kind.as_str(), name.as_str()),
+        ("sftp", "PO_417.x12")
+    );
+    assert_eq!(
+        t.count("SELECT count(*) FROM edi_message WHERE direction = 'in' AND state = 'proposed'")
+            .await,
+        3,
+        "three interchanges, three orders proposed (drafting asks edi_order.duplicate)"
+    );
+
+    // The 997s go back: written under a temporary name, renamed, sent.
+    let sent = send(&t, &transport).await;
+    let files = sent["sent"].as_array().unwrap();
+    assert_eq!(files.len(), 3, "{sent}");
+    assert!(files.iter().all(|f| f["outcome"] == "sent"), "{sent}");
+    let out = server.names("out");
+    assert_eq!(out.len(), 3, "{out:?}");
+    assert!(
+        out.iter()
+            .all(|n| n.starts_with("NM_") && n.ends_with(".edi")),
+        "{out:?}"
+    );
+    let first = String::from_utf8(server.get(&format!("out/{}", out[0])).unwrap()).unwrap();
+    assert!(
+        first.starts_with("ISA*") && first.contains("*997*") || first.contains("ST*997"),
+        "{first}"
+    );
+    assert!(
+        server
+            .disk
+            .lock()
+            .unwrap()
+            .changes
+            .iter()
+            .any(|c| c.starts_with("rename out/.NM_")),
+        "written under a temporary name"
+    );
+    assert_eq!(
+        t.count(
+            "SELECT count(*) FROM edi_interchange WHERE direction = 'out' AND state = 'sent'
+                 AND transport = 'sftp'"
+        )
+        .await,
+        3
+    );
+    // Nothing more to fetch or send.
+    assert!(outcomes(&poll(&t, &transport).await).is_empty());
+    assert!(
+        send(&t, &transport).await["sent"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    t.stop().await;
+}
+
+#[tokio::test]
+async fn sftp_the_host_key_is_pinned_and_secrets_stay_out_of_the_log() {
+    let t = TestApp::start().await;
+    let f = setup(&t).await;
+    let server = SftpServer::start("owi", PASSWORD_OF_THE_MAILBOX).await;
+    let other_key = format!("SHA256:{}", "A".repeat(43));
+    let transport = mailbox(&t, &f, &server, json!({ "host_key_sha256": other_key })).await;
+    server.put("in/PO_417.x12", PO850.as_bytes());
+
+    let tested = run(&t, "edi_transport.test", json!({ "id": transport })).await;
+    assert_eq!(tested["ok"], false);
+    let error = tested["error"].as_str().unwrap();
+    assert!(error.contains("not the one pinned"), "{error}");
+    assert!(
+        error.contains(&server.fingerprint),
+        "says which key it showed: {error}"
+    );
+    let polled = poll(&t, &transport).await;
+    assert!(
+        polled["error"]
+            .as_str()
+            .unwrap()
+            .contains("not the one pinned")
+    );
+    assert_eq!(server.names("in"), ["PO_417.x12"], "nothing was read");
+    let (last,): (Option<String>,) =
+        sqlx::query_as("SELECT last_error FROM edi_transport WHERE id = $1::uuid")
+            .bind(&transport)
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert!(last.unwrap().contains("not the one pinned"));
+
+    // The right key; then a private key instead of the password.
+    run(
+        &t,
+        "edi_transport.update",
+        json!({ "id": transport, "host_key_sha256": server.fingerprint }),
+    )
+    .await;
+    assert_eq!(
+        run(&t, "edi_transport.test", json!({ "id": transport })).await["ok"],
+        true
+    );
+    run(
+        &t,
+        "edi_transport.set_secret",
+        json!({ "id": transport, "kind": "private_key", "secret": CLIENT_KEY }),
+    )
+    .await;
+    let tested = run(&t, "edi_transport.test", json!({ "id": transport })).await;
+    assert_eq!(tested["ok"], true, "{tested}");
+    assert_eq!(tested["inbound_matching"], 1);
+    // A wrong password is a refusal that says so.
+    run(
+        &t,
+        "edi_transport.set_secret",
+        json!({ "id": transport, "kind": "password", "secret": "not it" }),
+    )
+    .await;
+    let tested = run(&t, "edi_transport.test", json!({ "id": transport })).await;
+    assert!(
+        tested["error"]
+            .as_str()
+            .unwrap()
+            .contains("refused the credentials"),
+        "{tested}"
+    );
+
+    // No secret anywhere a reader reaches.
+    for (sql, what) in [
+        (
+            "SELECT coalesce(string_agg(coalesce(input::text, '') || coalesce(error_message, ''), ' '), '') FROM audit_log",
+            "audit log",
+        ),
+        (
+            "SELECT coalesce(string_agg(payload::text, ' '), '') FROM outbox_event",
+            "outbox",
+        ),
+    ] {
+        let text: String = sqlx::query_scalar(sql).fetch_one(&t.pool).await.unwrap();
+        for secret in [PASSWORD_OF_THE_MAILBOX, "OPENSSH PRIVATE KEY", "not it"] {
+            assert!(!text.contains(secret), "{secret} is in the {what}");
+        }
+    }
+    let (status, listed) = t
+        .get(
+            &t.admin,
+            &format!("/api/entities/edi_transport/{transport}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert!(!listed.to_string().contains("not it"));
+    // Moving it elsewhere forgets the secret.
+    let moved = run(
+        &t,
+        "edi_transport.update",
+        json!({ "id": transport, "username": "someone-else" }),
+    )
+    .await;
+    assert_eq!(moved["has_secret"], false, "{moved}");
+    t.stop().await;
+}
+
+#[tokio::test]
+async fn sftp_files_for_others_and_large_files_stay_in_the_mailbox() {
+    let t = TestApp::start().await;
+    let f = setup(&t).await;
+    let server = SftpServer::start("owi", PASSWORD_OF_THE_MAILBOX).await;
+    let transport = mailbox(&t, &f, &server, json!({})).await;
+    // For another receiver on the same VAN mailbox, and a file not ours by
+    // its name.
+    let theirs = renumbered(PO850, 420).replace("*ZZ*CEDARHOLLOW    *", "*ZZ*SOMEONEELSE    *");
+    server.put("in/PO_420.x12", theirs.as_bytes());
+    server.put("in/README.txt", b"not an interchange");
+    // Larger than it says: the server states 100 bytes, sends 5 MiB.
+    let big = format!("{}{}", renumbered(PO850, 421), " ".repeat(5 * 1024 * 1024));
+    server.put("in/BIG.x12", big.as_bytes());
+    server.state_size("in/BIG.x12", 100);
+    // Larger by its stated size: not even read.
+    server.put("in/HUGE.x12", &vec![b'x'; 4 * 1024 * 1024 + 1]);
+
+    let polled = poll(&t, &transport).await;
+    let got = outcomes(&polled);
+    assert_eq!(
+        got,
+        [
+            ("BIG.x12".to_owned(), "too_large".to_owned()),
+            ("HUGE.x12".to_owned(), "too_large".to_owned()),
+            ("PO_420.x12".to_owned(), "not_ours".to_owned()),
+        ],
+        "{polled}"
+    );
+    let mut left = server.names("in");
+    left.sort();
+    assert_eq!(left, ["BIG.x12", "HUGE.x12", "PO_420.x12", "README.txt"]);
+    assert_eq!(
+        t.count(
+            "SELECT count(*) FROM edi_interchange WHERE direction = 'in' AND state = 'unroutable'"
+        )
+        .await,
+        1,
+        "the other receiver's file is kept as unroutable, the text file not at all"
+    );
+    assert_eq!(
+        t.count("SELECT count(*) FROM edi_interchange WHERE control = '000000421'")
+            .await,
+        0
+    );
+    t.stop().await;
+}
+
+#[tokio::test]
+async fn sftp_a_crash_between_store_and_delete_delivers_once() {
+    let t = TestApp::start().await;
+    let f = setup(&t).await;
+    let server = SftpServer::start("owi", PASSWORD_OF_THE_MAILBOX).await;
+    let transport = mailbox(&t, &f, &server, json!({ "after_read": "rename" })).await;
+    server.put("in/PO_417.x12", PO850.as_bytes());
+    // Stored by a poll that then stopped before the file was renamed.
+    let (status, body) = t
+        .command(
+            &t.admin,
+            "edi.receive",
+            json!({ "content": PO850, "transport_id": transport, "remote_name": "PO_417.x12" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let polled = poll(&t, &transport).await;
+    assert_eq!(
+        outcomes(&polled),
+        [("PO_417.x12".to_owned(), "repeat".to_owned())]
+    );
+    assert_eq!(
+        server.names("in"),
+        ["PO_417.x12.processed"],
+        "renamed, as the transport says"
+    );
+    assert_eq!(
+        t.count("SELECT count(*) FROM edi_interchange WHERE direction = 'in'")
+            .await,
+        1
+    );
+    assert_eq!(
+        t.count("SELECT count(*) FROM edi_message WHERE direction = 'in'")
+            .await,
+        1
+    );
+    // A renamed file is not read again.
+    assert!(outcomes(&poll(&t, &transport).await).is_empty());
+    t.stop().await;
+}
+
+#[tokio::test]
+async fn sftp_a_send_that_fails_is_retried_then_given_up() {
+    let t = TestApp::start().await;
+    let f = setup(&t).await;
+    let server = SftpServer::start("owi", PASSWORD_OF_THE_MAILBOX).await;
+    let transport = mailbox(&t, &f, &server, json!({})).await;
+    received(&t, PO850).await; // its 997 is ready to send
+    server.refuse_writes(true);
+
+    let sent = send(&t, &transport).await;
+    let file = &sent["sent"][0];
+    assert_eq!(file["outcome"], "retry", "{sent}");
+    assert_eq!(file["attempts"], 1);
+    let wait: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM next_attempt_at - now())::float8 FROM edi_interchange
+         WHERE direction = 'out'",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert!((50.0..=61.0).contains(&wait), "a minute: {wait}");
+    // Not due yet: nothing is tried.
+    assert!(
+        send(&t, &transport).await["sent"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query("UPDATE edi_interchange SET next_attempt_at = now() WHERE direction = 'out'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let sent = send(&t, &transport).await;
+    assert_eq!(sent["sent"][0]["attempts"], 2);
+    let wait: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM next_attempt_at - now())::float8 FROM edi_interchange
+         WHERE direction = 'out'",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert!((110.0..=121.0).contains(&wait), "then two: {wait}");
+
+    // A day of failing: failed, and said.
+    sqlx::query(
+        "UPDATE edi_interchange SET next_attempt_at = now(), created_at = now() - interval '25 hours'
+         WHERE direction = 'out'",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    let sent = send(&t, &transport).await;
+    assert_eq!(sent["sent"][0]["outcome"], "failed", "{sent}");
+    let (state, error): (String, Option<String>) =
+        sqlx::query_as("SELECT state, error FROM edi_interchange WHERE direction = 'out'")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "failed");
+    assert!(error.unwrap().contains("SFTP"));
+    let event: Value =
+        sqlx::query_scalar("SELECT payload FROM outbox_event WHERE topic = 'edi.send_failed'")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert_eq!(event["payload"]["attempts"], 3, "{event}");
+    server.refuse_writes(false);
+    assert!(
+        send(&t, &transport).await["sent"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(server.names("out").is_empty());
+    t.stop().await;
+}
+
+/// Done when: two erpcraft servers trade through one SFTP mailbox,
+/// unattended. Both companies take their files from the same inbound
+/// directory of a VAN mailbox; each takes only its own and leaves the
+/// other's. The seller's server drafts and approves the order by itself
+/// and its 997 and 855 go back through the mailbox, by the background
+/// jobs alone.
+#[tokio::test]
+async fn sftp_two_servers_share_a_mailbox_unattended() {
+    let a = TestApp::start().await;
+    let b = TestApp::start().await;
+    let fa = setup(&a).await;
+    let fb = setup(&b).await;
+    answering(&a, &fa).await;
+    let server = SftpServer::start("owi", PASSWORD_OF_THE_MAILBOX).await;
+    let ta = mailbox(&a, &fa, &server, json!({ "outbound_dir": "out_a" })).await;
+    let tb = mailbox(&b, &fb, &server, json!({ "outbound_dir": "out_b" })).await;
+    // B is another seller the same buyer trades with.
+    sqlx::query("UPDATE edi_partner SET our_id = 'OTHERSELLER'")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    // A trusts the partner's orders to draft and approve by themselves.
+    a.create(
+        "edi_item_xref",
+        json!({ "company_id": fa.c.id, "partner_id": fa.partner, "item_id": fa.knife,
+                "kind": "seller_item", "value": "CH-3310" }),
+    )
+    .await;
+    for point in ["edi.auto_draft", "edi.auto_approve"] {
+        let (status, body) = a
+            .post(
+                &a.admin,
+                "/api/entities/policy_rule",
+                json!({ "company_id": fa.c.id, "point": point, "effect": "allow",
+                        "condition": "facts.partner_code == 'NM'" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    server.put("in/TO_A.x12", PO850.as_bytes());
+    let to_b = renumbered(PO850, 500).replace("*ZZ*CEDARHOLLOW    *", "*ZZ*OTHERSELLER    *");
+    server.put("in/TO_B.x12", to_b.as_bytes());
+
+    // What each server's background task does on its own.
+    let background = |t: &TestApp| {
+        let kernel = t.kernel.clone();
+        async move {
+            erpcraft_kernel::jobs::run_due(&kernel).await.unwrap();
+            erpcraft_kernel::outbox::deliver_batch(&kernel, 100)
+                .await
+                .unwrap();
+        }
+    };
+    background(&a).await;
+    assert_eq!(
+        server.names("in"),
+        ["TO_B.x12"],
+        "A took its own and left B's"
+    );
+    background(&b).await;
+    assert!(server.names("in").is_empty(), "B took its own");
+
+    // A's order drafted and approved itself; its 855 waits for the next
+    // send, which is due again a minute after the last.
+    let (state, order): (String, String) = sqlx::query_as(
+        "SELECT m.state, d.status FROM edi_message m JOIN document d ON d.id = m.document_id
+         WHERE m.direction = 'in' AND m.message = '850'",
+    )
+    .fetch_one(&a.pool)
+    .await
+    .unwrap();
+    assert_eq!((state.as_str(), order.as_str()), ("drafted", "open"));
+    sqlx::query("UPDATE job_run SET last_started_at = now() - interval '2 minutes'")
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    background(&a).await;
+    let out_a = server.names("out_a");
+    let bodies: Vec<String> = out_a
+        .iter()
+        .map(|n| String::from_utf8(server.get(&format!("out_a/{n}")).unwrap()).unwrap())
+        .collect();
+    assert!(bodies.iter().any(|b| b.contains("ST*997*")), "{out_a:?}");
+    assert!(bodies.iter().any(|b| b.contains("ST*855*")), "{out_a:?}");
+    assert!(server.names("out_b").iter().all(|n| n.starts_with("NM_")));
+    assert_eq!(
+        b.count("SELECT count(*) FROM edi_interchange WHERE direction = 'in' AND state = 'read'")
+            .await,
+        1
+    );
+    let (ran,): (i64,) = sqlx::query_as("SELECT runs FROM job_run WHERE name = 'edi.poll'")
+        .fetch_one(&a.pool)
+        .await
+        .unwrap();
+    assert!(ran >= 2);
+    let _ = (ta, tb);
+    a.stop().await;
+    b.stop().await;
+}
