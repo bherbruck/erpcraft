@@ -215,7 +215,7 @@ interface Shot {
   /** Signs in with this token instead of the administrator's. */
   token?: string;
   /** The language of the UI's own words (English when left out). */
-  language?: "en" | "de";
+  language?: "en" | "de" | "fr";
 }
 
 async function pick(browser: Browser, selector: string, search: string): Promise<void> {
@@ -693,6 +693,12 @@ const shots: Shot[] = [
       `${base}/d/sales_order/${await byMemo("sales_order", "Demo: order with a discount and freight (draft)")}`,
   },
   { name: "70-german-sales-orders", language: "de", path: `${base}/d/sales_order` },
+  {
+    name: "71-french-sales-order",
+    language: "fr",
+    path: async () =>
+      `${base}/d/sales_order/${await byMemo("sales_order", "Demo: order with a discount and freight (draft)")}`,
+  },
   { name: "66-lots-on-hand", path: `${base}/r/stock.lots` },
   {
     name: "67-lot-trace",

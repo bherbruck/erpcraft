@@ -4,11 +4,11 @@
 /** Any JSON value. Used where a command's schema leaves a value open. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
-export type EntityName = "account" | "account_rule" | "asset" | "asset_class" | "asset_settings" | "bank_account_number" | "bank_csv_mapping" | "bom" | "bom_activity" | "bom_line" | "bom_operation" | "budget" | "budget_line" | "charge" | "company" | "consolidation_group" | "consolidation_member" | "cost_activity" | "cost_activity_rate" | "currency" | "customer" | "cycle_count_rule" | "dimension" | "dimension_rule" | "dimension_set" | "dimension_value" | "dunning_history" | "dunning_hold" | "dunning_level" | "edi_interchange" | "edi_item_xref" | "edi_location_xref" | "edi_message" | "edi_partner" | "edi_settings" | "edi_uom_xref" | "einvoice_import" | "exchange_rate" | "fiscal_period" | "gl_entry" | "intercompany_document" | "intercompany_party" | "intercompany_rule" | "item" | "item_abc" | "item_uom" | "party_bank_account" | "payment_hold" | "payment_plan" | "payment_terms" | "payment_terms_instalment" | "payment_terms_step" | "policy_rule" | "price_group" | "price_group_member" | "price_list" | "price_list_line" | "print_template" | "purchasing_settings" | "recurring_invoice" | "recurring_invoice_line" | "reorder_rule" | "role" | "sales_settings" | "site" | "sso_provider" | "stock_entry" | "stock_lot" | "tax_area" | "tax_code" | "tax_code_component" | "tax_exemption" | "tax_registration" | "tax_rule" | "tax_settings" | "user" | "vendor" | "warehouse" | "webhook" | "work_center";
+export type EntityName = "account" | "account_rule" | "asset" | "asset_class" | "asset_settings" | "bank_account_number" | "bank_csv_mapping" | "bom" | "bom_activity" | "bom_line" | "bom_operation" | "budget" | "budget_line" | "charge" | "company" | "consolidation_group" | "consolidation_member" | "cost_activity" | "cost_activity_rate" | "currency" | "customer" | "cycle_count_rule" | "dimension" | "dimension_rule" | "dimension_set" | "dimension_value" | "dunning_history" | "dunning_hold" | "dunning_level" | "edi_interchange" | "edi_item_xref" | "edi_location_xref" | "edi_message" | "edi_partner" | "edi_settings" | "edi_uom_xref" | "einvoice_import" | "exchange_rate" | "fiscal_period" | "gl_entry" | "intercompany_document" | "intercompany_party" | "intercompany_rule" | "item" | "item_abc" | "item_costing" | "item_standard" | "item_uom" | "party_bank_account" | "payment_hold" | "payment_plan" | "payment_terms" | "payment_terms_instalment" | "payment_terms_step" | "policy_rule" | "price_group" | "price_group_member" | "price_list" | "price_list_line" | "print_template" | "purchasing_settings" | "recurring_invoice" | "recurring_invoice_line" | "reorder_rule" | "role" | "sales_settings" | "site" | "sso_provider" | "stock_costing" | "stock_entry" | "stock_lot" | "tax_area" | "tax_code" | "tax_code_component" | "tax_exemption" | "tax_registration" | "tax_rule" | "tax_settings" | "user" | "vendor" | "warehouse" | "webhook" | "work_center";
 
-export type DocTypeName = "asset_disposal" | "bank_statement" | "customer_statement" | "depreciation_run" | "dunning_letter" | "dunning_run" | "fx_revaluation" | "journal_entry" | "payment" | "payment_run" | "production_order" | "purchase_order" | "purchase_receipt" | "purchase_return" | "sales_credit" | "sales_credit_note" | "sales_delivery" | "sales_invoice" | "sales_order" | "sales_quote" | "sales_return" | "stock_adjustment" | "stock_count" | "stock_transfer" | "stock_transfer_receipt" | "vendor_credit" | "vendor_credit_note" | "vendor_invoice" | "year_end_close";
+export type DocTypeName = "asset_disposal" | "bank_statement" | "cost_version" | "customer_statement" | "depreciation_run" | "dunning_letter" | "dunning_run" | "fx_revaluation" | "journal_entry" | "payment" | "payment_run" | "production_order" | "purchase_order" | "purchase_receipt" | "purchase_return" | "sales_credit" | "sales_credit_note" | "sales_delivery" | "sales_invoice" | "sales_order" | "sales_quote" | "sales_return" | "stock_adjustment" | "stock_count" | "stock_transfer" | "stock_transfer_receipt" | "vendor_credit" | "vendor_credit_note" | "vendor_invoice" | "year_end_close";
 
-export type ModuleName = "accounting" | "assets" | "auth" | "banking" | "budgets" | "collections" | "edi" | "einvoice" | "gl" | "intercompany" | "inventory" | "kernel" | "mail" | "manufacturing" | "open_items" | "party" | "payment_runs" | "payments" | "planning" | "pricing" | "printing" | "purchasing" | "quotes" | "recurring" | "sales" | "setup" | "stock" | "tax" | "webhooks";
+export type ModuleName = "accounting" | "assets" | "auth" | "banking" | "budgets" | "collections" | "costing" | "edi" | "einvoice" | "gl" | "intercompany" | "inventory" | "kernel" | "mail" | "manufacturing" | "open_items" | "party" | "payment_runs" | "payments" | "planning" | "pricing" | "printing" | "purchasing" | "quotes" | "recurring" | "sales" | "setup" | "stock" | "tax" | "webhooks";
 
 /**
  * Approve a pending request. Its requester never can. When as many distinct people as the rule asks have approved, the command runs, once, as the person who asked, with exactly the input they gave, and its result is kept on the request. If what it was about has changed since it was asked for, it does not run and the request is stale.
@@ -451,6 +451,28 @@ export type ConsolidationReportInput = {
   }>;
   /** Last day of the period, and the day of the balance sheet. */
   to: string;
+};
+
+/**
+ * Activate a cost version: its lines become the items' standard costs in the company, items marked switch_to_standard move to standard cost, and the stock on hand of every item kept at standard is revalued to its new standard, level by level, in one posting on the activation date: the inventory account (or the one for goods in transit) against the account rule standard_cost_revaluation. Final: a later version replaces it.
+ */
+export type CostVersionActivateInput = {
+  /** The day the standards apply from, and the revaluation's date. The
+   * version's date when omitted. */
+  date?: string | null;
+  /** Cost version id, a draft. */
+  id: string;
+};
+
+/**
+ * Roll up a draft cost version: every made item on it (and in item_ids, and every made component under them) gets its standard from its active bill of materials and routing, level by level from the bottom: material is the components' standards (this version's line for a bought item, else its current standard, else its average cost in the company), labour the routing's hours at the work center's rate with the bill's labour and machine activities, overhead its overhead activities, each per unit of output. A bill that leads back to itself is refused, naming the loop. Bought items keep the cost the version gives them.
+ */
+export type CostVersionRollupInput = {
+  /** Cost version id, a draft. */
+  id: string;
+  /** Items to roll up besides those on the version: made items get a
+   * line, worked out from their bill. */
+  item_ids?: Array<string>;
 };
 
 /**
@@ -1070,7 +1092,7 @@ export type EntityUpdateInput = {
 };
 
 /**
- * Close a fiscal period. Nothing can be posted into a closed period.
+ * Close a fiscal period. Nothing can be posted into a closed period. Returns `drafts`: the documents dated in the period that are still in the first state of their workflow (each doc_type, id, number, doc_date), of the types you may read, at most 100. They do not stop the close but cannot be posted into it after; preview the close to see them first.
  */
 export type FiscalPeriodCloseInput = {
   /** Fiscal period id. */
@@ -1401,6 +1423,10 @@ export type PartySetInput = {
     /** For a customer: the reference it asks its invoices to quote; for a
      * German public buyer its Leitweg-ID. */
     invoice_reference?: string | null;
+    /** The language the party is written to in, ISO 639-1 (`de`, `en`):
+     * its printed documents. Left out on a customer or vendor: the
+     * company's; on the company: English. */
+    language?: string | null;
     /** Legal form, share capital, managing directors. */
     legal_info?: string | null;
     /** The registered name, when it is not the record's name. */
@@ -1416,7 +1442,9 @@ export type PartySetInput = {
     /** The country that issued it. */
     country_code?: string | null;
     /** `eu_vat`, `tax_number` (a national tax number, such as the German
-     * Steuernummer), `us_ein`, `ca_bn` or `other`. One of each. */
+     * Steuernummer), `us_ein`, `ca_bn` (the Canadian business number, which
+     * carries the GST/HST account), `ca_qst` (the Quebec sales tax number),
+     * `fr_siren` (nine digits) or `other`. One of each. */
     scheme: string;
     /** As the authority writes it, such as DE123456789. */
     value: string;
@@ -1575,6 +1603,8 @@ export type PrintTemplateBuiltinInput = {
   /** Document type, for example `sales_invoice`. The generic template is
    * returned for a type without one of its own. */
   doc_type: string;
+  /** The language: `de` for the German one; English when omitted. */
+  locale?: string | null;
 };
 
 /**
@@ -3031,6 +3061,8 @@ export type PostingView = {
       qty_after: string | null;
       /** The document line the entry comes from. */
       source_line_id: string | null;
+      /** Of a receipt at standard cost: what it cost beyond its standard. */
+      std_variance: string | null;
       /** Cost of one unit. */
       unit_cost: string | null;
       /** Unit of measure. */
@@ -3380,6 +3412,34 @@ export type Member = {
   currency: string;
 };
 
+export type DocumentView = {
+  /** The content the document's type defines. See the fields and
+   * collections of the type in `meta.describe`. */
+  body: Json;
+  company_id: string;
+  created_at: string;
+  created_by: string;
+  /** The name of the user who created the document, for whoever may
+   * read the document. Present where a document is read or listed. */
+  created_by_name: string | null;
+  doc_date: string;
+  doc_type: string;
+  id: string;
+  /** Only the linked documents the reader may read. */
+  links: Array<LinkedDocument>;
+  locked: boolean;
+  memo: string | null;
+  number: string | null;
+  postings: Array<PostingView>;
+  status: string;
+  /** The figures the document's type keeps with every document: see
+   * `summary` of the type in `meta.describe`. A figure that is not
+   * known yet, such as a value that posting sets, is null. */
+  summary: Json;
+  updated_at: string;
+  version: number;
+};
+
 export type Issued = {
   customer_id: string;
   statement_id: string;
@@ -3435,6 +3495,8 @@ export type PartyView = {
   additional_street: string | null;
   /** For a customer: the reference it asks invoices to quote. */
   buyer_reference: string | null;
+  ca_bn: string | null;
+  ca_qst: string | null;
   city: string | null;
   contact_email: string | null;
   contact_name: string | null;
@@ -3448,6 +3510,8 @@ export type PartyView = {
   legal_registration: string | null;
   name: string | null;
   postcode: string | null;
+  region: string | null;
+  siren: string | null;
   street: string | null;
   tax_number: string | null;
   vat_id: string | null;
@@ -4583,6 +4647,10 @@ export type Profile = {
   /** For a customer: the reference it asks its invoices to quote; for a
    * German public buyer its Leitweg-ID. */
   invoice_reference: string | null;
+  /** The language the party is written to in, ISO 639-1 (`de`, `en`):
+   * its printed documents. Left out on a customer or vendor: the
+   * company's; on the company: English. */
+  language: string | null;
   /** Legal form, share capital, managing directors. */
   legal_info: string | null;
   /** The registered name, when it is not the record's name. */
@@ -4598,7 +4666,9 @@ export type TaxIdRecord = {
   /** The country that issued it. */
   country_code: string | null;
   /** `eu_vat`, `tax_number` (a national tax number, such as the German
-   * Steuernummer), `us_ein`, `ca_bn` or `other`. One of each. */
+   * Steuernummer), `us_ein`, `ca_bn` (the Canadian business number, which
+   * carries the GST/HST account), `ca_qst` (the Quebec sales tax number),
+   * `fr_siren` (nine digits) or `other`. One of each. */
   scheme: string;
   /** As the authority writes it, such as DE123456789. */
   value: string;
@@ -4786,34 +4856,6 @@ export type ProviderView = {
   scopes: string;
   slug: string;
   trusted_for_admins: boolean;
-};
-
-export type DocumentView = {
-  /** The content the document's type defines. See the fields and
-   * collections of the type in `meta.describe`. */
-  body: Json;
-  company_id: string;
-  created_at: string;
-  created_by: string;
-  /** The name of the user who created the document, for whoever may
-   * read the document. Present where a document is read or listed. */
-  created_by_name: string | null;
-  doc_date: string;
-  doc_type: string;
-  id: string;
-  /** Only the linked documents the reader may read. */
-  links: Array<LinkedDocument>;
-  locked: boolean;
-  memo: string | null;
-  number: string | null;
-  postings: Array<PostingView>;
-  status: string;
-  /** The figures the document's type keeps with every document: see
-   * `summary` of the type in `meta.describe`. A figure that is not
-   * known yet, such as a value that posting sets, is null. */
-  summary: Json;
-  updated_at: string;
-  version: number;
 };
 
 export type DueRow = {
@@ -5587,6 +5629,41 @@ export type ConsolidationReportOutput = {
   income_statement: IncomeStatement;
   members: Array<Member>;
   to: string;
+};
+
+export type CostVersionActivateOutput = {
+  /** The content the document's type defines. See the fields and
+   * collections of the type in `meta.describe`. */
+  body: Json;
+  company_id: string;
+  created_at: string;
+  created_by: string;
+  /** The name of the user who created the document, for whoever may
+   * read the document. Present where a document is read or listed. */
+  created_by_name: string | null;
+  doc_date: string;
+  doc_type: string;
+  id: string;
+  /** Only the linked documents the reader may read. */
+  links: Array<LinkedDocument>;
+  locked: boolean;
+  memo: string | null;
+  number: string | null;
+  postings: Array<PostingView>;
+  status: string;
+  /** The figures the document's type keeps with every document: see
+   * `summary` of the type in `meta.describe`. A figure that is not
+   * known yet, such as a value that posting sets, is null. */
+  summary: Json;
+  updated_at: string;
+  version: number;
+};
+
+export type CostVersionRollupOutput = {
+  version: DocumentView;
+  /** Bought items with no cost anywhere (not on the version, no standard,
+   * no stock): rolled up at nothing. Give them a line. */
+  without_cost: Array<string>;
 };
 
 export type CustomerStatementIssueOutput = {
@@ -8798,6 +8875,8 @@ export interface CommandOutputs {
   "company_logo.set": CompanyLogoSetOutput;
   "company.setup": CompanySetupOutput;
   "consolidation.report": ConsolidationReportOutput;
+  "cost_version.activate": CostVersionActivateOutput;
+  "cost_version.rollup": CostVersionRollupOutput;
   "customer_statement.issue": CustomerStatementIssueOutput;
   "customer_statement.issue_all": CustomerStatementIssueAllOutput;
   "depreciation_run.post": DepreciationRunPostOutput;
@@ -9013,6 +9092,8 @@ export interface CommandInputs {
   "company_logo.set": CompanyLogoSetInput;
   "company.setup": CompanySetupInput;
   "consolidation.report": ConsolidationReportInput;
+  "cost_version.activate": CostVersionActivateInput;
+  "cost_version.rollup": CostVersionRollupInput;
   "customer_statement.issue": CustomerStatementIssueInput;
   "customer_statement.issue_all": CustomerStatementIssueAllInput;
   "depreciation_run.post": DepreciationRunPostInput;

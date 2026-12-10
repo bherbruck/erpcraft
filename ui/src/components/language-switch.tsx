@@ -1,5 +1,5 @@
 import { Languages } from "lucide-react";
-import { LANGUAGES, type Language, language, setLanguage } from "@/i18n/language";
+import { asLanguage, LANGUAGES, language, setLanguage } from "@/i18n/language";
 import { t } from "@/i18n/t";
 import { NativeSelect } from "./ui/native-select";
 
@@ -12,7 +12,7 @@ export function LanguageSwitch({ userId = null }: { userId?: string | null }) {
         aria-label={t("language.choose")}
         size="sm"
         value={language()}
-        onChange={(event) => setLanguage(event.target.value === "de" ? "de" : ("en" satisfies Language), userId)}
+        onChange={(event) => setLanguage(asLanguage(event.target.value) ?? "en", userId)}
       >
         {LANGUAGES.map((entry) => (
           <option key={entry.code} value={entry.code} lang={entry.code}>

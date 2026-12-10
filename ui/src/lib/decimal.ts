@@ -98,8 +98,9 @@ export function decimalSeparator(locale: string | undefined = uiLocale()): strin
 /**
  * A decimal as a person types it in the UI's locale, to the exact decimal string the server
  * takes, or null when it is not one. Where the decimal separator is a comma (German), points
- * group thousands ("1.234,56"); a lone point with other than three digits after it is read as
- * the decimal point people also type ("1.5"). Where it is a point, commas group.
+ * group thousands where the locale groups with them ("1.234,56" in German; spaces in French); a lone
+ * point with other than three digits after it is read as the decimal point people also type
+ * ("1.5"). Where the decimal separator is a point, commas group.
  */
 export function parseLocalDecimal(text: string, locale: string | undefined = uiLocale()): string | null {
   let value = text
@@ -109,11 +110,19 @@ export function parseLocalDecimal(text: string, locale: string | undefined = uiL
   if (value === "") return null;
   if (decimalSeparator(locale) === ",") {
     if (value.includes(",")) value = value.replace(/\./g, "").replace(",", ".");
-    else if (/^-?\d{1,3}(\.\d{3})+$/.test(value)) value = value.replace(/\./g, "");
+    else if (groupsWithPoints(locale) && /^-?\d{1,3}(\.\d{3})+$/.test(value)) value = value.replace(/\./g, "");
   } else {
     value = value.replace(/,/g, "");
   }
   return DECIMAL.test(value) ? value : null;
+}
+
+/** Whether the locale groups thousands with points (German), not spaces (French). */
+function groupsWithPoints(locale: string | undefined): boolean {
+  return (
+    new Intl.NumberFormat(locale, { useGrouping: true }).formatToParts(1000).find((part) => part.type === "group")
+      ?.value === "."
+  );
 }
 
 /** What a decimal input lets the user type in the UI's locale: digits, a sign, separators. */

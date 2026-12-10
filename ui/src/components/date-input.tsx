@@ -1,4 +1,4 @@
-import { de } from "date-fns/locale";
+import { de, frCA } from "date-fns/locale";
 import { CalendarIcon } from "lucide-react";
 import { type InputHTMLAttributes, useState } from "react";
 import { Calendar } from "@/components/ui/calendar";
@@ -15,6 +15,9 @@ import { cn } from "@/lib/utils";
  * mouse. The value is the plain "YYYY-MM-DD" string the server uses; the
  * calendar shows it as that local day, so no time zone can move it.
  */
+/** The calendar's month and day names, and the first day of the week, in the UI's language. */
+const CALENDAR_LOCALES = { en: undefined, de, fr: frCA };
+
 export function DateInput({
   value,
   onChange,
@@ -48,7 +51,7 @@ export function DateInput({
           <PopoverContent align="end" className="w-auto p-0">
             <Calendar
               mode="single"
-              locale={language() === "de" ? de : undefined}
+              locale={CALENDAR_LOCALES[language()]}
               captionLayout="dropdown"
               selected={selected}
               defaultMonth={selected}

@@ -51,3 +51,10 @@ test("reads decimals as people type them, exactly, in German and English", () =>
   expect(parseLocalDecimal("abc", "de-DE")).toBeNull();
   expect(toLocalDraft("9.750000", "de-DE")).toBe("9,750000");
 });
+
+test("French writes and reads decimals as in Canada", () => {
+  expect(formatDecimal("1234.5", { minFraction: 2, locale: "fr-CA" })).toBe("1 234,50");
+  expect(parseLocalDecimal("1 234,56", "fr-CA")).toBe("1234.56");
+  expect(parseLocalDecimal("1 234,56", "fr-CA")).toBe("1234.56");
+  expect(parseLocalDecimal("0,5", "fr-CA")).toBe("0.5");
+});
