@@ -291,6 +291,8 @@ impl Command for Export {
              not those files. Records the export in export_log.",
         )
         .permission(EXPORT)
+        .no_preview()
+        .redact_output()
         .target(false)
     }
 

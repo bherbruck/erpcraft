@@ -375,6 +375,8 @@ impl Command for Export {
              in export_log.",
         )
         .permission(PERMISSION)
+        .no_preview()
+        .redact_output()
         .target(false)
     }
 

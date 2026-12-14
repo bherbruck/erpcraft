@@ -174,6 +174,10 @@ pub struct CommandSpec {
     pub sensitive: bool,
     /// See [`CommandSpec::redact`].
     pub redact: &'static [&'static str],
+    /// See [`CommandSpec::redact_output`].
+    pub redact_output: bool,
+    /// See [`CommandSpec::no_preview`].
+    pub no_preview: bool,
     /// See [`CommandSpec::max_input_bytes`].
     pub max_input_bytes: Option<usize>,
     /// See [`CommandSpec::label`].
@@ -204,6 +208,8 @@ impl CommandSpec {
             read_only: false,
             sensitive: false,
             redact: &[],
+            redact_output: false,
+            no_preview: false,
             max_input_bytes: None,
             label: None,
             resource: None,
@@ -241,6 +247,24 @@ impl CommandSpec {
     /// input, so different contents are different requests.
     pub const fn redact(mut self, fields: &'static [&'static str]) -> Self {
         self.redact = fields;
+        self
+    }
+
+    /// The output is a file or holds what must not travel further, such
+    /// as a full tax number: the outbox holds `{sha256, bytes}` of it in
+    /// its place (the input is kept as given), and an idempotency key is
+    /// not taken, because the table of keys would have to keep the output
+    /// to replay it. The audit log never holds an output.
+    pub const fn redact_output(mut self) -> Self {
+        self.redact_output = true;
+        self
+    }
+
+    /// A preview is refused. For a command whose output leaves the system
+    /// when it is returned, such as an export file: a preview would hand
+    /// it out and roll back the record that it was made.
+    pub const fn no_preview(mut self) -> Self {
+        self.no_preview = true;
         self
     }
 
@@ -414,8 +438,14 @@ pub struct CommandMeta {
     pub creates: Option<String>,
     pub permission: Option<String>,
     pub read_only: bool,
+    /// Whether a call may ask for a preview. A command whose output leaves
+    /// the system when it is returned (an export file) may not.
+    pub previewable: bool,
     #[serde(skip)]
     pub sensitive: bool,
+    /// See [`CommandSpec::redact_output`].
+    #[serde(skip)]
+    pub redact_output: bool,
     /// See [`CommandSpec::redact`].
     #[serde(skip)]
     pub redact: &'static [&'static str],
@@ -539,7 +569,9 @@ impl<C: Command> DynCommand for Erased<C> {
             creates: spec.creates.map(Into::into),
             permission: spec.permission.map(Into::into),
             read_only: spec.read_only,
+            previewable: !spec.read_only && !spec.no_preview,
             sensitive: spec.sensitive,
+            redact_output: spec.redact_output,
             redact: spec.redact,
             max_input_bytes: spec
                 .max_input_bytes
@@ -820,6 +852,12 @@ async fn run_action(
 ) -> Result<Value> {
     let meta = &entry.meta;
     let name = meta.name.as_str();
+    if options.preview && !meta.previewable {
+        return Err(Error::validation(format!(
+            "{name} cannot be previewed: what it returns leaves the system, and a preview would \
+             not record that it did; run it"
+        )));
+    }
     if let Some(permission) = &meta.permission {
         actor.require_any(permission)?;
     }
@@ -828,7 +866,7 @@ async fn run_action(
 
     let key = options
         .idempotency_key
-        .filter(|_| !options.preview && !meta.sensitive);
+        .filter(|_| !options.preview && !meta.sensitive && !meta.redact_output);
     if let Some(key) = &key {
         // The same input with its keys in another order is the same input.
         let input = sorted(input);
@@ -942,6 +980,14 @@ async fn run_action(
     if changed {
         let payload = match &recorded_input {
             None => json!({"command": name, "user_id": actor.user_id}),
+            Some(input) if meta.redact_output => {
+                let text = output.to_string();
+                json!({"command": name, "user_id": actor.user_id, "input": input,
+                "output": {
+                    "sha256": format!("{:x}", Sha256::digest(text.as_bytes())),
+                    "bytes": text.len(),
+                }})
+            }
             Some(input) => {
                 json!({"command": name, "user_id": actor.user_id, "input": input, "output": output})
             }
