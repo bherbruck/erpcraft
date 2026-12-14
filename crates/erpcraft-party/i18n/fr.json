@@ -6,6 +6,7 @@
   "Party details": "Coordonnées du partenaire",
   "Set party details": "Définir les coordonnées du partenaire",
   "Tax ids": "Numéros d'inscription",
+  "a VAT identifier is a two-letter country code and 2 to 13 letters and digits, such as DE123456789": "un numéro de TVA est un code pays de deux lettres suivi de 2 à 13 lettres et chiffres, comme DE123456789",
   "a party's record stays with its party": "l'enregistrement d'un partenaire reste rattaché à ce partenaire",
   "must be company, customer or vendor": "doit être company, customer ou vendor",
   "party_id must be a %": "party_id doit être un %",

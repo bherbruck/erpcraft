@@ -6,6 +6,7 @@
   "Party details": "Partnerdaten",
   "Set party details": "Partnerdaten setzen",
   "Tax ids": "Steuernummern",
+  "a VAT identifier is a two-letter country code and 2 to 13 letters and digits, such as DE123456789": "eine USt-IdNr. besteht aus einem Ländercode aus zwei Buchstaben und 2 bis 13 Buchstaben und Ziffern, etwa DE123456789",
   "a party's record stays with its party": "ein Datensatz eines Geschäftspartners bleibt bei diesem",
   "must be company, customer or vendor": "muss company, customer oder vendor sein",
   "party_id must be a %": "party_id muss ein %-Datensatz sein",

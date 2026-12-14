@@ -8,7 +8,9 @@ use erpcraft_kernel::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::file::{ExportFile, csv_field};
+use chrono::Datelike;
+
+use crate::file::{ExportFile, csv_field, currency_decimals, plain_amount};
 
 const EXPORT: &str = "information_return:export";
 
@@ -124,6 +126,15 @@ async fn rows(
         .ok_or_else(|| Error::validation("not a year").with_field("year"))?;
     if from > to {
         return Err(Error::validation("`from` cannot be after `to`").with_field("from"));
+    }
+    // A 1099 is for one calendar year, the one its thresholds and the
+    // file are for.
+    if input.form == Form::Us1099 && (from.year() != input.year || to.year() != input.year) {
+        return Err(Error::validation(format!(
+            "a 1099 covers the calendar year {}: from and to must lie in it",
+            input.year
+        ))
+        .with_field("from"));
     }
     // Money that left (or came back through) the bank in each posted
     // payment to a vendor: credit minus debit on its bank account.
@@ -360,6 +371,13 @@ impl Command for Export {
             ],
         };
         let f = |v: &Option<String>| csv_field(v.as_deref().unwrap_or(""));
+        let currency =
+            erpcraft_kernel::company::base_currency(&mut *ctx.conn, input.company_id).await?;
+        let places = currency_decimals(ctx)
+            .await?
+            .get(&currency)
+            .copied()
+            .unwrap_or(2);
         let mut lines = vec![header.join(",")];
         let mut count = 0;
         // A 1099 per vendor and form: NEC apart from MISC.
@@ -389,7 +407,7 @@ impl Command for Export {
                 if d.is_zero() {
                     String::new()
                 } else {
-                    format!("{:.2}", d.round_dp(2))
+                    plain_amount(d, places)
                 }
             };
             let line: Vec<String> = match input.form {

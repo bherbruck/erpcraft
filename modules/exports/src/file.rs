@@ -145,13 +145,39 @@ pub(crate) fn datev_amount(amount: Decimal) -> String {
     format!("{:.2}", amount.round_dp(2)).replace('.', ",")
 }
 
-/// A field of a comma-separated file: quoted when it has to be.
+/// A field of a comma-separated file: quoted when it has to be. Text that
+/// a spreadsheet would take for a formula (it starts with `=`, `+`, `-`,
+/// `@`, a tab or a carriage return) is written after an apostrophe, so
+/// that it is shown, not run.
 pub(crate) fn csv_field(text: &str) -> String {
+    let text = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        std::borrow::Cow::Owned(format!("'{text}"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     if text.contains([',', '"', '\n', '\r']) || text.starts_with(' ') || text.ends_with(' ') {
         format!("\"{}\"", text.replace('"', "\"\""))
     } else {
-        text.to_owned()
+        text.into_owned()
     }
+}
+
+/// An amount with the decimals of its currency, a point, no grouping.
+pub(crate) fn plain_amount(amount: Decimal, decimals: u32) -> String {
+    format!("{:.*}", decimals as usize, amount.round_dp(decimals))
+}
+
+/// The decimals of every currency, by code.
+pub(crate) async fn currency_decimals(
+    ctx: &mut Ctx<'_>,
+) -> Result<std::collections::HashMap<String, u32>> {
+    let rows: Vec<(String, i16)> = sqlx::query_as("SELECT code, decimals FROM currency")
+        .fetch_all(&mut *ctx.conn)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(code, decimals)| (code, decimals.clamp(0, 12) as u32))
+        .collect())
 }
 
 #[cfg(test)]
@@ -173,5 +199,11 @@ mod tests {
         assert_eq!(datev_amount(Decimal::new(1234567, 0)), "1234567,00");
         assert_eq!(csv_field("a,b"), "\"a,b\"");
         assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field("=1+2"), "'=1+2");
+        assert_eq!(csv_field("=A1,\"x\""), "\"'=A1,\"\"x\"\"\"");
+        assert_eq!(csv_field("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(plain_amount(Decimal::new(1235, 3), 3), "1.235");
+        assert_eq!(plain_amount(Decimal::new(12355, 4), 2), "1.24");
+        assert_eq!(plain_amount(Decimal::new(5, 0), 0), "5");
     }
 }

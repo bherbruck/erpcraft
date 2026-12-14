@@ -1040,6 +1040,25 @@ pub struct GetInput {
     limit: Option<i64>,
 }
 
+/// The schemes of a person's tax number.
+const PERSONAL_TAX_IDS: &[&str] = &["us_ssn", "ca_sin"];
+
+/// A tax number as its last four letters or digits.
+fn masked(value: &str) -> String {
+    let kept: Vec<char> = value.chars().filter(char::is_ascii_alphanumeric).collect();
+    let tail: String = kept[kept.len().saturating_sub(4)..].iter().collect();
+    format!("***{tail}")
+}
+
+/// Whether `value` reads as a VAT identifier: a two-letter country code,
+/// then two to thirteen letters and digits; spaces aside.
+fn vat_id_shape(value: &str) -> bool {
+    let v: Vec<char> = value.chars().filter(|c| !c.is_whitespace()).collect();
+    (4..=15).contains(&v.len())
+        && v.iter().all(char::is_ascii_alphanumeric)
+        && v[..2].iter().all(char::is_ascii_alphabetic)
+}
+
 pub struct Get;
 
 #[async_trait]
@@ -1052,7 +1071,9 @@ impl Command for Get {
             "party.get",
             "Everything the company, a customer or a vendor has on record outside the books: \
              its legal particulars, addresses, tax identifiers, electronic addresses and \
-             contacts. Takes the right to read that company, customer or vendor.",
+             contacts. Takes the right to read that company, customer or vendor. A person's \
+             tax number (us_ssn, ca_sin) shows only its last four characters unless the caller \
+             may change the party or export information returns.",
         )
         .label("Party details")
         .resource("party")
@@ -1061,9 +1082,15 @@ impl Command for Get {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: GetInput) -> Result<PartyRecords> {
         let kind = input.party_type.as_str();
-        if owner(ctx, kind, input.party_id).await?.is_none() {
+        let Some(record) = owner(ctx, kind, input.party_id).await? else {
             return Err(Error::not_found(kind));
-        }
+        };
+        // A person's tax number is for who keeps it or files with it.
+        let whole = ctx.actor.can_on(
+            &format!("{kind}:update"),
+            input.party_type.write_target(input.party_id),
+            &record,
+        ) || ctx.actor.can_any("information_return:export");
         let mut found = records(
             &mut *ctx.conn,
             input.party_type,
@@ -1090,6 +1117,13 @@ impl Command for Get {
         }
         if let Some(limit) = input.limit {
             found.addresses.truncate(limit.clamp(0, 1000) as usize);
+        }
+        if !whole {
+            for t in &mut found.tax_ids {
+                if PERSONAL_TAX_IDS.contains(&t.scheme.as_str()) {
+                    t.value = masked(&t.value);
+                }
+            }
         }
         Ok(found)
     }
@@ -1272,7 +1306,16 @@ impl Command for Set {
                 .bind(id)
                 .execute(&mut *conn)
                 .await?;
-            for t in list {
+            for (index, t) in list.into_iter().enumerate() {
+                if t.scheme == "eu_vat" && !vat_id_shape(&t.value) {
+                    return Err(Error::line(
+                        "tax_ids",
+                        index + 1,
+                        Some("value"),
+                        "a VAT identifier is a two-letter country code and 2 to 13 letters and \
+                         digits, such as DE123456789",
+                    ));
+                }
                 sqlx::query(
                     "INSERT INTO party_tax_id (id, party_type, party_id, scheme, value,
                          country_code)

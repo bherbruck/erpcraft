@@ -28,7 +28,11 @@ Die Bedienung ist im Benutzerhandbuch beschrieben (`docs/user/de/`): Einrichtung
 
 ### 3.1 Unveränderbarkeit (Rz. 58 ff.)
 
-Die Unveränderbarkeit wird nicht durch das Programm allein, sondern in der Datenbank erzwungen, also auch gegen direkten Datenbankzugriff mit den Rechten der Anwendung:
+Die Unveränderbarkeit wird nicht durch das Programm allein, sondern in der Datenbank erzwungen: Sie gilt für jede Änderung über die Anwendung und für gewöhnliche SQL-Befehle (`UPDATE`, `DELETE`, `TRUNCATE`) auf den unten genannten Tabellen, gleich mit welchem Datenbankbenutzer.
+
+Sie gilt **nicht** gegenüber dem Eigentümer der Tabellen. erpcraft legt sein Schema beim Start selbst an (Migrationen) und ist daher mit seiner Datenbankrolle Eigentümer der Tabellen und Trigger; wer über diese Rolle oder einen Superuser verfügt, kann Trigger abschalten oder entfernen (`ALTER TABLE … DISABLE TRIGGER`, `DROP TRIGGER`) und danach Daten ändern. Die Trigger schützen also vor Fehlern und vor Änderungen über die Anwendung, nicht vor dem Datenbankadministrator. Dagegen sind organisatorische Maßnahmen nötig und hier zu beschreiben: wer die Zugangsdaten der Datenbank (`DATABASE_URL`) und den Superuser kennt, dass PostgreSQL keinen Port nach außen öffnet (`deploy/compose.prod.yml`), die Protokollierung von Anmeldungen und DDL-Befehlen in PostgreSQL (`log_connections`, `log_statement = 'ddl'`), und die regelmäßige, unveränderbar abgelegte Datensicherung (4.2), gegen die sich der Bestand jederzeit abgleichen lässt. Die SHA-256-Prüfsummen im Exportprotokoll belegen zudem, was einem Prüfer oder Steuerberater übergeben wurde.
+
+Im Einzelnen:
 
 - Buchungen (`posting`), Hauptbuchzeilen (`gl_entry`), Lagerbewegungen (`stock_entry`), Ausgleiche offener Posten (`settlement`), Steuerzeilen (`tax_entry`), das Protokoll (`audit_log`) und das Exportprotokoll (`export_log`) haben Trigger, die jede Änderung und jedes Löschen ablehnen (`erp_immutable`), und Trigger gegen `TRUNCATE`.
 - Ein gebuchter Beleg ist gesperrt (`document.locked`): Kopf und Inhalt sind unveränderlich, nur sein Status geht über die definierten Übergänge weiter (z. B. gebucht → storniert).

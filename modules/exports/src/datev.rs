@@ -193,6 +193,22 @@ async fn personal_accounts(
     Ok(known)
 }
 
+/// The most ledger entries one Buchungsstapel is made from.
+const MAX_ENTRIES: i64 = 100_000;
+
+/// The longest name of a batch DATEV keeps.
+const BATCH_NAME: usize = 30;
+
+/// A VAT identifier as its country code (two letters) and the rest
+/// (two to thirteen letters and digits).
+fn vat_parts(vat: &str) -> Option<(&str, &str)> {
+    let ok = vat.is_ascii()
+        && (4..=15).contains(&vat.len())
+        && vat.chars().all(|c| c.is_ascii_alphanumeric())
+        && vat[..2].chars().all(|c| c.is_ascii_alphabetic());
+    ok.then(|| vat.split_at(2))
+}
+
 /// What Belegfeld 1 may hold: letters, digits and $ & % * + - /.
 fn document_field(number: &str) -> String {
     number
@@ -214,7 +230,8 @@ pub(crate) struct PostingsInput {
     /// Mark the bookings to be fixed (Festschreibung) when imported.
     #[serde(default)]
     fixed: bool,
-    /// The name of the batch in DATEV, 30 characters.
+    /// The name of the batch in DATEV: at most 30 characters. By default
+    /// "erpcraft" and the range.
     description: Option<String>,
 }
 
@@ -265,7 +282,8 @@ impl Command for ExportPostings {
              dimension set against the account the posting moves most on, customers and vendors \
              on their personal accounts (numbered on first export), lines with a tax code that \
              has a BU-Schlüssel gross with the key, others net with their tax rows; closing \
-             entries left out. In Windows-1252. Records the export in export_log.",
+             entries left out. At most 100,000 ledger entries: export a longer range in parts. \
+             In Windows-1252. Records the export in export_log.",
         )
         .permission("datev:export")
         .no_preview()
@@ -290,7 +308,32 @@ impl Command for ExportPostings {
             ))
             .with_field("to"));
         }
+        if let Some(name) = &input.description
+            && name.chars().count() > BATCH_NAME
+        {
+            return Err(Error::validation(format!(
+                "DATEV keeps at most {BATCH_NAME} characters of a batch's name"
+            ))
+            .with_field("description"));
+        }
         let currency = company::base_currency(&mut *ctx.conn, company_id).await?;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM gl_entry g JOIN posting p ON p.id = g.posting_id
+             WHERE p.company_id = $1 AND p.posting_date BETWEEN $2 AND $3
+               AND NOT starts_with(p.command, 'year_end_close.')",
+        )
+        .bind(company_id)
+        .bind(input.from)
+        .bind(input.to)
+        .fetch_one(&mut *ctx.conn)
+        .await?;
+        if count > MAX_ENTRIES {
+            return Err(Error::validation(format!(
+                "the range has {count} ledger entries; a batch is made from at most \
+                 {MAX_ENTRIES}: export it in parts"
+            ))
+            .with_field("to"));
+        }
         let postings: Vec<PostingRow> = sqlx::query_as(
             "SELECT p.id, p.posting_date, p.reverses_id, p.memo, d.number, d.memo AS doc_memo
              FROM posting p JOIN document d ON d.id = p.document_id
@@ -341,6 +384,10 @@ impl Command for ExportPostings {
         .bind(&originals)
         .fetch_all(&mut *ctx.conn)
         .await?;
+        let mut taxes_of: HashMap<Uuid, Vec<_>> = HashMap::new();
+        for tax in &taxes {
+            taxes_of.entry(tax.0).or_default().push(tax);
+        }
         let keys: HashMap<Uuid, (Option<String>, Option<String>)> =
             sqlx::query_as::<_, (Uuid, Option<String>, Option<String>)>(
                 "SELECT tax_code_id, sales_key, purchase_key FROM datev_tax_key",
@@ -373,7 +420,12 @@ impl Command for ExportPostings {
         .fetch_all(&mut *ctx.conn)
         .await?;
         let mut party_of: HashMap<(Uuid, Uuid), HashSet<(String, Uuid)>> = HashMap::new();
+        // The customer of each posting, for an intra-Community supply.
+        let mut buyer_of: HashMap<Uuid, Uuid> = HashMap::new();
         for (posting, account, kind, party) in &parties {
+            if kind == "customer" {
+                buyer_of.entry(*posting).or_insert(*party);
+            }
             party_of
                 .entry((*posting, *account))
                 .or_default()
@@ -434,16 +486,52 @@ impl Command for ExportPostings {
         )
         .fetch_all(&mut *ctx.conn)
         .await?;
+        let kost: HashMap<(Uuid, Uuid), String> = kost
+            .into_iter()
+            .map(|(set, d, code)| ((set, d), code))
+            .collect();
         let kost_of = |set: Option<Uuid>, dimension: Option<Uuid>| -> String {
             match (set, dimension) {
-                (Some(set), Some(d)) => kost
-                    .iter()
-                    .find(|k| k.0 == set && k.1 == d)
-                    .map(|k| k.2.clone())
-                    .unwrap_or_default(),
+                (Some(set), Some(d)) => kost.get(&(set, d)).cloned().unwrap_or_default(),
                 _ => String::new(),
             }
         };
+        // Both cost centers of a dimension set.
+        let kosts = |set: Option<Uuid>| {
+            (
+                kost_of(set, s.kost1_dimension_id),
+                kost_of(set, s.kost2_dimension_id),
+            )
+        };
+        // The control accounts of customers and vendors: those of open
+        // items, and those the sales and purchasing settings name.
+        let mut control: HashSet<Uuid> =
+            sqlx::query_scalar("SELECT DISTINCT account_id FROM open_item WHERE company_id = $1")
+                .bind(company_id)
+                .fetch_all(&mut *ctx.conn)
+                .await?
+                .into_iter()
+                .collect();
+        for (table, column) in [
+            ("sales_settings", "receivable_account_id"),
+            ("purchasing_settings", "payable_account_id"),
+        ] {
+            let exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+                .bind(table)
+                .fetch_one(&mut *ctx.conn)
+                .await?;
+            if exists {
+                let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+                    "SELECT {column} FROM {table} WHERE company_id = $1"
+                ))
+                .bind(company_id)
+                .fetch_all(&mut *ctx.conn)
+                .await?;
+                control.extend(ids);
+            }
+        }
+        let mut no_party: BTreeMap<String, usize> = BTreeMap::new();
+        let mut kost_moves = 0;
 
         let (names, at) = columns(BOOKING_COLUMNS);
         let mut warnings: Vec<String> = vec![];
@@ -459,7 +547,7 @@ impl Command for ExportPostings {
                 continue;
             };
             let original = p.reverses_id.unwrap_or(p.id);
-            let tax_here: Vec<_> = taxes.iter().filter(|t| t.0 == original).collect();
+            let tax_here: &[_] = taxes_of.get(&original).map_or(&[], Vec::as_slice);
             let tax_accounts: HashSet<Uuid> = tax_here.iter().filter_map(|t| t.2).collect();
             // The account each entry is exported on.
             let konto = |e: &EntryRow| -> Result<i64, String> {
@@ -486,6 +574,10 @@ impl Command for ExportPostings {
                         continue;
                     }
                 };
+                if control.contains(&e.account_id) && !party_of.contains_key(&(p.id, e.account_id))
+                {
+                    *no_party.entry(e.code.clone()).or_default() += 1;
+                }
                 *per_account.entry(k).or_default() += e.amount;
                 let g = grouped
                     .entry((k, e.source_line_id, e.dimension_set_id))
@@ -501,12 +593,32 @@ impl Command for ExportPostings {
                     g.currency = None;
                 }
             }
+            // The Gegenkonto: the account the posting moves most on; of two
+            // alike, one without cost centers, so that the other's go in
+            // the file.
+            let none = (String::new(), String::new());
+            let with_kost = |k: i64| grouped.keys().any(|g| g.0 == k && kosts(g.2) != none);
             let Some(pivot) = per_account
                 .iter()
-                .max_by_key(|(_, a)| a.abs())
+                .max_by_key(|(k, a)| (a.abs(), !with_kost(**k)))
                 .map(|(k, _)| *k)
             else {
                 continue;
+            };
+            // The cost centers of the Gegenkonto go on each row that has
+            // none of its own; when it has more than one, a DATEV row
+            // cannot tell them apart.
+            let pivot_kosts: std::collections::BTreeSet<(String, String)> = grouped
+                .iter()
+                .filter(|(k, g)| k.0 == pivot && !g.amount.round_dp(2).is_zero())
+                .map(|(k, _)| kosts(k.2))
+                .collect();
+            if pivot_kosts.len() > 1 {
+                kost_moves += 1;
+            }
+            let pivot_kost = match pivot_kosts.len() {
+                1 => pivot_kosts.into_iter().next().filter(|k| *k != none),
+                _ => None,
             };
             // Tax folded into the line it is on, where the code has a key.
             let mut keyed: HashMap<(i64, Option<Uuid>, Option<Uuid>), String> = HashMap::new();
@@ -585,13 +697,7 @@ impl Command for ExportPostings {
                 .or(p.doc_memo.clone())
                 .or(p.number.clone())
                 .unwrap_or_default();
-            // The customer of the posting, for an intra-Community supply.
-            let buyer = party_of
-                .iter()
-                .filter(|((posting, _), _)| *posting == p.id)
-                .flat_map(|(_, parties)| parties.iter())
-                .find(|party| party.0 == "customer")
-                .map(|party| party.1);
+            let buyer = buyer_of.get(&p.id).copied();
             for (key, group) in &grouped {
                 let amount = &group.amount;
                 if key.0 == pivot || amount.round_dp(2).is_zero() {
@@ -635,16 +741,19 @@ impl Command for ExportPostings {
                 row[at["Belegfeld 1"]] =
                     datev_text(&document_field(p.number.as_deref().unwrap_or("")), 36);
                 row[at["Buchungstext"]] = datev_text(&text, 60);
-                row[at["KOST1 – Kostenstelle"]] =
-                    match kost_of(key.2, s.kost1_dimension_id).as_str() {
-                        "" => String::new(),
-                        v => datev_text(v, 36),
-                    };
-                row[at["KOST2 – Kostenstelle"]] =
-                    match kost_of(key.2, s.kost2_dimension_id).as_str() {
-                        "" => String::new(),
-                        v => datev_text(v, 36),
-                    };
+                let (kost1, kost2) = match kosts(key.2) {
+                    own if own != none => own,
+                    _ => pivot_kost.clone().unwrap_or_default(),
+                };
+                let text = |v: &str| {
+                    if v.is_empty() {
+                        String::new()
+                    } else {
+                        datev_text(v, 36)
+                    }
+                };
+                row[at["KOST1 – Kostenstelle"]] = text(&kost1);
+                row[at["KOST2 – Kostenstelle"]] = text(&kost2);
                 lines.push(row.join(";"));
             }
         }
@@ -663,10 +772,33 @@ impl Command for ExportPostings {
                  exported on the control account"
             ));
         }
-        let description = input
-            .description
-            .clone()
-            .unwrap_or_else(|| format!("erpcraft {} bis {}", input.from, input.to));
+        if !no_party.is_empty() {
+            warnings.push(format!(
+                "entries on the control accounts {} name no customer or vendor; they are \
+                 exported on the control account, which DATEV keeps as a Sammelkonto for the \
+                 personal accounts: book them on a customer's or vendor's account",
+                no_party
+                    .iter()
+                    .map(|(code, n)| format!("{code} ({n})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if kost_moves > 0 {
+            warnings.push(format!(
+                "{kost_moves} postings move amounts between cost centers on one account; a DATEV \
+                 booking (Konto against Gegenkonto) cannot carry that, so those cost centers are \
+                 not in the file: book the moves in DATEV's cost accounting"
+            ));
+        }
+        // "erpcraft 01.03.2026-31.03.2026": 30 characters, as DATEV keeps.
+        let description = input.description.clone().unwrap_or_else(|| {
+            format!(
+                "erpcraft {}-{}",
+                input.from.format("%d.%m.%Y"),
+                input.to.format("%d.%m.%Y")
+            )
+        });
         let head = header(
             21,
             "Buchungsstapel",
@@ -766,6 +898,7 @@ impl Command for ExportParties {
         ordered.sort_by_key(|(_, n)| **n);
         let mut lines = vec![];
         let mut withheld = 0;
+        let mut bad_vat: Vec<String> = vec![];
         for ((kind, id), number) in ordered {
             let Some(party) = erpcraft_party::load_readable(ctx, kind, *id).await? else {
                 withheld += 1;
@@ -788,9 +921,12 @@ impl Command for ExportParties {
             row[at["Kurzbezeichnung"]] = text(code.as_deref(), 15);
             if let Some(vat) = party.tax_id("eu_vat") {
                 let vat: String = vat.chars().filter(|c| !c.is_whitespace()).collect();
-                if vat.len() > 2 {
-                    row[at["EU-Land"]] = datev_text(&vat[..2], 2);
-                    row[at["EU-USt-IdNr."]] = datev_text(&vat[2..], 13);
+                match vat_parts(&vat) {
+                    Some((country, number)) => {
+                        row[at["EU-Land"]] = datev_text(country, 2);
+                        row[at["EU-USt-IdNr."]] = datev_text(number, 13);
+                    }
+                    None => bad_vat.push(code.clone().unwrap_or_default()),
                 }
             }
             if let Some(a) = &party.address {
@@ -808,6 +944,13 @@ impl Command for ExportParties {
         if withheld > 0 {
             warnings.push(format!(
                 "{withheld} customers or vendors you may not read are left out"
+            ));
+        }
+        if !bad_vat.is_empty() {
+            warnings.push(format!(
+                "these have a VAT identifier that is not a country code and a number, and it is \
+                 left out: {}",
+                bad_vat.join(", ")
             ));
         }
         let head = header(
@@ -937,6 +1080,14 @@ impl Command for ExportAccounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vat_identifier_splits_only_where_it_can() {
+        assert_eq!(vat_parts("DE123456789"), Some(("DE", "123456789")));
+        assert_eq!(vat_parts("DÉ123456789"), None);
+        assert_eq!(vat_parts("12345"), None);
+        assert_eq!(vat_parts("DE"), None);
+    }
 
     #[test]
     fn the_files_have_the_columns_of_the_format() {

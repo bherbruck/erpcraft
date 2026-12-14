@@ -334,12 +334,12 @@ async fn a_us_company_reports_its_1099_vendors_and_a_canadian_one_its_t5018() {
     assert_eq!(jane["reportable"], true);
     assert_eq!(jane["tin"], "123-45-6789");
     assert_eq!(report["reportable"], 1, "{report}");
-    // In 2025 the threshold was $600: both would be reported.
+    // At 2025's threshold of $600 both would be reported. (A 1099 is for
+    // the year given: the 2026 payments are not reported for 2025.)
     let earlier = run(
         &t,
         "information_return.report",
-        json!({ "company_id": c, "form": "us_1099", "year": 2025,
-                "from": "2026-01-01", "to": "2026-12-31" }),
+        json!({ "company_id": c, "form": "us_1099", "year": 2026, "threshold": "600" }),
     )
     .await;
     assert_eq!(earlier["reportable"], 2, "{earlier}");

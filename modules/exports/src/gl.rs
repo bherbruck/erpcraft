@@ -9,7 +9,9 @@ use erpcraft_kernel::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::file::{ExportFile, csv_field};
+use crate::file::{ExportFile, csv_field, currency_decimals, plain_amount};
+
+const READ: &str = "gl_entry:read";
 
 /// The most rows one CSV file holds.
 const MAX_ROWS: i64 = 100_000;
@@ -61,16 +63,19 @@ pub(crate) struct EntryRow {
     reversal: bool,
     /// The posting is a year-end close.
     closing: bool,
-    account_code: String,
-    account_name: String,
-    account_type: String,
-    debit: Decimal,
-    credit: Decimal,
+    /// The account, for who may read accounts.
+    account_code: Option<String>,
+    account_name: Option<String>,
+    account_type: Option<String>,
+    /// Absent, as each field below, when a rule withholds it from the
+    /// reader on ledger entries.
+    debit: Option<Decimal>,
+    credit: Option<Decimal>,
     /// The entry's own currency, and its amounts and rate in it.
-    currency: String,
-    txn_debit: Decimal,
-    txn_credit: Decimal,
-    fx_rate: Decimal,
+    currency: Option<String>,
+    txn_debit: Option<Decimal>,
+    txn_credit: Option<Decimal>,
+    fx_rate: Option<Decimal>,
     memo: Option<String>,
     /// customer or vendor, when the entry is for one.
     party_type: Option<String>,
@@ -112,8 +117,10 @@ impl Command for Export {
              document, posting and line, reversal and closing flags, account, debit and credit \
              in the accounting currency, the entry's currency with its amounts and rate, memo, \
              the customer or vendor it is for, and its dimension values. As rows (paged) or as a \
-             CSV (UTF-8 with a byte order mark, comma, ISO dates; at most 100,000 entries, \
-             recorded in export_log). Closing entries only with include_closing.",
+             CSV (UTF-8 with a byte order mark, comma, ISO dates, amounts with their currency's \
+             decimals; at most 100,000 entries, recorded in export_log). Closing entries only \
+             with include_closing. What a rule withholds from the caller on ledger entries is \
+             left out, and accounts are named only to who may read them.",
         )
         .permission("gl_entry:read")
         .no_preview()
@@ -123,10 +130,41 @@ impl Command for Export {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: ExportInput) -> Result<ExportOutput> {
         let company_id = input.company_id;
-        ctx.require("gl_entry:read", company_id)?;
+        ctx.require(READ, company_id)?;
         if input.from > input.to {
             return Err(Error::validation("`from` cannot be after `to`").with_field("from"));
         }
+        // What the ledger's entries withhold from the caller is withheld
+        // here, under the names the entries give it.
+        let actor = ctx.actor;
+        let hidden = |field: &str| actor.may_withhold(READ, field);
+        if !input.account_ids.is_empty() && hidden("account_id") {
+            return Err(Error::forbidden(
+                "the account of ledger entries is withheld from you: export without account_ids",
+            )
+            .with_field("account_ids"));
+        }
+        let accounts = actor.can("account:read", company_id)
+            && !["code", "name"]
+                .iter()
+                .any(|field| actor.may_withhold("account:read", field))
+            && !["account_id", "account_code", "account_name"]
+                .iter()
+                .any(|field| hidden(field));
+        let withheld: Vec<&str> = [
+            "debit",
+            "credit",
+            "currency",
+            "txn_debit",
+            "txn_credit",
+            "fx_rate",
+            "memo",
+        ]
+        .into_iter()
+        .filter(|field| hidden(field))
+        .chain((!accounts).then_some("account"))
+        .chain((hidden("dimension_set_id") || hidden("dimensions")).then_some("dimensions"))
+        .collect();
         const WHERE: &str = "g.company_id = $1 AND g.posting_date BETWEEN $2 AND $3
               AND (cardinality($4::uuid[]) = 0 OR g.account_id = ANY ($4))
               AND ($5 OR NOT starts_with(p.command, 'year_end_close.'))";
@@ -159,7 +197,9 @@ impl Command for Export {
             "SELECT g.posting_date, d.doc_type, d.number AS document_number, d.id AS document_id,
                     g.posting_id, g.line_no, p.reverses_id IS NOT NULL AS reversal,
                     starts_with(p.command, 'year_end_close.') AS closing,
-                    a.code AS account_code, a.name AS account_name, a.account_type,
+                    CASE WHEN $8 THEN a.code END AS account_code,
+                    CASE WHEN $8 THEN a.name END AS account_name,
+                    CASE WHEN $8 THEN a.account_type END AS account_type,
                     g.debit, g.credit, g.currency, g.txn_debit, g.txn_credit, g.fx_rate,
                     COALESCE(g.memo, p.memo) AS memo,
                     pt.party_type, pt.party_id, NULL::text AS party_code, NULL::text AS party_name,
@@ -185,8 +225,24 @@ impl Command for Export {
         .bind(input.include_closing)
         .bind(limit)
         .bind(offset)
+        .bind(accounts)
         .fetch_all(&mut *ctx.conn)
         .await?;
+        for row in &mut rows {
+            for field in &withheld {
+                match *field {
+                    "debit" => row.debit = None,
+                    "credit" => row.credit = None,
+                    "currency" => row.currency = None,
+                    "txn_debit" => row.txn_debit = None,
+                    "txn_credit" => row.txn_credit = None,
+                    "fx_rate" => row.fx_rate = None,
+                    "memo" => row.memo = None,
+                    "dimensions" => row.dimension_set_id = None,
+                    _ => {}
+                }
+            }
+        }
         // Who each entry is for, as far as the reader may read them.
         let mut labels: HashMap<(String, Uuid), (String, String)> = HashMap::new();
         for kind in ["customer", "vendor"] {
@@ -283,8 +339,18 @@ impl Command for Export {
                     .join(","),
             );
             text.push_str("\r\n");
-            let amount = |d: Decimal| format!("{:.2}", d.round_dp(2));
+            // Each amount with its currency's decimals: the accounting
+            // currency's, or the entry's own.
+            let decimals = currency_decimals(ctx).await?;
+            let base = erpcraft_kernel::company::base_currency(&mut *ctx.conn, company_id).await?;
+            let places =
+                |code: Option<&str>| code.and_then(|c| decimals.get(c)).copied().unwrap_or(2);
+            let base_places = places(Some(&base));
+            let amount = |d: Option<Decimal>, places: u32| {
+                d.map(|d| plain_amount(d, places)).unwrap_or_default()
+            };
             for r in &rows {
+                let own = places(r.currency.as_deref());
                 let mut fields = vec![
                     r.posting_date.to_string(),
                     r.doc_type.clone(),
@@ -294,15 +360,17 @@ impl Command for Export {
                     r.line_no.to_string(),
                     r.reversal.to_string(),
                     r.closing.to_string(),
-                    csv_field(&r.account_code),
-                    csv_field(&r.account_name),
-                    r.account_type.clone(),
-                    amount(r.debit),
-                    amount(r.credit),
-                    r.currency.clone(),
-                    amount(r.txn_debit),
-                    amount(r.txn_credit),
-                    r.fx_rate.normalize().to_string(),
+                    csv_field(r.account_code.as_deref().unwrap_or("")),
+                    csv_field(r.account_name.as_deref().unwrap_or("")),
+                    r.account_type.clone().unwrap_or_default(),
+                    amount(r.debit, base_places),
+                    amount(r.credit, base_places),
+                    r.currency.clone().unwrap_or_default(),
+                    amount(r.txn_debit, own),
+                    amount(r.txn_credit, own),
+                    r.fx_rate
+                        .map(|rate| rate.normalize().to_string())
+                        .unwrap_or_default(),
                     csv_field(r.memo.as_deref().unwrap_or("")),
                     r.party_type.clone().unwrap_or_default(),
                     csv_field(r.party_code.as_deref().unwrap_or("")),
@@ -328,7 +396,14 @@ impl Command for Export {
                 text,
                 bytes,
                 rows.len(),
-                vec![],
+                if withheld.is_empty() {
+                    vec![]
+                } else {
+                    vec![format!(
+                        "left empty, as withheld from you: {}",
+                        withheld.join(", ")
+                    )]
+                },
             );
             made.log(ctx, company_id, "gl", Some((input.from, input.to)), false)
                 .await?;

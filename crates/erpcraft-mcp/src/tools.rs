@@ -228,6 +228,11 @@ fn strip_with(schema: Value, output: bool) -> Value {
                             json!(text.split_whitespace().collect::<Vec<_>>().join(" ")),
                         );
                     }
+                    // Values, not schemas: kept as they are, so that a
+                    // default or an example with a `title` keeps it.
+                    "default" | "examples" | "const" | "enum" => {
+                        out.insert(key, value);
+                    }
                     // Property names are not keywords: a field may be called
                     // `title` or `description`. Each value is a schema.
                     "properties" | "$defs" | "patternProperties" => {
@@ -482,6 +487,25 @@ pub(crate) async fn call(request: &Request<'_>) -> Answer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_in_a_schema_are_not_stripped() {
+        let schema = json!({
+            "type": "object", "title": "T",
+            "default": { "title": "kept", "description": "a  b" },
+            "examples": [{ "title": "kept" }],
+            "properties": { "x": { "title": "X", "const": { "title": "kept" } } },
+        });
+        let out = strip(schema);
+        assert!(out.get("title").is_none());
+        assert_eq!(
+            out["default"],
+            json!({ "title": "kept", "description": "a  b" })
+        );
+        assert_eq!(out["examples"], json!([{ "title": "kept" }]));
+        assert!(out["properties"]["x"].get("title").is_none());
+        assert_eq!(out["properties"]["x"]["const"], json!({ "title": "kept" }));
+    }
 
     #[test]
     fn the_output_schema_describes_what_is_returned() {
