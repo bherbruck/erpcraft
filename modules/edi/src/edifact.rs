@@ -143,6 +143,14 @@ fn read_una(bytes: &[u8], pos: usize) -> Result<Option<Delimiters>, EdiError> {
         ));
     }
     delimiters.check(pos)?;
+    // A decimal mark that is also a separator makes 10,50 two values, or
+    // 10.50 the number 1050: which was meant cannot be told.
+    if delimiters.is_separator(delimiters.decimal) {
+        return Err(EdiError::at(
+            pos,
+            "the UNA segment states a decimal mark that is also one of its separators",
+        ));
+    }
     Ok(Some(delimiters))
 }
 

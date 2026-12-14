@@ -24,6 +24,9 @@ use crate::x12::po850::Party;
 
 /// RMR01: the document paid is an invoice.
 pub const INVOICE: &str = "IV";
+/// RMR01: the document settled is a credit note (the payee's credit to
+/// the payer), its amount below zero.
+pub const CREDIT_NOTE: &str = "CM";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Remittance {
@@ -39,6 +42,14 @@ pub struct Remittance {
     pub date: Option<NaiveDate>,
     /// TRN02: the trace number.
     pub trace: String,
+    /// The currency the amounts are stated in, where the message says
+    /// (REMADV: the MOA's third component); empty when it does not.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub currency: String,
+    /// Other currencies stated beside `currency`: a remittance in more
+    /// than one is not read as one payment.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_currencies: Vec<String>,
     pub parties: Vec<Party>,
     /// Adjustments of the whole payment.
     pub adjustments: Vec<Adjustment>,

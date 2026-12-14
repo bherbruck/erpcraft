@@ -17,7 +17,7 @@ use crate::partner::{self, Partner};
 use crate::proposal::Finding;
 use crate::standalone::{self, Standalone};
 use crate::x12::po850::Party;
-use crate::x12::remit820::{INVOICE, RemitItem, Remittance};
+use crate::x12::remit820::{CREDIT_NOTE, INVOICE, RemitItem, Remittance};
 
 #[derive(sqlx::FromRow)]
 struct Paid {
@@ -120,11 +120,21 @@ pub async fn generate(ctx: &mut Ctx<'_>, payment_id: Uuid, preview: bool) -> Res
                 ),
             ));
         }
+        // What settles a credit note pays less than nothing: it is named
+        // as one, not as an invoice paid below zero.
+        let credit = p.amount < Decimal::ZERO;
         items.push(RemitItem {
-            qualifier: INVOICE.into(),
+            qualifier: if credit { CREDIT_NOTE } else { INVOICE }.into(),
             reference,
             paid: Some(p.amount.normalize()),
-            invoiced: Some(p.invoiced.abs().normalize()),
+            invoiced: Some(
+                if credit {
+                    -p.invoiced.abs()
+                } else {
+                    p.invoiced.abs()
+                }
+                .normalize(),
+            ),
             discount: (!p.discount.is_zero()).then(|| p.discount.normalize()),
             adjustments: vec![],
         });
@@ -146,7 +156,47 @@ pub async fn generate(ctx: &mut Ctx<'_>, payment_id: Uuid, preview: bool) -> Res
             .unwrap_or_default(),
         None => String::new(),
     };
+    let edifact = partner.is_edifact();
+    // A name is free text: an X12 separator in it is replaced as the
+    // guide says (or dropped), never a reason to send nothing. EDIFACT
+    // releases it instead.
+    let (us, vendor) = if edifact {
+        (us, vendor)
+    } else {
+        let spec = crate::guide::spec_for(&mut *ctx.conn, &partner, "820", "out").await?;
+        let free = spec.options.free_text.as_deref();
+        let (clean_us, clean_vendor) = (
+            crate::guide::clean(&us, free),
+            crate::guide::clean(&vendor, free),
+        );
+        for (before, after) in [(&us, &clean_us), (&vendor, &clean_vendor)] {
+            if before != after {
+                findings.push(Finding::note(
+                    "free_text",
+                    None,
+                    format!("The name {before} holds a separator; it is sent as {after}."),
+                ));
+            }
+        }
+        (clean_us, clean_vendor)
+    };
+    // The currency the payment is in, which a REMADV states with every
+    // amount; the 820 here leaves it to the partnership.
+    let currency: String = if edifact {
+        sqlx::query_scalar(
+            "SELECT COALESCE(p.currency, c.base_currency) FROM payment p
+             JOIN document d ON d.id = p.document_id JOIN company c ON c.id = d.company_id
+             WHERE p.document_id = $1",
+        )
+        .bind(payment_id)
+        .fetch_optional(&mut *ctx.conn)
+        .await?
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let remit = Remittance {
+        currency,
         handling: "C".into(),
         amount: Some(total.normalize()),
         credit_debit: "C".into(),
@@ -168,7 +218,6 @@ pub async fn generate(ctx: &mut Ctx<'_>, payment_id: Uuid, preview: bool) -> Res
         items,
         ..Remittance::default()
     };
-    let edifact = partner.is_edifact();
     let d = if edifact {
         partner
             .edifact_envelope(Utc::now().naive_utc(), 0)?

@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::inbound::blocking;
 use crate::outbound;
 use crate::partner::{self, Partner};
-use crate::policy::ORDER_CHANGE;
+use crate::policy::{ORDER_CHANGE, PRICE_ZERO};
 use crate::proposal::{self, Choices, Finding, MessageRow, Severity, divide_price, fits};
 use crate::x12::change860::{self, OrderChange};
 use crate::x12::po850::Line;
@@ -123,6 +123,76 @@ async fn purpose_of(ctx: &mut Ctx<'_>, id: Uuid) -> Result<Option<String>> {
     )
 }
 
+/// A change's own number (BCH05, ORDCHG's BGM) as a number, where it is
+/// one.
+fn sequence(number: &str) -> Option<u64> {
+    let n = number.trim();
+    (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| n.parse().ok())
+        .flatten()
+}
+
+/// A change numbered at or below one applied to the same order already:
+/// an older change delivered late, or the same one again. Applied, it
+/// would undo what the newer one did. Numbers that are not numbers are
+/// not compared (a gap in README's words).
+async fn out_of_order(
+    ctx: &mut Ctx<'_>,
+    row: &MessageRow,
+    change: &OrderChange,
+) -> Result<Option<Finding>> {
+    let Some(this) = sequence(&change.change_number) else {
+        return Ok(None);
+    };
+    let applied: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM edi_message
+         WHERE partner_id = $1 AND direction = 'in' AND message IN ('860', 'ORDCHG')
+           AND business_key = $2 AND state = 'drafted' AND id <> $3
+         ORDER BY created_at",
+    )
+    .bind(row.partner_id)
+    .bind(&change.order_number)
+    .bind(row.id)
+    .fetch_all(&mut *ctx.conn)
+    .await?;
+    let mut newest: Option<(u64, String)> = None;
+    for id in applied {
+        let other = proposal::message_row(ctx, id, false).await?;
+        let Ok(earlier) = change_of(ctx, &other).await else {
+            continue;
+        };
+        if let Some(n) = sequence(&earlier.change_number)
+            && newest.as_ref().is_none_or(|(m, _)| n > *m)
+        {
+            newest = Some((n, earlier.change_number));
+        }
+    }
+    Ok(newest.filter(|(n, _)| *n >= this).map(|(n, number)| {
+        Finding::blocking(
+            if n == this {
+                "change_repeated"
+            } else {
+                "change_older"
+            },
+            None,
+            if n == this {
+                format!(
+                    "Change {} to order {} was applied already: this is the same change sent \
+                     again. Dismiss it.",
+                    change.change_number, change.order_number
+                )
+            } else {
+                format!(
+                    "Change {} to order {} is older than change {number}, applied already: \
+                     applied now it would undo the newer one. Dismiss it, or change the order \
+                     by hand.",
+                    change.change_number, change.order_number
+                )
+            },
+        )
+    }))
+}
+
 /// What a change would do, without doing it.
 pub async fn propose(ctx: &mut Ctx<'_>, message_id: Uuid, lock: bool) -> Result<ChangeProposal> {
     let row = proposal::message_row(ctx, message_id, lock).await?;
@@ -155,6 +225,11 @@ pub async fn propose(ctx: &mut Ctx<'_>, message_id: Uuid, lock: bool) -> Result<
             None,
             format!("A change in the state {other} is not applied."),
         )),
+    }
+    if row.state == "proposed"
+        && let Some(finding) = out_of_order(ctx, &row, &change).await?
+    {
+        findings.push(finding);
     }
     for (position, tag) in &change.unhandled {
         findings.push(Finding::note(
@@ -385,7 +460,46 @@ pub async fn propose(ctx: &mut Ctx<'_>, message_id: Uuid, lock: bool) -> Result<
                 if let Some(p) = line.unit_price
                     && Some(p) != sent_line.partner_price
                 {
-                    match divide_price(p, sent_line.units_per) {
+                    if p < Decimal::ZERO {
+                        findings.push(Finding::blocking(
+                            "price",
+                            Some(id),
+                            format!("Line {id} is changed to a price below zero."),
+                        ));
+                    } else if p.is_zero() {
+                        // As an order's line priced at nothing: the policy
+                        // decides, and asks again when the change is applied.
+                        let decision = ctx
+                            .policy(PRICE_ZERO, partner.company_id)
+                            .await?
+                            .evaluate(proposal::price_zero_facts(&partner, id))?;
+                        match decision {
+                            erpcraft_kernel::Decision::Allowed => {
+                                lc.price_after = Some(Decimal::ZERO);
+                                changed = true;
+                                findings.push(Finding::note(
+                                    "price_zero",
+                                    Some(id),
+                                    format!(
+                                        "Line {id} is changed to a price of nothing, and the \
+                                         policy {PRICE_ZERO} lets it be supplied free."
+                                    ),
+                                ));
+                            }
+                            erpcraft_kernel::Decision::Refused(_) => {
+                                findings.push(Finding::blocking(
+                                    "price_zero",
+                                    Some(id),
+                                    format!(
+                                        "Line {id} is changed to a price of nothing: the policy \
+                                         {PRICE_ZERO} does not let it be supplied free. A person \
+                                         decides, and changes the order by hand."
+                                    ),
+                                ))
+                            }
+                        }
+                    } else {
+                        match divide_price(p, sent_line.units_per) {
                         Some(unit) => {
                             lc.price_after = Some(unit);
                             changed = true;
@@ -399,6 +513,7 @@ pub async fn propose(ctx: &mut Ctx<'_>, message_id: Uuid, lock: bool) -> Result<
                                 sent_line.partner_uom, sent_line.units_per
                             ),
                         )),
+                    }
                     }
                 }
                 if changed {
@@ -475,10 +590,22 @@ pub async fn apply(ctx: &mut Ctx<'_>, message_id: Uuid, accept_notes: bool) -> R
             first.message
         )));
     }
+    // A line changed to nothing asks its policy, line by line, which may
+    // ask for an approval; that it was asked is not a note to accept.
+    let partner: Partner = partner::load(&mut *ctx.conn, row.partner_id).await?;
+    for finding in proposal.findings.iter().filter(|f| f.code == "price_zero") {
+        let line = finding.line.as_deref().unwrap_or_default();
+        ctx.decide(
+            PRICE_ZERO,
+            partner.company_id,
+            proposal::price_zero_facts(&partner, line),
+        )
+        .await?;
+    }
     let notes = proposal
         .findings
         .iter()
-        .filter(|f| f.severity == Severity::Note)
+        .filter(|f| f.severity == Severity::Note && f.code != "price_zero")
         .count();
     if notes > 0 && !accept_notes {
         return Err(Error::validation(format!(
@@ -490,7 +617,6 @@ pub async fn apply(ctx: &mut Ctx<'_>, message_id: Uuid, accept_notes: bool) -> R
         .order
         .clone()
         .ok_or_else(|| Error::internal("a change that would apply names no order"))?;
-    let partner: Partner = partner::load(&mut *ctx.conn, row.partner_id).await?;
     let count = |what: &str| proposal.changes.iter().filter(|c| c.what == what).count();
     ctx.decide(
         ORDER_CHANGE,

@@ -117,6 +117,15 @@ pub async fn propose(ctx: &mut Ctx<'_>, message_id: Uuid, lock: bool) -> Result<
     ctx.require("edi_message:read", row.company_id)?;
     ctx.require("open_item:read", row.company_id)?;
     let remit = remittance_of(ctx, &row).await?;
+    if lock {
+        // One partner's remittances are drafted one at a time: the second
+        // waits for the first to commit, then sees its payment (as a
+        // remittance drafted and as a draft settling the same items).
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('edi.remittance'), hashtext($1::text))")
+            .bind(row.partner_id)
+            .execute(&mut *ctx.conn)
+            .await?;
+    }
     let partner = partner::load(&mut *ctx.conn, row.partner_id).await?;
     let mut findings: Vec<Finding> = serde_json::from_value::<Vec<Finding>>(row.findings.clone())
         .unwrap_or_default()
@@ -136,6 +145,44 @@ pub async fn propose(ctx: &mut Ctx<'_>, message_id: Uuid, lock: bool) -> Result<
             None,
             format!("A remittance in the state {other} is not drafted."),
         )),
+    }
+    // The same payment sent again, under a new control number as partners
+    // do when they resend: the trace number (the check or transfer's,
+    // BGM's document number in a REMADV) names the payment, per partner.
+    if remit.trace.trim().is_empty() {
+        findings.push(Finding::note(
+            "no_trace",
+            None,
+            "The remittance names no trace number: whether it was received before cannot be \
+             told.",
+        ));
+    } else {
+        let earlier: Option<(Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT m.id, d.number FROM edi_message m
+             LEFT JOIN document d ON d.id = m.document_id
+             WHERE m.partner_id = $1 AND m.direction = 'in' AND m.message IN ('820', 'REMADV')
+               AND m.business_key = $2 AND m.id <> $3 AND m.state = 'drafted'
+               AND (d.id IS NULL OR d.status <> 'reversed')
+             ORDER BY m.created_at LIMIT 1",
+        )
+        .bind(row.partner_id)
+        .bind(&remit.trace)
+        .bind(row.id)
+        .fetch_optional(&mut *ctx.conn)
+        .await?;
+        if let Some((_, number)) = earlier {
+            findings.push(Finding::blocking(
+                "duplicate_remittance",
+                None,
+                format!(
+                    "The partner's remittance {} was drafted as a payment already{}: this is \
+                     the same payment sent again. Dismiss it; if it is another payment, the \
+                     partner sends it under its own trace number.",
+                    remit.trace,
+                    number.map(|n| format!(" ({n})")).unwrap_or_default()
+                ),
+            ));
+        }
     }
     for (position, tag) in &remit.unhandled {
         findings.push(Finding::note(
@@ -180,8 +227,14 @@ pub async fn propose(ctx: &mut Ctx<'_>, message_id: Uuid, lock: bool) -> Result<
                 ),
             ));
         }
+        // What is open, less what draft payments already settle of it:
+        // each would be refused at posting for the other.
         let found: Vec<ItemRow> = sqlx::query_as(
             "SELECT i.id, COALESCE(i.txn_amount, i.amount) - COALESCE(i.txn_settled, i.settled)
+                        - COALESCE((SELECT sum(a.amount + a.discount + a.write_off)
+                                    FROM payment_allocation a
+                                    JOIN document pd ON pd.id = a.document_id
+                                    WHERE a.open_item_id = i.id AND pd.status = 'draft'), 0)
                         AS open,
                     COALESCE(i.currency, $4) AS currency, i.doc_date
              FROM open_item i JOIN posting p ON p.id = i.posting_id
@@ -204,7 +257,10 @@ pub async fn propose(ctx: &mut Ctx<'_>, message_id: Uuid, lock: bool) -> Result<
                 if found.is_empty() {
                     format!("No invoice {reference} of the partner's customer is known.")
                 } else {
-                    format!("Invoice {reference} is paid already: nothing is open on it.")
+                    format!(
+                        "Invoice {reference} is paid already: nothing is open on it, counting \
+                         the payments drafted for it."
+                    )
                 },
             )),
             [found] => {
@@ -328,7 +384,69 @@ pub async fn propose(ctx: &mut Ctx<'_>, message_id: Uuid, lock: bool) -> Result<
         });
     }
 
+    // A payment moves whole minor units: an amount finer than its
+    // currency's is not drafted as it stands, nor rounded silently.
+    let currency = currencies
+        .iter()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| base.clone());
+    let decimals: i16 = sqlx::query_scalar("SELECT decimals FROM currency WHERE code = $1")
+        .bind(&currency)
+        .fetch_optional(&mut *ctx.conn)
+        .await?
+        .unwrap_or(2);
+    let fine = |a: &Decimal| a.normalize().scale() > decimals.max(0) as u32;
+    let too_fine: Vec<Decimal> = remit
+        .amount
+        .iter()
+        .chain(lines.iter().flat_map(|l| [&l.paid, &l.discount]))
+        .filter(|a| fine(a))
+        .copied()
+        .collect();
+    if let Some(first) = too_fine.first() {
+        findings.push(Finding::blocking(
+            "precision",
+            None,
+            format!(
+                "The remittance states {first}, finer than {currency} is paid in ({decimals} \
+                 decimals): a person decides what was paid."
+            ),
+        ));
+    }
+    // BPR03: a debit is the payer taking money, not paying it; BPR01
+    // other than the payment with its advice (C) or the advice alone (I)
+    // is something this module does not draft.
+    if remit.credit_debit == "D" {
+        findings.push(Finding::blocking(
+            "debit",
+            None,
+            "The remittance is a debit (BPR03 D): the partner takes money rather than pays it. \
+             A person decides.",
+        ));
+    }
+    if !matches!(remit.handling.as_str(), "" | "C" | "I") {
+        findings.push(Finding::blocking(
+            "handling",
+            None,
+            format!(
+                "The remittance is handled as {} (BPR01), which this module does not draft as \
+                 a payment: a person decides.",
+                remit.handling
+            ),
+        ));
+    }
     let paid: Decimal = lines.iter().map(|l| l.paid).sum();
+    if remit.amount.is_none() {
+        findings.push(Finding::note(
+            "no_total",
+            None,
+            format!(
+                "The remittance states no total of the payment: what it pays is taken as the \
+                 sum of its documents, {paid}. Check it against the money received."
+            ),
+        ));
+    }
     if let Some(amount) = remit.amount
         && amount != paid
     {
@@ -338,6 +456,30 @@ pub async fn propose(ctx: &mut Ctx<'_>, message_id: Uuid, lock: bool) -> Result<
             format!(
                 "The payment is {amount} and the documents it pays come to {paid}: a person \
                  decides what was paid."
+            ),
+        ));
+    }
+    if !remit.other_currencies.is_empty() {
+        findings.push(Finding::blocking(
+            "currency",
+            None,
+            format!(
+                "The remittance states its amounts in more than one currency ({}, {}): one \
+                 payment pays one currency.",
+                remit.currency,
+                remit.other_currencies.join(", ")
+            ),
+        ));
+    } else if !remit.currency.is_empty()
+        && let Some(other) = currencies.iter().find(|c| **c != remit.currency)
+    {
+        findings.push(Finding::blocking(
+            "currency",
+            None,
+            format!(
+                "The remittance pays in {} and the invoices it names are in {other}: a person \
+                 decides what was paid.",
+                remit.currency
             ),
         ));
     }
@@ -470,8 +612,10 @@ impl Command for ProposeRemittance {
              anything: per invoice it names, the open item found, what is open, paid and taken \
              as discount; and every amount it deducts, with its reason code. An invoice that is \
              not found or not open, one dated after the payment, an amount more than is open, \
-             or a total that does not agree is blocking. A deduction is never booked: it is a \
-             note for a person unless the policy edi_remittance.deduction takes it.",
+             a total that does not agree, the same payment drafted before (the partner's trace \
+             number), another currency than the invoices', or a fraction of a minor unit is \
+             blocking; what is open counts draft payments. A deduction is never booked: it is \
+             a note for a person unless the policy edi_remittance.deduction takes it.",
         )
         .permission("edi_message:read")
         .label("Remittance proposal")

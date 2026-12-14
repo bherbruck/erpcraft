@@ -809,7 +809,7 @@ pub fn violations(constraints: &[Constraint], segments: &[Segment]) -> Vec<Strin
 
 // ------------------------------------------------------------- options out
 
-fn clean(text: &str, free: Option<&str>) -> String {
+pub(crate) fn clean(text: &str, free: Option<&str>) -> String {
     text.chars()
         .map(|c| {
             if "*~>^:+'?".contains(c) {

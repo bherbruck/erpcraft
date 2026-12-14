@@ -7,27 +7,39 @@
 //! with its reason and `MOA` 5 its amount for an adjustment of the whole
 //! payment; then per document paid a `DOC` (380 an invoice) with its
 //! number, `MOA` 12 what is paid of it, 77 what it came to, 52 the
-//! discount, and its own `AJT` and `MOA` 5. (These codes are this module's
-//! choice and not checked against the directory.)
+//! discount, and its own `AJT` and `MOA` 5. An `MOA` may name the
+//! currency of its amount in its third component. (These codes are this
+//! module's choice and not checked against the directory.)
 
 use crate::edifact::Message;
-use crate::edifact::common::{dtm, moa, nad, read_dtm, read_nad, read_num, seg};
+use crate::edifact::common::{dtm, moa, nad, num, read_dtm, read_nad, read_num, seg};
 use crate::edifact::contrl::{MISSING, NOT_SUPPORTED, Verdict};
 use crate::segment::{Delimiters, Segment};
-use crate::x12::remit820::{Adjustment, INVOICE, RemitItem, Remittance};
+use crate::x12::remit820::{Adjustment, CREDIT_NOTE, INVOICE, RemitItem, Remittance};
+use rust_decimal::Decimal;
 
-fn adjustment(a: &Adjustment, mark: u8, out: &mut Vec<Segment>) {
+/// An `MOA`, with the remittance's currency when it names one.
+fn money(qualifier: &str, amount: Decimal, mark: u8, currency: &str) -> Segment {
+    if currency.is_empty() {
+        moa(qualifier, amount, mark)
+    } else {
+        seg("MOA", vec![comps![qualifier, num(amount, mark), currency]])
+    }
+}
+
+fn adjustment(a: &Adjustment, mark: u8, currency: &str, out: &mut Vec<Segment>) {
     out.push(seg(
         "AJT",
         vec![comps![a.reason.clone()], comps![a.reference.clone()]],
     ));
     if let Some(amount) = a.amount {
-        out.push(moa("5", amount, mark));
+        out.push(money("5", amount, mark, currency));
     }
 }
 
 pub fn body(remit: &Remittance, d: &Delimiters) -> Vec<Segment> {
     let mark = d.decimal;
+    let cur = remit.currency.as_str();
     let mut out = vec![seg(
         "BGM",
         vec![comps!["481"], comps![remit.trace.clone()], comps!["9"]],
@@ -36,31 +48,35 @@ pub fn body(remit: &Remittance, d: &Delimiters) -> Vec<Segment> {
         out.push(dtm("137", date));
     }
     if let Some(amount) = remit.amount {
-        out.push(moa("9", amount, mark));
+        out.push(money("9", amount, mark, cur));
     }
     out.extend(remit.parties.iter().map(nad));
     for a in &remit.adjustments {
-        adjustment(a, mark, &mut out);
+        adjustment(a, mark, cur, &mut out);
     }
     for item in &remit.items {
         out.push(seg(
             "DOC",
             vec![
-                comps![if item.qualifier == INVOICE { "380" } else { "" }],
+                comps![match item.qualifier.as_str() {
+                    INVOICE => "380",
+                    CREDIT_NOTE => "381",
+                    _ => "",
+                }],
                 comps![item.reference.clone()],
             ],
         ));
         if let Some(a) = item.paid {
-            out.push(moa("12", a, mark));
+            out.push(money("12", a, mark, cur));
         }
         if let Some(a) = item.invoiced {
-            out.push(moa("77", a, mark));
+            out.push(money("77", a, mark, cur));
         }
         if let Some(a) = item.discount {
-            out.push(moa("52", a, mark));
+            out.push(money("52", a, mark, cur));
         }
         for a in &item.adjustments {
-            adjustment(a, mark, &mut out);
+            adjustment(a, mark, cur, &mut out);
         }
     }
     out.push(seg("UNS", vec![comps!["S"]]));
@@ -92,6 +108,18 @@ pub fn read(message: &Message, d: &Delimiters) -> (Remittance, Verdict) {
         }
         let tag = segment.tag.as_str();
         let value = || read_num(segment.component(1, 2), d);
+        if tag == "MOA" {
+            let currency = segment.component(1, 3);
+            if !currency.is_empty() {
+                if remit.currency.is_empty() {
+                    remit.currency = currency.to_owned();
+                } else if remit.currency != currency
+                    && !remit.other_currencies.iter().any(|c| c == currency)
+                {
+                    remit.other_currencies.push(currency.to_owned());
+                }
+            }
+        }
         let qualifier = segment.component(1, 1);
         if tag != "MOA"
             && let Some(a) = open.take()
@@ -116,10 +144,10 @@ pub fn read(message: &Message, d: &Delimiters) -> (Remittance, Verdict) {
                 })
             }
             "DOC" => remit.items.push(RemitItem {
-                qualifier: if segment.get(1) == "380" {
-                    INVOICE.into()
-                } else {
-                    segment.get(1).to_owned()
+                qualifier: match segment.get(1) {
+                    "380" => INVOICE.into(),
+                    "381" => CREDIT_NOTE.into(),
+                    other => other.to_owned(),
                 },
                 reference: segment.get(2).to_owned(),
                 ..RemitItem::default()
