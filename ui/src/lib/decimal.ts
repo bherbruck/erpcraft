@@ -61,6 +61,22 @@ export function formatDecimal(value: string, options: DecimalFormat = {}): strin
   return fraction ? `${head}${decimal}${fraction}` : head;
 }
 
+/**
+ * A decimal string rounded half away from zero to `places` decimals: for showing a figure such as
+ * days outstanding, never for an amount that is kept. Exact, on strings and BigInt.
+ */
+export function roundDecimal(value: string, places: number): string {
+  const match = DECIMAL.exec(value.trim());
+  if (!match) return value;
+  const [, sign = "", integer = "0", fraction = ""] = match;
+  const scaled = BigInt(integer + (fraction + "0".repeat(places + 1)).slice(0, places + 1));
+  const text = ((scaled + 5n) / 10n).toString().padStart(places + 1, "0");
+  const head = text.slice(0, text.length - places) || "0";
+  const tail = places > 0 ? text.slice(-places) : "";
+  const zero = /^0+$/.test(head + tail);
+  return `${sign && !zero ? "-" : ""}${head}${tail ? `.${tail}` : ""}`;
+}
+
 /** True for "0", "0.00", "-0.0". */
 export function isZeroDecimal(value: string): boolean {
   const match = DECIMAL.exec(value.trim());

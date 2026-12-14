@@ -82,6 +82,9 @@ export function withNamedRefs<T>(namer: RefNamer, work: () => T): T {
   }
 }
 
+/** The references being written out, to stop at one that refers to itself. */
+const resolving = new Set<string>();
+
 /** The TypeScript type of the values a schema accepts. */
 export function schemaToType(schema: Json | undefined, root: JsonObject, indent: string): string {
   if (schema === undefined || schema === true) return "Json";
@@ -90,7 +93,18 @@ export function schemaToType(schema: Json | undefined, root: JsonObject, indent:
 
   if (typeof schema.$ref === "string") {
     const name = refNamer?.(schema.$ref, root) ?? null;
-    const referenced = name ?? schemaToType(resolveRef(schema.$ref, root), root, indent);
+    // A type that holds itself (an element of a guide that nests elements) is written out once;
+    // inside itself it is any JSON.
+    if (name === null && resolving.has(schema.$ref)) return "Json";
+    let referenced = name;
+    if (referenced === null) {
+      resolving.add(schema.$ref);
+      try {
+        referenced = schemaToType(resolveRef(schema.$ref, root), root, indent);
+      } finally {
+        resolving.delete(schema.$ref);
+      }
+    }
     // A reference with properties of its own beside it, such as the tag of a union member.
     return isObject(schema.properties) ? `${referenced} & ${objectType(schema, root, indent)}` : referenced;
   }
@@ -100,7 +114,13 @@ export function schemaToType(schema: Json | undefined, root: JsonObject, indent:
     const options = schema[key];
     if (Array.isArray(options)) {
       const parts = [...new Set(options.map((option) => schemaToType(option, root, indent)))];
-      return parts.join(" | ") || "never";
+      const union = parts.join(" | ") || "never";
+      // Properties every variant shares, written beside the variants (a tagged union with common fields).
+      if (isObject(schema.properties)) {
+        const { [key]: _variants, ...common } = schema;
+        return `(${union}) & ${objectType(common, root, indent)}`;
+      }
+      return union;
     }
   }
   if (Array.isArray(schema.type)) {

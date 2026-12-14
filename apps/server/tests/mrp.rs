@@ -237,16 +237,30 @@ async fn a_three_level_bike_is_planned_back_from_its_dates_at_two_sites() {
 
     // Drafted from the plan: a production order per planned order to make,
     // purchase orders for the tubes, expected when they are due.
+    // The frames first, as a planner who picked them would: east one,
+    // west two.
+    let frames = ok(
+        &t,
+        "planning.draft_production_orders",
+        json!({ "company_id": w.c, "doc_date": "2026-12-01", "release_by": "2026-12-31",
+                "item_ids": [w.frame] }),
+    )
+    .await;
+    assert_eq!(
+        frames["production_order_ids"].as_array().unwrap().len(),
+        3,
+        "{frames}"
+    );
     let made = ok(
         &t,
         "planning.draft_production_orders",
         json!({ "company_id": w.c, "doc_date": "2026-12-01", "release_by": "2026-12-31" }),
     )
     .await;
-    // East: a bike, a frame; west: two bikes, two frames.
+    // Then the rest. East: a bike; west: two bikes.
     assert_eq!(
         made["production_order_ids"].as_array().unwrap().len(),
-        6,
+        3,
         "{made}"
     );
     let bought = ok(

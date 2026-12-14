@@ -32,6 +32,7 @@ import {
   COMPANY,
   canDoc,
   canEntity,
+  canRun,
   childEntities,
   commandInputs,
   createCommand,
@@ -49,11 +50,14 @@ import { paths } from "@/lib/paths";
 import { newKey } from "@/lib/text";
 import { useUrlState } from "@/lib/url-state";
 import { useAsync } from "@/lib/use-async";
+import { As2Certificates } from "./as2-certificates";
 import { AttachedRecords } from "./attached-records";
+import { BudgetLines } from "./budget-lines";
 import { ChildRecords } from "./child-records";
 import { CommandCreatePage } from "./command-create";
 import { LogoPanel, SmtpPanel } from "./company-settings";
 import { EDI_MESSAGE, EdiProposalPanel } from "./edi";
+import { EDI_TRANSPORT } from "./edi-transport-form";
 import { NotFoundPage } from "./not-found";
 import { isParty, PartyPanel } from "./party-details";
 import { policyRuleForm } from "./policy-rule";
@@ -376,6 +380,8 @@ function EntityForm({ entity, id, custom }: { entity: EntityMeta; id: string | n
     () =>
       original
         ? recordActions(meta, entity.name, typeof state === "string" ? state : null, (name) => name in LINE_PICKERS)
+            // A transport is changed on its own form, which asks only for what its kind uses.
+            .filter((action) => !(entity.name === EDI_TRANSPORT && action.action === "update"))
         : [],
     [meta, entity.name, original, state],
   );
@@ -528,6 +534,13 @@ function EntityForm({ entity, id, custom }: { entity: EntityMeta; id: string | n
                   </Button>
                 ))
               : null}
+            {!isNew && original && entity.name === EDI_TRANSPORT && canRun(meta, "edi_transport.update") ? (
+              <Button asChild variant="outline">
+                <Link to={`${paths.entityRecord(code, entity.name, original.id)}/edit`}>
+                  {t("transport.edit_button")}
+                </Link>
+              </Button>
+            ) : null}
             {!isNew ? (
               <ActionButtons
                 actions={actions}
@@ -695,6 +708,9 @@ function EntityForm({ entity, id, custom }: { entity: EntityMeta; id: string | n
         {original && entity.name === COMPANY ? <SmtpPanel companyId={original.id} /> : null}
         {original && isParty(entity.name) ? <PartyPanel partyType={entity.name} id={original.id} /> : null}
         {original && entity.name === EDI_MESSAGE ? <EdiProposalPanel messageId={original.id} /> : null}
+        {original && entity.name === EDI_TRANSPORT && original.kind === "as2" ? (
+          <As2Certificates transportId={original.id} version={original._version} />
+        ) : null}
         {original ? <AttachedRecords entity={entity} id={original.id} /> : null}
         {original
           ? treesLinkingTo(meta, entity).map(({ tree, field }) => (
@@ -709,9 +725,13 @@ function EntityForm({ entity, id, custom }: { entity: EntityMeta; id: string | n
             ))
           : null}
         {original && children.length > 0
-          ? children.map((child) => (
-              <ChildRecords key={child.name} parent={entity} parentId={original.id} child={child} />
-            ))
+          ? children.map((child) =>
+              child.name === "budget_line" ? (
+                <BudgetLines key={child.name} budget={original} />
+              ) : (
+                <ChildRecords key={child.name} parent={entity} parentId={original.id} child={child} />
+              ),
+            )
           : null}
       </div>
 

@@ -23,9 +23,12 @@ import { pageFromUrl, useUrlState } from "@/lib/url-state";
 import { useAsync } from "@/lib/use-async";
 import { AccountLedgerPage } from "./account-ledger";
 import { AgingPage } from "./aging";
+import { AnalysisDashboardPage } from "./analysis-dashboard";
 import { BankReconciliationPage } from "./bank-reconciliation";
+import { BudgetReportPage } from "./budget-report";
 import { AssetRegisterPage, AssetSchedulePage } from "./fixed-assets";
 import { LotsPage, LotTracePage } from "./lots";
+import { MrpPage } from "./mrp";
 import { NotFoundPage } from "./not-found";
 import { OpenItemsPage } from "./open-items";
 import { BalanceSheetPage, IncomeStatementPage } from "./statements";
@@ -46,6 +49,9 @@ const CUSTOM: Record<string, () => ReactNode> = {
   "asset.schedule": AssetSchedulePage,
   "stock.lots": LotsPage,
   "stock.trace": LotTracePage,
+  "planning.mrp": MrpPage,
+  "analysis.kpis": AnalysisDashboardPage,
+  "budget.report": BudgetReportPage,
 };
 
 export function ReportPage() {

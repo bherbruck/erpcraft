@@ -7,6 +7,7 @@ import type { DocTypeMeta, DocumentSummary, JsonObject } from "@/api/types";
 import { useApp, useCompany } from "@/app/context";
 import { BulkBar, type BulkResult, BulkResults } from "@/components/bulk-actions";
 import { Button } from "@/components/button";
+import { CompanyActions } from "@/components/company-actions";
 import { currencyInHeader } from "@/components/decimal-value";
 import { fieldColumn, ListGrid } from "@/components/list-grid";
 import { Lookup } from "@/components/lookup";
@@ -250,6 +251,7 @@ function DocumentList({ docType }: { docType: DocTypeMeta }) {
         title={docType.plural}
         actions={
           <>
+            <CompanyActions resource={docType.name} onDone={list.reload} />
             {makers.map((command) => (
               <Button key={command.name} asChild variant="outline">
                 <Link to={paths.run(code, command.name)}>{command.label}</Link>

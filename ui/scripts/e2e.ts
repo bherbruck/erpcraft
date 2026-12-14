@@ -216,6 +216,17 @@ async function headerButtons(): Promise<string[]> {
   return JSON.parse(String(texts)) as string[];
 }
 
+/** Chooses an action in the header's "More actions" menu. */
+async function moreAction(item: string): Promise<void> {
+  const opened = await browser.evaluate(
+    `(() => { const t = document.querySelector("[data-more-actions]"); if (!t) return false; t.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, pointerType: "mouse" })); return true; })()`,
+  );
+  if (opened !== true) throw new Error("no More actions menu");
+  await browser.settle();
+  await browser.click(item, "[role=menuitem]");
+  await browser.settle();
+}
+
 /** What the header's "More actions" menu offers, read by opening it and closing it again. */
 async function moreActions(): Promise<string[]> {
   const opened = await browser.evaluate(
@@ -683,6 +694,9 @@ async function flowChecks(): Promise<void> {
   check("Pay drafts the payment and opens it", /\/d\/payment\/[0-9a-f-]{36}$/.test(paymentPath), paymentPath);
   const paymentId = paymentPath.split("/").pop() ?? "";
   made.push(["payment", paymentId]);
+  // The open item is named once its label arrives.
+  await browser.settle();
+  for (let attempt = 0; attempt < 30 && !(await textOf("main")).includes(number); attempt += 1) await Bun.sleep(200);
   check("the draft payment settles the invoice", (await textOf("main")).includes(number), await textOf("main"));
   await browser.click("Post");
   const paymentPreview = await textOf("[role=dialog]");
@@ -821,6 +835,376 @@ async function gridRows(): Promise<string[]> {
       ),
     ),
   ) as string[];
+}
+
+/** The MRP workbench: the seed's gears planned from a customer's order, chosen and drafted. */
+async function mrpChecks(): Promise<void> {
+  const companyId = asString((await first("company", { code: "OHIO" }))?.id);
+  if (!(await first("item", { code: "GEAR" }))) throw new Error("the seed data is missing; run `bun run seed` first");
+  await open("/c/OHIO/r/planning.mrp");
+  await browser.settle();
+  const rows = await gridRows();
+  check(
+    "the gears a customer wants are planned, with what they are for",
+    rows.some((row) => row.includes("GEAR") && row.includes(ui("mrp.peg.sales_order"))),
+    rows.join(" | "),
+  );
+  await browser.choose(ui("mrp.choose_one", { item: "GEAR", date: "" }).trim());
+  await browser.click(ui("mrp.draft_buy", { count: 1 }));
+  await dialogClick(ui("mrp.draft_buy_go"));
+  await browser.settle();
+  const drafted = asArray(
+    asObject(
+      await session.run("document.list", {
+        doc_type: "purchase_order",
+        company_id: companyId,
+        status: "draft",
+        where: "record.memo == 'Drafted by planning (MRP)'",
+        limit: 20,
+      }),
+    ).items,
+  ).map((doc) => asString(asObject(doc).id));
+  for (const id of drafted) {
+    cleanup.push(() => session.run("document.delete", { doc_type: "purchase_order", id }).catch(() => null));
+  }
+  const text = await browser.text();
+  check("drafting names the orders it drafted", text.includes(ui("mrp.drafted", { count: 1 })), text.slice(0, 400));
+  check("a purchase order was drafted from the plan", drafted.length === 1, String(drafted.length));
+  const after = await gridRows();
+  check(
+    "planned again, the gears no longer need an order",
+    !after.some((row) => row.includes("GEAR")),
+    after.join(" | "),
+  );
+}
+
+/** Budgets: a month of the demo budget typed in its grid and saved, then set against what was posted. */
+async function budgetChecks(): Promise<void> {
+  const companyId = asString((await first("company", { code: "OHIO" }))?.id);
+  const budget = await first("budget", { company_id: companyId, code: "B2026" });
+  if (!budget) throw new Error("the seed data is missing; run `bun run seed` first");
+  const budgetId = asString(budget.id);
+  const restore = () =>
+    session
+      .run("budget.import", { id: budgetId, csv: "account,month,amount\n4000,2026-01,500.00\n" })
+      .catch(() => null);
+  cleanup.push(restore);
+  await open(`/c/OHIO/e/budget/${budgetId}`);
+  await browser.settle();
+  await typeInCell("2026-01", 0, num("650"));
+  check(
+    "a changed cell is counted before it is saved",
+    (await browser.text()).includes(ui("budget.changed", { count: 1 })),
+  );
+  await browser.click(ui("budget.save"));
+  await browser.settle();
+  const lines = asArray(
+    asObject(await session.run("entity.list", { entity: "budget_line", filters: { budget_id: budgetId }, limit: 100 }))
+      .items,
+  ).map(asObject);
+  const january = lines.find(
+    (line) => String(line.month).startsWith("2026-01") && /^650(\.0+)?$/.test(String(line.amount)),
+  );
+  check("saving the grid replaced the month's line on the server", january !== undefined);
+  await open(`/c/OHIO/r/budget.report?budget=${budgetId}`);
+  await browser.settle();
+  const rows = await gridRows();
+  check(
+    "budget against actual shows the account with its budget for the year",
+    rows.some((row) => row.includes("4000") && row.includes("6,150.00")),
+    rows.join(" | "),
+  );
+}
+
+/** The key figures page: tiles from analysis.kpis, the top customers, and the analysis reports. */
+async function dashboardChecks(): Promise<void> {
+  await open("/c/OHIO/r/analysis.kpis");
+  await browser.settle();
+  const text = await browser.text();
+  check(
+    "the key figures are shown as tiles",
+    text.includes(ui("dashboard.revenue")) && text.includes(ui("dashboard.dso")),
+  );
+  check(
+    "the top customers are listed by net sales",
+    text.includes(ui("dashboard.top_customers")) && text.includes("Buyer LLC"),
+  );
+  check("every analysis report is a link from here", text.includes(ui("dashboard.reports")));
+}
+
+/** Clicks the dialog's button if a dialog opened for the action; an action that only drafts runs at once. */
+async function confirmIfAsked(label: string): Promise<void> {
+  await browser.settle();
+  if ((await browser.evaluate(`document.querySelector("[role=dialog]") !== null`)) === true) await dialogClick(label);
+  await browser.settle();
+}
+
+const daysFromToday = (days: number): string => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+
+/** Quotes: one issued and accepted into a sales order, one issued and lost with its reason. */
+async function quoteChecks(): Promise<void> {
+  const companyId = asString((await first("company", { code: "OHIO" }))?.id);
+  const customer = await first("customer", { code: "C001" });
+  const widget = await first("item", { code: "WIDGET" });
+  const warehouse = await first("warehouse", { company_id: companyId, code: "MAIN" });
+  if (!customer || !widget || !warehouse) throw new Error("the seed data is missing; run `bun run seed` first");
+  const quote = async (memo: string): Promise<string> =>
+    asString(
+      asObject(
+        await session.run("document.create", {
+          doc_type: "sales_quote",
+          company_id: companyId,
+          doc_date: daysFromToday(0),
+          memo,
+          body: {
+            customer_id: asString(customer.id),
+            valid_until: daysFromToday(30),
+            lines: [
+              { item_id: asString(widget.id), warehouse_id: asString(warehouse.id), qty: "2", unit_price: "10.00" },
+            ],
+          },
+        }),
+      ).id,
+    );
+  const won = await quote(`E2E quote ${stamp}`);
+  await open(`/c/OHIO/d/sales_quote/${won}`);
+  await browser.click("Issue");
+  await confirmIfAsked("Issue");
+  const issued = asObject(await session.run("document.get", { doc_type: "sales_quote", id: won }));
+  check("a quote is issued from its page", issued.status === "issued", String(issued.status));
+  await browser.click("Accept");
+  await confirmIfAsked("Accept");
+  const location = await browser.location();
+  const orderId = /\/d\/sales_order\/([0-9a-f-]{36})$/.exec(location)?.[1];
+  if (orderId)
+    cleanup.push(() => session.run("document.delete", { doc_type: "sales_order", id: orderId }).catch(() => null));
+  check("accepting the quote opens the sales order it became", orderId !== undefined, location);
+  const accepted = asObject(await session.run("document.get", { doc_type: "sales_quote", id: won }));
+  check(
+    "the quote is won and names its order",
+    accepted.status === "won" && asObject(accepted.body).order_id === orderId,
+    JSON.stringify(accepted.body).slice(0, 300),
+  );
+
+  const lost = await quote(`E2E lost quote ${stamp}`);
+  await session.run("sales_quote.issue", { id: lost });
+  await open(`/c/OHIO/d/sales_quote/${lost}`);
+  await browser.click("Lose");
+  await browser.fill("#action-reason", "Price");
+  // The preview runs again once the reason has been typed.
+  await Bun.sleep(600);
+  await browser.settle();
+  await dialogClick("Lose");
+  await browser.settle();
+  const after = asObject(await session.run("document.get", { doc_type: "sales_quote", id: lost }));
+  check(
+    "a quote is lost with the reason given",
+    after.status === "lost" && asObject(after.body).reason === "Price",
+    JSON.stringify(after).slice(0, 300),
+  );
+}
+
+/** Recurring invoices: a template made, then run from its list, which drafts the invoice due today. */
+async function recurringChecks(): Promise<void> {
+  const companyId = asString((await first("company", { code: "OHIO" }))?.id);
+  const customer = await first("customer", { code: "C001" });
+  const revenue = await first("account", { company_id: companyId, code: "4000" });
+  if (!customer || !revenue) throw new Error("the seed data is missing; run `bun run seed` first");
+  const template = asObject(
+    await session.run("entity.create", {
+      entity: "recurring_invoice",
+      data: {
+        company_id: companyId,
+        code: `E2E${stamp}`,
+        name: "E2E support contract",
+        customer_id: asString(customer.id),
+        frequency: "monthly",
+        starts_on: daysFromToday(0),
+        post: false,
+      },
+    }),
+  );
+  const templateId = asString(template.id);
+  const line = asObject(
+    await session.run("entity.create", {
+      entity: "recurring_invoice_line",
+      data: {
+        recurring_invoice_id: templateId,
+        line_no: 1,
+        account_id: asString(revenue.id),
+        description: "Support",
+        qty: "1",
+        unit_price: "9.99",
+      },
+    }),
+  );
+  cleanup.push(async () => {
+    const made = asArray(
+      asObject(
+        await session.run("document.list", {
+          doc_type: "sales_invoice",
+          company_id: companyId,
+          where: `record.memo == 'Recurring invoice E2E${stamp}'`,
+          limit: 20,
+        }),
+      ).items,
+    );
+    for (const doc of made)
+      await session
+        .run("document.delete", { doc_type: "sales_invoice", id: asString(asObject(doc).id) })
+        .catch(() => null);
+    await session.run("entity.delete", { entity: "recurring_invoice_line", id: asString(line.id) }).catch(() => null);
+    await session.run("entity.delete", { entity: "recurring_invoice", id: templateId }).catch(() => null);
+  });
+  await open("/c/OHIO/e/recurring_invoice");
+  await browser.click("Run");
+  await dialogClick("Run");
+  await browser.settle();
+  const made = asArray(
+    asObject(
+      await session.run("document.list", {
+        doc_type: "sales_invoice",
+        company_id: companyId,
+        where: `record.memo == 'Recurring invoice E2E${stamp}'`,
+        limit: 20,
+      }),
+    ).items,
+  );
+  check(
+    "running the recurring invoices from their list drafts the one due today",
+    made.length === 1,
+    String(made.length),
+  );
+}
+
+/** Collections: statements to every customer, previewed; a dunning run proposed and reviewed. */
+async function collectionChecks(): Promise<void> {
+  const companyId = asString((await first("company", { code: "OHIO" }))?.id);
+  await open("/c/OHIO/d/customer_statement");
+  await browser.click("Issue all");
+  await browser.setDate("#action-from_date", "2026-01-01");
+  await browser.setDate("#action-date", "2026-06-30");
+  await browser.settle();
+  const preview = await textOf("[role=dialog]");
+  check(
+    "issuing every statement is previewed first",
+    preview.length > 0 && !preview.includes(ui("preview.failed", { action: "Issue all" })),
+    preview.slice(0, 300),
+  );
+  await dialogClick(ui("action.cancel"));
+
+  let level = await first("dunning_level", { company_id: companyId, level: "1" });
+  if (!level) {
+    level = asObject(
+      await session.run("entity.create", {
+        entity: "dunning_level",
+        data: { company_id: companyId, level: 1, name: "E2E first reminder", days_overdue: 1 },
+      }),
+    );
+    const levelId = asString(level.id);
+    cleanup.push(() => session.run("entity.delete", { entity: "dunning_level", id: levelId }).catch(() => null));
+  }
+  const run = asObject(
+    await session.run("document.create", {
+      doc_type: "dunning_run",
+      company_id: companyId,
+      doc_date: daysFromToday(0),
+      memo: `E2E dunning ${stamp}`,
+      body: { lines: [], letters: [] },
+    }),
+  );
+  const runId = asString(run.id);
+  cleanup.push(() => session.run("dunning_run.cancel", { id: runId }).catch(() => null));
+  await open(`/c/OHIO/d/dunning_run/${runId}`);
+  await browser.click("Propose");
+  await confirmIfAsked("Propose");
+  const proposed = asObject(await session.run("document.get", { doc_type: "dunning_run", id: runId }));
+  const lines = asArray(asObject(proposed.body).lines);
+  const rows = await gridRows();
+  check(
+    "a dunning run proposes the overdue items, shown for review",
+    lines.length > 0 && rows.length >= lines.length,
+    `${lines.length} lines, ${rows.length} rows`,
+  );
+}
+
+/** Commissions: a run proposed for a period and reviewed, then cancelled. */
+async function commissionChecks(): Promise<void> {
+  const companyId = asString((await first("company", { code: "OHIO" }))?.id);
+  const run = asObject(
+    await session.run("document.create", {
+      doc_type: "commission_run",
+      company_id: companyId,
+      doc_date: daysFromToday(0),
+      memo: `E2E commissions ${stamp}`,
+      body: { from_date: "2026-01-01", to_date: daysFromToday(0), lines: [], items: [] },
+    }),
+  );
+  const runId = asString(run.id);
+  cleanup.push(() => session.run("commission_run.cancel", { id: runId }).catch(() => null));
+  await open(`/c/OHIO/d/commission_run/${runId}`);
+  const buttons = await headerButtons();
+  check("a draft commission run offers Propose", buttons.includes("Propose"), buttons.join(", "));
+  await browser.click("Propose");
+  await browser.settle();
+  const text = await browser.text();
+  check(
+    "proposing says what was earned, or why nothing was",
+    text.includes("Commission run") || text.includes(ui("preview.failed", { action: "Propose" })),
+    text.slice(0, 300),
+  );
+  if ((await browser.evaluate(`document.querySelector("[role=dialog]") !== null`)) === true) {
+    await dialogClick(ui("action.cancel"));
+  }
+  await moreAction("Cancel");
+  await browser.settle();
+  // The dialog's own Cancel closes it; the action's button, also named Cancel, is the last one.
+  await browser.evaluate(
+    `[...document.querySelectorAll("[role=dialog] button")].filter((b) => b.textContent.trim() === "Cancel" && !b.disabled).at(-1)?.click()`,
+  );
+  await browser.settle();
+  const after = asObject(await session.run("document.get", { doc_type: "commission_run", id: runId }));
+  check("a commission run is cancelled from its page", after.status === "cancelled", String(after.status));
+}
+
+/** EDI transports: an AS2 one made on its own form, which shows our certificate, then changed. */
+async function transportChecks(): Promise<void> {
+  const certificate = readFileSync(resolve(import.meta.dir, "fixtures/as2-partner.pem"), "utf8");
+  await open("/c/OHIO/e/edi_transport/new");
+  await browser.select("#transport-kind", "as2");
+  await browser.settle();
+  const form = await textOf("main");
+  check(
+    "an AS2 transport asks for what AS2 needs, not a mailbox",
+    form.includes("Their as2") || form.includes("Partner's AS2 identifier"),
+    form.slice(0, 400),
+  );
+  check("and not for an SFTP host", !form.includes("Host key"));
+  await browser.fill("#transport-code", `A${stamp}`);
+  await browser.fill("#transport-name", "E2E AS2 partner");
+  await browser.fill("#transport-as2_url", "https://example.com/as2");
+  await browser.fill("#transport-our_as2_id", `OHIO-${stamp}`);
+  await browser.fill("#transport-their_as2_id", `PARTNER-${stamp}`);
+  await browser.fill("#transport-their_certificate", certificate);
+  await browser.click("Create transport");
+  await browser.settle();
+  const location = await browser.location();
+  const id = /\/e\/edi_transport\/([0-9a-f-]{36})$/.exec(location)?.[1];
+  if (id) cleanup.push(() => session.run("edi_transport.delete", { id }).catch(() => null));
+  check("creating the transport opens it", id !== undefined, location);
+  const page = await textOf("main");
+  check(
+    "its page shows our certificate to give the partner, never a private key",
+    page.includes(ui("as2.certificates")) && page.includes("BEGIN CERTIFICATE") && !page.includes("PRIVATE KEY"),
+    page.slice(0, 400),
+  );
+  await browser.click(ui("transport.edit_button"), "a");
+  await browser.settle();
+  await browser.fill("#transport-name", "E2E AS2 partner (changed)");
+  await browser.click("Update transport");
+  await browser.settle();
+  const after = id ? asObject(await session.run("entity.get", { entity: "edi_transport", id })) : {};
+  check("the transport is changed on its form", after.name === "E2E AS2 partner (changed)", String(after.name));
 }
 
 /** Payment runs: proposed, reviewed with holds, approved, posted, and the bank file. */
@@ -2179,6 +2563,14 @@ const groups: [string, () => Promise<void>][] = [
   ["sites and transfers", transferChecks],
   ["delegation", delegationChecks],
   ["lots", lotChecks],
+  ["mrp", mrpChecks],
+  ["budgets", budgetChecks],
+  ["dashboard", dashboardChecks],
+  ["quotes", quoteChecks],
+  ["recurring invoices", recurringChecks],
+  ["collections", collectionChecks],
+  ["commissions", commissionChecks],
+  ["edi transports", transportChecks],
 ];
 const only = process.argv.slice(2);
 

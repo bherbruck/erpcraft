@@ -4,11 +4,160 @@
 /** Any JSON value. Used where a command's schema leaves a value open. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 
-export type EntityName = "account" | "account_rule" | "asset" | "asset_class" | "asset_settings" | "bank_account_number" | "bank_csv_mapping" | "bom" | "bom_activity" | "bom_line" | "bom_operation" | "budget" | "budget_line" | "charge" | "company" | "consolidation_group" | "consolidation_member" | "cost_activity" | "cost_activity_rate" | "currency" | "customer" | "cycle_count_rule" | "dimension" | "dimension_rule" | "dimension_set" | "dimension_value" | "dunning_history" | "dunning_hold" | "dunning_level" | "edi_interchange" | "edi_item_xref" | "edi_location_xref" | "edi_message" | "edi_partner" | "edi_settings" | "edi_uom_xref" | "einvoice_import" | "exchange_rate" | "fiscal_period" | "gl_entry" | "intercompany_document" | "intercompany_party" | "intercompany_rule" | "item" | "item_abc" | "item_uom" | "party_bank_account" | "payment_hold" | "payment_plan" | "payment_terms" | "payment_terms_instalment" | "payment_terms_step" | "policy_rule" | "price_group" | "price_group_member" | "price_list" | "price_list_line" | "print_template" | "purchasing_settings" | "recurring_invoice" | "recurring_invoice_line" | "reorder_rule" | "role" | "sales_settings" | "site" | "sso_provider" | "stock_entry" | "stock_lot" | "tax_area" | "tax_code" | "tax_code_component" | "tax_exemption" | "tax_registration" | "tax_rule" | "tax_settings" | "user" | "vendor" | "warehouse" | "webhook" | "work_center";
+export type EntityName = "account" | "account_rule" | "asset" | "asset_class" | "asset_settings" | "bank_account_number" | "bank_csv_mapping" | "bom" | "bom_activity" | "bom_line" | "bom_operation" | "budget" | "budget_line" | "charge" | "commission_payee" | "commission_plan" | "commission_settings" | "commission_tier" | "company" | "consolidation_group" | "consolidation_member" | "cost_activity" | "cost_activity_rate" | "currency" | "customer" | "cycle_count_rule" | "datev_account_setting" | "datev_party_account" | "datev_settings" | "datev_tax_key" | "dimension" | "dimension_rule" | "dimension_set" | "dimension_value" | "dunning_history" | "dunning_hold" | "dunning_level" | "edi_guide" | "edi_guide_message" | "edi_interchange" | "edi_item_xref" | "edi_location_xref" | "edi_message" | "edi_partner" | "edi_settings" | "edi_transport" | "edi_uom_xref" | "einvoice_import" | "exchange_rate" | "export_log" | "fiscal_period" | "gl_entry" | "intercompany_document" | "intercompany_party" | "intercompany_rule" | "item" | "item_abc" | "item_costing" | "item_standard" | "item_uom" | "item_vendor" | "party_bank_account" | "payment_hold" | "payment_plan" | "payment_terms" | "payment_terms_instalment" | "payment_terms_step" | "policy_rule" | "price_group" | "price_group_member" | "price_list" | "price_list_line" | "print_template" | "purchasing_settings" | "recurring_invoice" | "recurring_invoice_line" | "reorder_rule" | "role" | "sales_rep" | "sales_settings" | "site" | "sso_provider" | "stock_costing" | "stock_entry" | "stock_lot" | "tax_area" | "tax_code" | "tax_code_component" | "tax_exemption" | "tax_registration" | "tax_rule" | "tax_settings" | "user" | "vendor" | "vendor_information_return" | "warehouse" | "webhook" | "work_center";
 
-export type DocTypeName = "asset_disposal" | "bank_statement" | "customer_statement" | "depreciation_run" | "dunning_letter" | "dunning_run" | "fx_revaluation" | "journal_entry" | "payment" | "payment_run" | "production_order" | "purchase_order" | "purchase_receipt" | "purchase_return" | "sales_credit" | "sales_credit_note" | "sales_delivery" | "sales_invoice" | "sales_order" | "sales_quote" | "sales_return" | "stock_adjustment" | "stock_count" | "stock_transfer" | "stock_transfer_receipt" | "vendor_credit" | "vendor_credit_note" | "vendor_invoice" | "year_end_close";
+export type DocTypeName = "asset_disposal" | "bank_statement" | "commission_run" | "commission_statement" | "cost_version" | "customer_statement" | "depreciation_run" | "dunning_letter" | "dunning_run" | "fx_revaluation" | "journal_entry" | "payment" | "payment_run" | "production_order" | "purchase_order" | "purchase_receipt" | "purchase_return" | "sales_credit" | "sales_credit_note" | "sales_delivery" | "sales_invoice" | "sales_order" | "sales_quote" | "sales_return" | "stock_adjustment" | "stock_count" | "stock_transfer" | "stock_transfer_receipt" | "vendor_credit" | "vendor_credit_note" | "vendor_invoice" | "year_end_close";
 
-export type ModuleName = "accounting" | "assets" | "auth" | "banking" | "budgets" | "collections" | "edi" | "einvoice" | "gl" | "intercompany" | "inventory" | "kernel" | "mail" | "manufacturing" | "open_items" | "party" | "payment_runs" | "payments" | "planning" | "pricing" | "printing" | "purchasing" | "quotes" | "recurring" | "sales" | "setup" | "stock" | "tax" | "webhooks";
+export type ModuleName = "accounting" | "analysis" | "assets" | "auth" | "banking" | "budgets" | "collections" | "commissions" | "costing" | "edi" | "einvoice" | "exports" | "gl" | "intercompany" | "inventory" | "kernel" | "mail" | "manufacturing" | "open_items" | "party" | "payment_runs" | "payments" | "planning" | "pricing" | "printing" | "purchasing" | "quotes" | "recurring" | "sales" | "setup" | "stock" | "tax" | "webhooks";
+
+/**
+ * The stock on hand today by how long ago it came in: per item and warehouse, first in first out (what is on hand is what came in last), or per lot from the day it first came into the warehouse (by lot). Value at the level's cost, in buckets of 0-30, 31-60, 61-90, 91-180 and over 180 days, with the oldest receipt and the average age.
+ */
+export type AnalysisInventoryAgingInput = {
+  /** level (the default) or lot. */
+  by?: "level" | "lot";
+  /** The company to report on. */
+  company_id: string;
+  /** Only this item. */
+  item_id?: string | null;
+  /** Only this warehouse. */
+  warehouse_id?: string | null;
+};
+
+/**
+ * Inventory turnover over a range, per item or item group: the cost of what left stock (issues that stand, at the cost the stock ledger posted, transfers left out), the stock value at the start and the end and their average, the turnover (cost over average value) and the days in inventory.
+ */
+export type AnalysisInventoryTurnoverInput = {
+  /** The company to report on. */
+  company_id: string;
+  /** The first posting date counted. */
+  from: string;
+  /** item (the default) or item_group. */
+  group_by?: "item" | "item_group";
+  /** The last posting date counted. */
+  to: string;
+  /** Only this warehouse. */
+  warehouse_id?: string | null;
+};
+
+/**
+ * The key figures as of a day (today): revenue, cost of sales and gross margin over the days before it (365), receivables, payables and inventory, DSO, DPO and DIO, the current ratio (current assets and liabilities as the cash flow classification of the accounts says), and the open sales order backlog, to deliver and to invoice. All in the accounting currency, from what was posted.
+ */
+export type AnalysisKpisInput = {
+  /** Today when omitted. */
+  as_of?: string | null;
+  /** The company to report on. */
+  company_id: string;
+  /** The days of sales and cost the figures are worked out over, up to
+   * as_of; 365 when omitted. */
+  days?: number | null;
+};
+
+/**
+ * Purchase analysis from what was posted: the vendor invoices, credit notes and credits with a posting date in the range, per vendor, item, item group, period or dimension value (group_by, vendor by default), with the quantity, net in the accounting currency (what the lines cleared from goods received or charged, price variances included) and the average price; with compare, the same for the period or year before.
+ */
+export type AnalysisPurchasesInput = {
+  /** The company to report on. */
+  company_id: string;
+  /** prior_period or prior_year. */
+  compare?: "prior_period" | "prior_year" | null;
+  /** Only documents in this currency, with what they came to in it. */
+  currency?: string | null;
+  /** Count only lines whose entries carry these values. */
+  dimension_value_ids?: Array<string>;
+  /** The first posting date counted. */
+  from: string;
+  /** What the rows are per: vendor, item, item_group, period, dimension;
+   * vendor when empty. */
+  group_by?: Array<"customer" | "vendor" | "item" | "salesperson" | "item_group" | "period" | "dimension">;
+  /** With group_by dimension: the dimension. */
+  group_by_dimension_id?: string | null;
+  /** Only this item. */
+  item_id?: string | null;
+  /** At most this many rows. */
+  limit?: number | null;
+  /** With group_by period: month (the default), quarter or year. */
+  period?: "month" | "quarter" | "year";
+  /** net (the default) or qty, largest first. */
+  sort?: "net" | "margin" | "margin_percent" | "qty";
+  /** The last posting date counted. */
+  to: string;
+  /** Only this vendor. */
+  vendor_id?: string | null;
+};
+
+/**
+ * Sales analysis from what was posted: the sales invoices, credit notes and credits with a posting date in the range, per customer, item, item group, period or dimension value (group_by, customer by default), with the quantity, net in the accounting currency, the cost of the goods as the stock ledger posted it, the margin and the margin in percent; with compare, the same for the period or year before. A reversal counts on its own date. sort and limit make a top list; totals are of every row. Cost and margin need stock_entry:read.
+ */
+export type AnalysisSalesInput = {
+  /** The company to report on. */
+  company_id: string;
+  /** prior_period or prior_year. */
+  compare?: "prior_period" | "prior_year" | null;
+  /** Only documents in this currency, with what they came to in it. */
+  currency?: string | null;
+  /** Only this customer. */
+  customer_id?: string | null;
+  /** Count only lines whose entries carry these values: for each
+   * dimension among them, one of its values. */
+  dimension_value_ids?: Array<string>;
+  /** The first posting date counted. */
+  from: string;
+  /** What the rows are per: customer, salesperson, item, item_group,
+   * period, dimension; customer when empty. */
+  group_by?: Array<"customer" | "vendor" | "item" | "salesperson" | "item_group" | "period" | "dimension">;
+  /** With group_by dimension: the dimension. */
+  group_by_dimension_id?: string | null;
+  /** Only this item. */
+  item_id?: string | null;
+  /** At most this many rows. */
+  limit?: number | null;
+  /** With group_by period: month (the default), quarter or year. */
+  period?: "month" | "quarter" | "year";
+  /** Only this salesperson's documents. */
+  salesperson_id?: string | null;
+  /** net (the default), margin, margin_percent or qty, largest first. */
+  sort?: "net" | "margin" | "margin_percent" | "qty";
+  /** The last posting date counted. */
+  to: string;
+};
+
+/**
+ * Slow movers and dead stock: each item's level in a warehouse with stock, its last issue, what was issued in the last `days` (90) days and how many days what is on hand lasts at that rate. dead: nothing issued in those days; slow: the cover is longer than slow_cover_days (180). Issues are entries that took goods out and stand, transfers to another warehouse left out. Only dead and slow levels unless `all`.
+ */
+export type AnalysisSlowMoversInput = {
+  /** Every level with stock, the moving ones too. */
+  all?: boolean;
+  /** The company to report on. */
+  company_id: string;
+  /** The days looked back over; 90 when omitted. */
+  days?: number | null;
+  /** Longer cover than this is slow; 180 days when omitted. */
+  slow_cover_days?: number | null;
+  /** Only this warehouse. */
+  warehouse_id?: string | null;
+};
+
+/**
+ * The top customers, items or item groups by sales, or vendors by purchases, in a range: the first n rows (10 by default) of analysis.sales or analysis.purchases, largest first by net, margin or quantity; totals are of all of them.
+ */
+export type AnalysisTopInput = {
+  /** net (the default), margin or qty. */
+  by?: "net" | "margin" | "margin_percent" | "qty";
+  /** The company to report on. */
+  company_id: string;
+  /** prior_period or prior_year. */
+  compare?: "prior_period" | "prior_year" | null;
+  /** The first posting date counted. */
+  from: string;
+  /** How many; 10 when omitted, 100 at most. */
+  n?: number | null;
+  /** customers, salespeople, items, item_groups (by sales) or vendors
+   * (by purchases). */
+  of: "customers" | "salespeople" | "items" | "item_groups" | "vendors";
+  /** The last posting date counted. */
+  to: string;
+};
 
 /**
  * Approve a pending request. Its requester never can. When as many distinct people as the rule asks have approved, the command runs, once, as the person who asked, with exactly the input they gave, and its result is kept on the request. If what it was about has changed since it was asked for, it does not run and the request is stale.
@@ -75,6 +224,31 @@ export type ApprovalRejectInput = {
   id: string;
   /** Why: needed to reject, optional to approve. */
   reason?: string | null;
+};
+
+/**
+ * Our certificates for an AS2 transport, to give the partner: the current one (we sign with it, and the partner should encrypt for it) and any older one still in use, each in PEM with its SHA-256 fingerprint and when it expires.
+ */
+export type As2CertificateInput = {
+  /** The transport. */
+  id: string;
+};
+
+/**
+ * Add a key and certificate for an AS2 transport before the current one expires: made here (RSA 3072, self-signed, two years), or one of your own with its private key. The new one signs from now on; the older ones still decrypt until retired (retire_older), so the partner can change over at its own pace. Returns our certificates, to give the partner.
+ */
+export type As2RotateInput = {
+  /** A certificate of our own (PEM), such as one from a CA, to use
+   * instead of one made here. Give it with its private_key. */
+  certificate?: string | null;
+  /** The AS2 transport. */
+  id: string;
+  /** The private key of `certificate`, unencrypted PEM (PKCS #8 or
+   * RSA). Never returned. */
+  private_key?: string | null;
+  /** Retire every older key: it no longer decrypts. Do this once the
+   * partner encrypts for the new certificate. */
+  retire_older?: boolean;
 };
 
 /**
@@ -373,6 +547,38 @@ export type BudgetReportInput = {
 };
 
 /**
+ * Cancel a draft commission run: what it held can be earned in another run.
+ */
+export type CommissionRunCancelInput = {
+  /** The commission run. */
+  id: string;
+};
+
+/**
+ * Post a reviewed commission run: the policy commission_run.post is asked (it may ask for approval); the commission is accrued, commission expense debited with the dimensions of the sales that earned it and commission payable credited, as an open payable to the vendor of a salesperson paid as one; and a commission statement is made for each salesperson. All or nothing.
+ */
+export type CommissionRunPostInput = {
+  /** The commission run. */
+  id: string;
+};
+
+/**
+ * Work out what each salesperson earned from..to under the company's commission plans: a line per salesperson and plan with the basis (net or margin), the commission by the plan's tiers and an item per sale, credit or payment that earned or took back. What another run that is not cancelled or reversed holds is left out. Replaces an earlier proposal, commissions changed by hand included.
+ */
+export type CommissionRunProposeInput = {
+  /** The commission run. */
+  id: string;
+};
+
+/**
+ * Take a posted commission run back: its accrual is reversed on the run's date, its statements are cancelled, and what it held can be earned in another run.
+ */
+export type CommissionRunReverseInput = {
+  /** The commission run. */
+  id: string;
+};
+
+/**
  * The company's logo, in base64, if it has one. Takes the right to read the company.
  */
 export type CompanyLogoGetInput = {
@@ -454,6 +660,28 @@ export type ConsolidationReportInput = {
 };
 
 /**
+ * Activate a cost version: its lines become the items' standard costs in the company, items marked switch_to_standard move to standard cost, and the stock on hand of every item kept at standard is revalued to its new standard, level by level, in one posting on the activation date: the inventory account (or the one for goods in transit) against the account rule standard_cost_revaluation. Final: a later version replaces it.
+ */
+export type CostVersionActivateInput = {
+  /** The day the standards apply from, and the revaluation's date. The
+   * version's date when omitted. */
+  date?: string | null;
+  /** Cost version id, a draft. */
+  id: string;
+};
+
+/**
+ * Roll up a draft cost version: every made item on it (and in item_ids, and every made component under them) gets its standard from its active bill of materials and routing, level by level from the bottom: material is the components' standards (this version's line for a bought item, else its current standard, else its average cost in the company), labour the routing's hours at the work center's rate with the bill's labour and machine activities, overhead its overhead activities, each per unit of output. A bill that leads back to itself is refused, naming the loop. Bought items keep the cost the version gives them.
+ */
+export type CostVersionRollupInput = {
+  /** Cost version id, a draft. */
+  id: string;
+  /** Items to roll up besides those on the version: made items get a
+   * line, worked out from their bill. */
+  item_ids?: Array<string>;
+};
+
+/**
  * Issue a draft customer statement: work it out once more from the ledgers as of its date and lock it, so that it says what it said when it was sent. Send it with document.send.
  */
 export type CustomerStatementIssueInput = {
@@ -476,6 +704,39 @@ export type CustomerStatementIssueAllInput = {
 };
 
 /**
+ * The DATEV Kontenbeschriftungen file (EXTF, format 700, category 20, version 2) of a company's accounts that can be posted to: number, name (40 characters) and language. In Windows-1252. Records the export in export_log.
+ */
+export type DatevExportAccountsInput = {
+  /** The company to export. */
+  company_id: string;
+};
+
+/**
+ * The DATEV Debitoren/Kreditoren file (EXTF, format 700, category 16, version 5) of the customers and vendors with open items in a company, each on its personal account (numbered on first export): name, short name, EU country and VAT number, billing address, telephone and e-mail, as far as the caller may read them. In Windows-1252. Records the export in export_log.
+ */
+export type DatevExportPartiesInput = {
+  /** The company to export. */
+  company_id: string;
+};
+
+/**
+ * The DATEV Buchungsstapel (EXTF, format 700, category 21, version 13) of a company's postings dated from..to within one fiscal year: one row per account, line and dimension set against the account the posting moves most on, customers and vendors on their personal accounts (numbered on first export), lines with a tax code that has a BU-Schlüssel gross with the key, others net with their tax rows; closing entries left out. At most 100,000 ledger entries: export a longer range in parts. In Windows-1252. Records the export in export_log.
+ */
+export type DatevExportPostingsInput = {
+  /** The company to export. */
+  company_id: string;
+  /** The name of the batch in DATEV: at most 30 characters. By default
+   * "erpcraft" and the range. */
+  description?: string | null;
+  /** Mark the bookings to be fixed (Festschreibung) when imported. */
+  fixed?: boolean;
+  /** The first posting date exported. */
+  from: string;
+  /** The last posting date exported; in the same fiscal year as `from`. */
+  to: string;
+};
+
+/**
  * Depreciate every asset of the company that is in service up to the run's date, the last day of a month, and post it: for each asset the months since it was last depreciated, never below its salvage value, debiting its class's depreciation_expense account and crediting accumulated_depreciation. Runs go forward: a run for a period that was run, or before one, is refused. Posting a posted run returns it unchanged.
  */
 export type DepreciationRunPostInput = {
@@ -489,6 +750,20 @@ export type DepreciationRunPostInput = {
 export type DepreciationRunReverseInput = {
   /** Depreciation run id. */
   id: string;
+};
+
+/**
+ * What stands in the way of a document's next step: why an order does not ship, an invoice does not post, a payment run does not post. Each blocker has a kind (state, forbidden, approval_pending, approval_required, stock_short, reserved_elsewhere, period_closed, no_period, or refused with the refusal's own words), the line it is about, its figures, and the commands that would resolve it. The step is tried as you, and nothing is saved; `clear` is true when it would go through now. By default the step is the document's posting, or for an order its delivery; give `step` for another.
+ */
+export type DocumentBlockersInput = {
+  /** The document type, such as `sales_order`. */
+  doc_type: string;
+  /** Document id. */
+  id: string;
+  /** The step to check, as a command or tool name (`sales_order.deliver`
+   * or `sales_order_deliver`). By default the step the document is
+   * waiting for: its posting, or for an order its delivery. */
+  step?: string | null;
 };
 
 /**
@@ -710,6 +985,130 @@ export type DunningRunSendInput = {
 };
 
 /**
+ * How a sample file from a partner reads under a guide, without keeping anything: each message with its type and number, an order as it would be read, and every constraint of the guide (with the module's base and the guide's base) it breaks. Use it on the samples a partner's guide comes with before trading.
+ */
+export type EdiGuideCheckInput = {
+  /** A sample file as text. Give this or `content_base64`. */
+  content?: string | null;
+  /** A sample file, base64-encoded. */
+  content_base64?: string | null;
+  /** The guide to read the sample under. */
+  guide_id: string;
+};
+
+/**
+ * Proposes what a guide says from a partner's sample orders, without keeping anything: which product id qualifiers carry which kind of item number, the ship-to's role and qualifier, the dates and references used, and the segments every sample has as required. Review it, then save it as a guide's message (edi_guide_message) or in a file for edi_guide.import.
+ */
+export type EdiGuideDeriveInput = {
+  /** Sample files as text: each is read, and what they share proposed. */
+  content?: Array<string>;
+  /** Sample files, base64-encoded. */
+  content_base64?: Array<string>;
+};
+
+/**
+ * A guide as one JSON file: its code, name, syntax and version, the code of the guide it builds on, and the spec of each message. Imported with edi_guide.import, in this company or another.
+ */
+export type EdiGuideExportInput = {
+  /** The guide to write as a file. */
+  guide_id: string;
+};
+
+/**
+ * Saves a guide from the file edi_guide.export wrote, each message's spec checked as when it is saved by hand. The guide it builds on is found by its code in the company. A guide of the same code is replaced only when asked (replace).
+ */
+export type EdiGuideImportInput = {
+  /** The company the guide is saved for. */
+  company_id: string;
+  /** The file edi_guide.export wrote. */
+  file: {
+    /** The code of the guide it builds on, of the company it is imported
+     * into. */
+    base?: string | null;
+    code: string;
+    /** Always `erpcraft-edi-guide`. */
+    format: string;
+    messages: Array<{
+      direction: string;
+      message: string;
+      spec: {
+        constraints?: Array<{
+          codes?: Array<string> | null;
+          /** Counted from 1, within the element. */
+          component?: number | null;
+          /** Counted from 1; the segment as a whole when left out. */
+          element?: number | null;
+          max?: number | null;
+          min?: number | null;
+          not_used?: boolean;
+          required?: boolean;
+          segment: string;
+        }>;
+        extra?: Array<{
+          /** Written after this segment (after each, inside a line). */
+          after?: string | null;
+          /** Written before this segment (before each, inside a line). */
+          before?: string | null;
+          /** Written only where this is true. */
+          condition?: string | null;
+          elements: Array<{
+            components?: Array<Json> | null;
+            expr?: string | null;
+            value?: string | null;
+          }>;
+          segment: string;
+        }>;
+        options?: {
+          /** Sent (order response): every line, or the header alone. */
+          ack_detail?: "line" | "header" | null;
+          /** Received: which date qualifiers say when to ship. */
+          dates?: {
+            /** The qualifier of the date after which the order is cancelled. */
+            cancel?: string | null;
+            /** The qualifiers of the date to ship by, the first found wins. */
+            ship: Array<string>;
+          } | null;
+          /** Sent: what replaces a separator in a description. Identifiers are
+           * never altered. Left out, the separator is dropped. */
+          free_text?: string | null;
+          /** Sent (ship notice): the levels of the tree. */
+          hierarchy?: "SOPI" | "SOTPI" | "SOIP" | "SOI" | null;
+          /** Received: the kinds of cross-reference an item is looked up by, in
+           * order, each with the product id qualifiers that carry it. */
+          item_match?: Array<{
+            kind: "gtin" | "seller_item" | "buyer_item";
+            qualifiers: Array<string>;
+          }> | null;
+          /** Sent (ship notice): the code for what the shipment is packed in. */
+          pack_qualifier?: string | null;
+          /** Received: the reference qualifiers kept, to be echoed in what is
+           * sent back. All are kept when this is left out. */
+          references?: Array<string> | null;
+          /** Received: the party that is the place to ship to. */
+          ship_to?: {
+            /** The id qualifier its place is looked up by; any when left out. */
+            qualifier?: string | null;
+            /** The party's role as the typed order has it, such as `ST`. */
+            role: string;
+          } | null;
+          /** Sent: the code written for a unit, by the code the order named. */
+          uom?: {
+            [key: string]: string;
+          } | null;
+        };
+      };
+    }>;
+    name: string;
+    notes?: string | null;
+    syntax: string;
+    version: string;
+  };
+  /** Replace the messages of the company's guide of the same code. Left
+   * out, a guide of that code already there is refused. */
+  replace?: boolean;
+};
+
+/**
  * The bytes of an interchange, base64-encoded and as text: what to hand to the partner while no transport carries it (a 997 to send, say), and the evidence of what was exchanged.
  */
 export type EdiInterchangeContentInput = {
@@ -800,6 +1199,199 @@ export type EdiShipmentShipInput = {
 };
 
 /**
+ * Create a transport: an SFTP mailbox (host, port, username, the host key's SHA-256 fingerprint, the directories, which inbound files are ours, the name files are sent under, what becomes of a file read, how often it is polled and as whom), with its password or private key; or an AS2 connection (kind as2: the partner's URL, our and its AS2 identifiers, its certificate in PEM, how we sign, encrypt and compress, how its receipt comes back, as whom what it sends is received), for which a key and certificate of ours are made (as2.certificate gives it to hand to the partner). The host must be a public address.
+ */
+export type EdiTransportCreateInput = {
+  /** Only an active transport is fetched and sent through. */
+  active?: boolean | null;
+  /** `delete`, `rename` or `leave`. */
+  after_read?: string | null;
+  /** AS2: accept SHA-1 from the partner. */
+  allow_legacy?: boolean | null;
+  /** AS2: the partner's URL we POST to; https, a public address. */
+  as2_url?: string | null;
+  /** How the account signs in: `password` (the default) or `key`. */
+  auth_method?: string | null;
+  /** A short code, unique in the company: letters, digits, `.`, `-`, `_`. */
+  code?: string | null;
+  /** The company whose transport it is; fixed once created. */
+  company_id?: string | null;
+  /** AS2: compress what we send. */
+  compress?: boolean | null;
+  /** AS2: `aes256-cbc` (the default), `aes192-cbc`, `aes128-cbc`, or
+   * `none`: we do not encrypt, and the partner need not. */
+  encrypt_algorithm?: string | null;
+  /** The SFTP server's name or address; it must be public. */
+  host?: string | null;
+  /** The host key's SHA-256 fingerprint as OpenSSH prints it
+   * (`ssh-keyscan host | ssh-keygen -lf -`): `SHA256:...`. */
+  host_key_sha256?: string | null;
+  /** For an update: the transport. Absent to create one. */
+  id?: string | null;
+  /** Where the partner's files arrive; `.` (the account's home) when
+   * left out. */
+  inbound_dir?: string | null;
+  /** Which inbound files are ours: a glob of `*` and `?`. */
+  inbound_pattern?: string | null;
+  /** `sftp`, `as2` or `manual`. */
+  kind?: string | null;
+  /** AS2: how the partner's receipt comes back: `sync` (the default),
+   * `async` (posted to mdn_url) or `none`. */
+  mdn?: string | null;
+  /** AS2: our public URL of `POST /edi/as2`, for asynchronous receipts. */
+  mdn_url?: string | null;
+  /** What people call it, such as the VAN's name. */
+  name?: string | null;
+  /** AS2: our identifier, `AS2-From` of what we send. */
+  our_as2_id?: string | null;
+  /** Where files for the partner are written; `.` when left out. */
+  outbound_dir?: string | null;
+  /** `{partner}`, `{control}` and `{id}` are filled in. */
+  outbound_name?: string | null;
+  /** How often the mailbox is fetched by itself, 1 to 1440; 15 when left
+   * out. */
+  poll_minutes?: number | null;
+  /** 22 when left out. */
+  port?: number | null;
+  /** Whom the fetching and sending run as: their permissions, their name
+   * in the audit log. Without one, nothing runs by itself. */
+  run_as_user_id?: string | null;
+  /** The password, or an unencrypted private key in OpenSSH format
+   * (`auth_method` says which). Never returned. */
+  secret?: string | null;
+  /** AS2: `sha256` (the default), `sha384`, `sha512`, `sha1` (only with
+   * allow_legacy), or `none`: we do not sign, and the partner need not. */
+  sign_algorithm?: string | null;
+  /** AS2: the partner's identifier, `AS2-From` of what it sends. */
+  their_as2_id?: string | null;
+  /** AS2: the partner's certificate, PEM; several while it rolls one
+   * over. Pinned: what it sends must be signed by one of them. */
+  their_certificate?: string | null;
+  /** The account on the server. */
+  username?: string | null;
+};
+
+/**
+ * Delete a transport and its secret. Refused while a partner uses it or an interchange records it: make it inactive instead.
+ */
+export type EdiTransportDeleteInput = {
+  /** The transport. */
+  id: string;
+};
+
+/**
+ * Set a transport's password or private key (unencrypted, OpenSSH format). It is kept apart, returned by nothing, and kept out of the audit log.
+ */
+export type EdiTransportSetSecretInput = {
+  /** The transport. */
+  id: string;
+  /** `password` or `private_key`. */
+  kind: string;
+  /** Never returned. */
+  secret: string;
+};
+
+/**
+ * Try a transport: for SFTP, connect to its host (refused if the host key is not the one pinned, saying which it showed), sign in, and list its inbound and outbound directories; for AS2, check that its URL leads to a public address, that we have a key, and that the partner's certificate is valid. Changes nothing, reads no file, and says why it failed.
+ */
+export type EdiTransportTestInput = {
+  /** The transport. */
+  id: string;
+};
+
+/**
+ * Change a transport. Changing the host or the username clears its secret unless a new one is given, so it is never sent to another place.
+ */
+export type EdiTransportUpdateInput = {
+  /** Only an active transport is fetched and sent through. */
+  active?: boolean | null;
+  /** `delete`, `rename` or `leave`. */
+  after_read?: string | null;
+  /** AS2: accept SHA-1 from the partner. */
+  allow_legacy?: boolean | null;
+  /** AS2: the partner's URL we POST to; https, a public address. */
+  as2_url?: string | null;
+  /** How the account signs in: `password` (the default) or `key`. */
+  auth_method?: string | null;
+  /** A short code, unique in the company: letters, digits, `.`, `-`, `_`. */
+  code?: string | null;
+  /** The company whose transport it is; fixed once created. */
+  company_id?: string | null;
+  /** AS2: compress what we send. */
+  compress?: boolean | null;
+  /** AS2: `aes256-cbc` (the default), `aes192-cbc`, `aes128-cbc`, or
+   * `none`: we do not encrypt, and the partner need not. */
+  encrypt_algorithm?: string | null;
+  /** The SFTP server's name or address; it must be public. */
+  host?: string | null;
+  /** The host key's SHA-256 fingerprint as OpenSSH prints it
+   * (`ssh-keyscan host | ssh-keygen -lf -`): `SHA256:...`. */
+  host_key_sha256?: string | null;
+  /** For an update: the transport. Absent to create one. */
+  id?: string | null;
+  /** Where the partner's files arrive; `.` (the account's home) when
+   * left out. */
+  inbound_dir?: string | null;
+  /** Which inbound files are ours: a glob of `*` and `?`. */
+  inbound_pattern?: string | null;
+  /** `sftp`, `as2` or `manual`. */
+  kind?: string | null;
+  /** AS2: how the partner's receipt comes back: `sync` (the default),
+   * `async` (posted to mdn_url) or `none`. */
+  mdn?: string | null;
+  /** AS2: our public URL of `POST /edi/as2`, for asynchronous receipts. */
+  mdn_url?: string | null;
+  /** What people call it, such as the VAN's name. */
+  name?: string | null;
+  /** AS2: our identifier, `AS2-From` of what we send. */
+  our_as2_id?: string | null;
+  /** Where files for the partner are written; `.` when left out. */
+  outbound_dir?: string | null;
+  /** `{partner}`, `{control}` and `{id}` are filled in. */
+  outbound_name?: string | null;
+  /** How often the mailbox is fetched by itself, 1 to 1440; 15 when left
+   * out. */
+  poll_minutes?: number | null;
+  /** 22 when left out. */
+  port?: number | null;
+  /** Whom the fetching and sending run as: their permissions, their name
+   * in the audit log. Without one, nothing runs by itself. */
+  run_as_user_id?: string | null;
+  /** The password, or an unencrypted private key in OpenSSH format
+   * (`auth_method` says which). Never returned. */
+  secret?: string | null;
+  /** AS2: `sha256` (the default), `sha384`, `sha512`, `sha1` (only with
+   * allow_legacy), or `none`: we do not sign, and the partner need not. */
+  sign_algorithm?: string | null;
+  /** AS2: the partner's identifier, `AS2-From` of what it sends. */
+  their_as2_id?: string | null;
+  /** AS2: the partner's certificate, PEM; several while it rolls one
+   * over. Pinned: what it sends must be signed by one of them. */
+  their_certificate?: string | null;
+  /** The account on the server. */
+  username?: string | null;
+};
+
+/**
+ * Apply a partner's change to the draft sales order it changes, through the order's own update, as edi.change_proposal shows it: refused while a blocking finding stands (an order that is no longer a draft among them), and while notes stand unless accept_notes. The policy edi_order.change is asked first. Returns the order.
+ */
+export type EdiApplyChangeInput = {
+  /** Apply although the proposal has notes, having read them. */
+  accept_notes?: boolean;
+  /** A change received, proposed. */
+  message_id: string;
+};
+
+/**
+ * What a partner's change to an order would do, without doing it: the sales order its first order became, and per line what is added, deleted, or changed in quantity or price, in the item's own unit. A change to an order that is no longer a draft is a blocking finding: a person decides what follows. A cancellation is one too.
+ */
+export type EdiChangeProposalInput = {
+  /** A change received: an 860, an ORDCHG, or an order that cancels or
+   * replaces one. */
+  message_id: string;
+};
+
+/**
  * End a message received that nobody will draft, saying why. It stays on record with its bytes.
  */
 export type EdiDismissInput = {
@@ -843,6 +1435,19 @@ export type EdiDraftInput = {
 };
 
 /**
+ * Draft the incoming payment a customer's remittance advice proposes: one allocation per invoice it pays, with the amount paid and the discount taken, dated the day the money is paid, into the bank account given. Refused while a blocking finding stands, and while notes (deductions) stand unless accept_notes. A deduction is not booked: the invoice keeps it open. The payment is a draft: post it with payment.post once the money is in.
+ */
+export type EdiDraftRemittanceInput = {
+  /** Draft although the proposal has notes (deductions among them),
+   * having read them. */
+  accept_notes?: boolean;
+  /** The bank account the money arrives in. */
+  bank_account_id: string;
+  /** A remittance received, proposed. */
+  message_id: string;
+};
+
+/**
  * Each segment of a message on record, or of a file given as text, with what it says in a sentence: for a person or an agent reading what a partner sent or what is about to be sent. Segments this module does not act on are shown by their tag.
  */
 export type EdiExplainInput = {
@@ -868,6 +1473,16 @@ export type EdiGenerateInput = {
 };
 
 /**
+ * Make a partner's inventory advice (an 846, or INVRPT for an EDIFACT partner): for each item the partner has a number for, what stock.availability says is available (from the partner's warehouse if it names one), in the partner's unit and rounded down to whole units of it, nothing below zero. It is read back before it is kept, and stored ready to send. Takes the rights stock.availability takes.
+ */
+export type EdiInventoryAdviceInput = {
+  /** The partner to advise. */
+  partner_id: string;
+  /** Show the advice and what is wrong with it; store nothing. */
+  preview?: boolean;
+};
+
+/**
  * The GS1-128 label of a pallet or carton: its SSCC, where it goes, the carrier, the partner's order number, which carton of how many, and the label as ZPL for a label printer.
  */
 export type EdiLabelInput = {
@@ -876,11 +1491,19 @@ export type EdiLabelInput = {
 };
 
 /**
- * What EDI waits for somebody on: orders received and not drafted, messages to send that failed their checks, messages the partner rejected, messages sent and not acknowledged within the partner's hours, messages ready and not sent, and deliveries of EDI orders posted without a ship notice.
+ * What EDI waits for somebody on: orders received and not drafted, messages to send that failed their checks, messages the partner rejected, messages sent and not acknowledged within the partner's hours, messages ready and not sent, deliveries of EDI orders posted without a ship notice, and AS2 certificates (ours and partners') that expire within 30 days.
  */
 export type EdiPendingInput = {
   /** The company. */
   company_id: string;
+};
+
+/**
+ * Fetch what a transport's mailbox holds for this company: every file of its inbound directory that matches its pattern, at most 100 at a time and 4 MiB each, each interchange in a file received as edi.receive receives it (as you, audited as such). A file is deleted, renamed or left as the transport says only after what it holds is stored; one for no partner of this transport is kept as unroutable and left in the mailbox for whoever it is for. Runs by itself every poll_minutes as the transport's run-as user.
+ */
+export type EdiPollInput = {
+  /** The transport. */
+  id: string;
 };
 
 /**
@@ -901,6 +1524,37 @@ export type EdiReceiveInput = {
   content?: string | null;
   /** The file, base64-encoded: for bytes that are not UTF-8. */
   content_base64?: string | null;
+  /** The file's name in the transport's mailbox, recorded. */
+  remote_name?: string | null;
+  /** The transport the file came by (edi.poll gives it): only a partner
+   * that uses this transport may have sent it. */
+  transport_id?: string | null;
+};
+
+/**
+ * Make the remittance advice (an 820, or REMADV for an EDIFACT partner) of a posted payment to a vendor whose EDI partner wants one: each invoice paid by the vendor's own number, with what is paid, what it came to and the discount kept back. It is read back before it is kept. A posted payment run makes one for each such vendor by itself.
+ */
+export type EdiRemittanceAdviceInput = {
+  /** A posted payment to a vendor. */
+  payment_id: string;
+  /** Show the advice and what is wrong with it; store nothing. */
+  preview?: boolean;
+};
+
+/**
+ * What a customer's remittance advice (820 or REMADV) would become, without changing anything: per invoice it names, the open item found, what is open, paid and taken as discount; and every amount it deducts, with its reason code. An invoice that is not found or not open, one dated after the payment, an amount more than is open, a total that does not agree, the same payment drafted before (the partner's trace number), another currency than the invoices', or a fraction of a minor unit is blocking; what is open counts draft payments. A deduction is never booked: it is a note for a person unless the policy edi_remittance.deduction takes it.
+ */
+export type EdiRemittanceProposalInput = {
+  /** A remittance received: an 820 or a REMADV. */
+  message_id: string;
+};
+
+/**
+ * Send every interchange ready for a partner of a transport that is due: written to the outbound directory under a temporary name and renamed, which is when it counts as sent. One that fails is tried again after a minute, then twice as long each time up to an hour; after 24 hours it is failed and the event edi.send_failed is published. Runs by itself every minute as the transport's run-as user.
+ */
+export type EdiSendPendingInput = {
+  /** The transport. */
+  id: string;
 };
 
 /**
@@ -1070,7 +1724,7 @@ export type EntityUpdateInput = {
 };
 
 /**
- * Close a fiscal period. Nothing can be posted into a closed period.
+ * Close a fiscal period. Nothing can be posted into a closed period. Returns `drafts`: the documents dated in the period that are still in the first state of their workflow (each doc_type, id, number, doc_date), of the types you may read, at most 100. They do not stop the close but cannot be posted into it after; preview the close to see them first.
  */
 export type FiscalPeriodCloseInput = {
   /** Fiscal period id. */
@@ -1113,6 +1767,18 @@ export type FxRevaluationReverseInput = {
   /** Accounting date of the reversal: the day after the revaluation's
    * when omitted. */
   posting_date?: string | null;
+};
+
+/**
+ * The data for a German tax audit (Datenträgerüberlassung, Z3) of a fiscal year, as a ZIP archive: index.xml described by the GDPdU Beschreibungsstandard with its DTD, and the tables Konten, Belege, Buchungen (every general ledger entry), Steuer and Partner, in UTF-8 with a decimal comma. The whole of the company's books for the range, whatever rules limit the reader otherwise: it takes gdpdu:export. Recorded in export_log.
+ */
+export type GdpduExportInput = {
+  /** The company audited. */
+  company_id: string;
+  /** The first day of the fiscal year. */
+  from: string;
+  /** Its last day: at most a year after `from`. */
+  to: string;
 };
 
 /**
@@ -1172,6 +1838,28 @@ export type GlCashFlowInput = {
 };
 
 /**
+ * Every general ledger entry of a company dated from..to, in posting order: date, document, posting and line, reversal and closing flags, account, debit and credit in the accounting currency, the entry's currency with its amounts and rate, memo, the customer or vendor it is for, and its dimension values. As rows (paged) or as a CSV (UTF-8 with a byte order mark, comma, ISO dates, amounts with their currency's decimals; at most 100,000 entries, recorded in export_log). Closing entries only with include_closing. What a rule withholds from the caller on ledger entries is left out, and accounts are named only to who may read them.
+ */
+export type GlExportInput = {
+  /** Only entries on these accounts. */
+  account_ids?: Array<string>;
+  /** The company to export. */
+  company_id: string;
+  /** rows (the default) or csv. */
+  format?: "rows" | "csv";
+  /** The first posting date exported. */
+  from: string;
+  /** Count the entries of a year-end close too. */
+  include_closing?: boolean;
+  /** With rows: at most this many, 1000 when omitted. */
+  limit?: number | null;
+  /** With rows: skip this many. */
+  offset?: number | null;
+  /** The last posting date exported. */
+  to: string;
+};
+
+/**
  * Income statement (profit and loss) of a company for the entries dated from `from` to `to`, both days included, in its accounting currency: income accounts and expense accounts with their amounts for the range as positive numbers, the total of each, and net_income, which is total income minus total expenses. Accounts with a zero amount are left out. The entries of a year-end close are not counted, so a closed year still shows its income and expenses. dimension_value_ids counts only entries with those values (for each dimension among them, one of its values), such as one site's; group_by_dimension_id shows each account per value of that dimension, with the totals of each value in `groups`.
  */
 export type GlIncomeStatementInput = {
@@ -1201,6 +1889,42 @@ export type GlTrialBalanceInput = {
   dimension_value_ids?: Array<string>;
   /** Show each account per value of this dimension. */
   group_by_dimension_id?: string | null;
+};
+
+/**
+ * The vendors of information_return.report that reach the threshold, as a CSV to file from: the payer's and each recipient's tax number, name and address, and for a 1099 an amount per box (one row per vendor and form), for a T5018 the amount paid. Laid out to be mapped onto the IRS's IRIS or FIRE and the CRA's T5018 formats; it is not those files. Records the export in export_log.
+ */
+export type InformationReturnExportInput = {
+  /** The paying company. */
+  company_id: string;
+  /** us_1099 or ca_t5018. */
+  form: "us_1099" | "ca_t5018";
+  /** For a T5018 by fiscal year: its first day, instead of January 1. */
+  from?: string | null;
+  /** The least amount reported, instead of the year's threshold. */
+  threshold?: string | number | null;
+  /** For a T5018 by fiscal year: its last day. */
+  to?: string | null;
+  /** The calendar year paid in. */
+  year: number;
+};
+
+/**
+ * What each vendor set up for a 1099 (us_1099) or a T5018 (ca_t5018) was paid in a calendar year (or from..to): the money that left the bank in posted payments to it, less money it paid back, per box, against the year's threshold, with its tax number (masked unless the reader may export the return), address, and what filing still needs.
+ */
+export type InformationReturnReportInput = {
+  /** The paying company. */
+  company_id: string;
+  /** us_1099 or ca_t5018. */
+  form: "us_1099" | "ca_t5018";
+  /** For a T5018 by fiscal year: its first day, instead of January 1. */
+  from?: string | null;
+  /** The least amount reported, instead of the year's threshold. */
+  threshold?: string | number | null;
+  /** For a T5018 by fiscal year: its last day. */
+  to?: string | null;
+  /** The calendar year paid in. */
+  year: number;
 };
 
 /**
@@ -1324,7 +2048,7 @@ export type OutboxListInput = {
 };
 
 /**
- * Everything the company, a customer or a vendor has on record outside the books: its legal particulars, addresses, tax identifiers, electronic addresses and contacts. Takes the right to read that company, customer or vendor.
+ * Everything the company, a customer or a vendor has on record outside the books: its legal particulars, addresses, tax identifiers, electronic addresses and contacts. Takes the right to read that company, customer or vendor. A person's tax number (us_ssn, ca_sin) shows only its last four characters unless the caller may change the party or export information returns.
  */
 export type PartyGetInput = {
   /** Only the addresses of this kind, `billing` or `shipping`: what a
@@ -1401,6 +2125,10 @@ export type PartySetInput = {
     /** For a customer: the reference it asks its invoices to quote; for a
      * German public buyer its Leitweg-ID. */
     invoice_reference?: string | null;
+    /** The language the party is written to in, ISO 639-1 (`de`, `en`):
+     * its printed documents. Left out on a customer or vendor: the
+     * company's; on the company: English. */
+    language?: string | null;
     /** Legal form, share capital, managing directors. */
     legal_info?: string | null;
     /** The registered name, when it is not the record's name. */
@@ -1416,7 +2144,10 @@ export type PartySetInput = {
     /** The country that issued it. */
     country_code?: string | null;
     /** `eu_vat`, `tax_number` (a national tax number, such as the German
-     * Steuernummer), `us_ein`, `ca_bn` or `other`. One of each. */
+     * Steuernummer), `us_ein`, `ca_bn` (the Canadian business number, which
+     * carries the GST/HST account), `ca_qst` (the Quebec sales tax number),
+     * `ca_sin` (a Canadian Social Insurance Number), `us_ssn` (a US Social
+     * Security Number), `fr_siren` (nine digits) or `other`. One of each. */
     scheme: string;
     /** As the authority writes it, such as DE123456789. */
     value: string;
@@ -1535,25 +2266,49 @@ export type PaymentReverseInput = {
 };
 
 /**
- * Draft a production order for everything planning.suggestions says to make, by the item's active bill of materials (the first by code when it has several), in the warehouse that needs it. The orders are drafts: check and release them as any other; until then what they make counts as planned, so running it again drafts nothing more. Their components are not planned until they are released. Items to be made without an active bill are returned, not drafted. Takes the right to read reorder rules and bills of materials.
+ * Draft a production order for everything planning.suggestions says to make, by the item's active bill of materials (the first by code when it has several), in the warehouse that needs it. The orders are drafts: check and release them as any other; until then what they make counts as planned, so running it again drafts nothing more. Their components are not planned until they are released. Items to be made without an active bill are returned, not drafted. For items planned by MRP, every planned order to make whose release date is by release_by (the order date when omitted) is drafted too, dated its release (or the order date, if that has passed) and due its due date. item_ids limits both to those items. Takes the right to read reorder rules and bills of materials.
  */
 export type PlanningDraftProductionOrdersInput = {
   /** The company to make for. */
   company_id: string;
   /** The date of the drafted orders. Today when omitted. */
   doc_date?: string | null;
+  /** Only these items (suggestions and planned orders); every item when
+   * empty. */
+  item_ids?: Array<string>;
+  /** Planned orders of MRP to start by this day are drafted; the order
+   * date (today) when omitted. */
+  release_by?: string | null;
 };
 
 /**
- * Draft a purchase order per vendor for what planning.suggestions says to buy, from the vendor each item's reorder rule names, at the rule's price or else the last price paid. The orders are drafts in the accounting currency: check and approve them as any other; until then they count as planned, so running it again drafts nothing more. Suggestions without a vendor or a price are returned, not ordered. Takes the right to read reorder rules.
+ * Draft a purchase order per vendor for what planning.suggestions says to buy, from the vendor each item's reorder rule names, at the rule's price or else the last price paid. The orders are drafts in the accounting currency: check and approve them as any other; until then they count as planned, so running it again drafts nothing more. Suggestions without a vendor or a price are returned, not ordered. For items planned by MRP, the planned orders to buy whose release date is by release_by (the order date when omitted) are drafted too, one order per vendor and due date, expected on it. item_ids limits both to those items. Takes the right to read reorder rules (and, with MRP, the rights planning.mrp takes).
  */
 export type PlanningDraftPurchaseOrdersInput = {
   /** The company to order for. */
   company_id: string;
   /** The date of the drafted orders. Today when omitted. */
   doc_date?: string | null;
+  /** Only these items (suggestions and planned orders); every item when
+   * empty. */
+  item_ids?: Array<string>;
+  /** Planned orders of MRP to release by this day are drafted; the
+   * order date (today) when omitted. */
+  release_by?: string | null;
   /** Only for this vendor. */
   vendor_id?: string | null;
+};
+
+/**
+ * Time-phased planning, changing nothing: for every item and warehouse whose reorder rule plans by MRP, and every component their bills reach, what to order or start on which day so that each sales order line is met on its requested date: planned orders with their quantity (in stock units), release and due dates and what each serves (pegging), netted level by level against stock on hand and the orders due in (open and draft purchase and production orders, at their expected and due dates), with safety stock, minimum order quantities and lead times; and the exceptions: an order to expedite or defer (to what date), to cancel, past due, or a planned order whose release date has passed. Takes the rights to read stock, sales, purchase and production orders and reorder rules.
+ */
+export type PlanningMrpInput = {
+  /** The day planned from; today when omitted. */
+  as_of?: string | null;
+  /** The company planned. */
+  company_id: string;
+  /** Only planned orders and exceptions of this item. */
+  item_id?: string | null;
 };
 
 /**
@@ -1575,6 +2330,8 @@ export type PrintTemplateBuiltinInput = {
   /** Document type, for example `sales_invoice`. The generic template is
    * returned for a type without one of its own. */
   doc_type: string;
+  /** The language: `de` for the German one; English when omitted. */
+  locale?: string | null;
 };
 
 /**
@@ -1793,7 +2550,7 @@ export type PurchaseReturnReverseInput = {
 };
 
 /**
- * Make the invoices of a company's recurring invoices that are due up to `as_of` (today by default), each date once, catching up on missed ones: an invoice without an order with the template's lines, dated its date, drafted, and posted where the template says so and the policy recurring_invoice.post allows. A template that reaches its count or passes its end date is made inactive. All or nothing.
+ * Make the invoices of a company's recurring invoices that are due up to `as_of` (today by default), each date once, catching up on missed ones: an invoice without an order with the template's lines, dated its date, drafted, and posted where the template says so and the policy recurring_invoice.post allows. A template that reaches its count or passes its end date is made inactive. Each template runs on its own: one that cannot (a closed period, a refusal) is listed in `failed` with why, makes nothing, and the others still run.
  */
 export type RecurringInvoiceRunInput = {
   /** Make what is due up to this day; today when omitted. */
@@ -2846,6 +3603,107 @@ export type YearEndCloseReverseInput = {
   memo?: string | null;
 };
 
+export type AgingRow = {
+  /** Weighted by quantity. */
+  average_age_days: string | null;
+  item_code: string | null;
+  item_id: string;
+  item_name: string | null;
+  lot_code: string | null;
+  lot_id: string | null;
+  oldest_receipt: string | null;
+  /** In the item's stock unit. */
+  qty: string;
+  /** At the level's cost, in the accounting currency. */
+  value: string;
+  value_0_30: string;
+  value_31_60: string;
+  value_61_90: string;
+  value_91_180: string;
+  value_over_180: string;
+  warehouse_code: string | null;
+  warehouse_id: string;
+};
+
+export type TurnoverRow = {
+  /** Of the opening and closing value. */
+  average_value: string;
+  closing_value: string;
+  /** What was issued in the range, at the cost it left at, net of
+   * reversals. */
+  cost_of_issues: string;
+  /** The days of the range over the turnover. */
+  days_in_inventory: string | null;
+  item_code: string | null;
+  item_group_code: string | null;
+  item_group_id: string | null;
+  item_group_name: string | null;
+  item_id: string | null;
+  item_name: string | null;
+  opening_value: string;
+  /** Cost of issues over average value. */
+  turnover: string | null;
+};
+
+export type Row = {
+  /** Purchases: net per stock unit. */
+  average_price: string | null;
+  compare_margin: string | null;
+  compare_net: string | null;
+  compare_qty: string | null;
+  /** Sales: the cost of the goods, as the stock ledger posted it. */
+  cost: string | null;
+  dimension_value_code: string | null;
+  dimension_value_id: string | null;
+  dimension_value_name: string | null;
+  item_code: string | null;
+  item_group_code: string | null;
+  item_group_id: string | null;
+  item_group_name: string | null;
+  item_id: string | null;
+  item_name: string | null;
+  /** Sales: net minus cost. */
+  margin: string | null;
+  /** Sales: the margin in percent of net. */
+  margin_percent: string | null;
+  /** In the accounting currency, without tax. */
+  net: string;
+  /** Net against the compared range, in percent of it. */
+  net_change_percent: string | null;
+  /** With `currency`: what the documents came to in it. */
+  net_document: string | null;
+  party_code: string | null;
+  /** The customer (sales) or vendor (purchases). */
+  party_id: string | null;
+  party_name: string | null;
+  /** The first day of the period. */
+  period: string | null;
+  /** In the item's stock unit. */
+  qty: string;
+  salesperson_code: string | null;
+  salesperson_id: string | null;
+  salesperson_name: string | null;
+};
+
+export type Movement = "moving" | "dead" | "slow";
+
+export type SlowRow = {
+  /** How long what is on hand lasts at that rate. */
+  days_of_cover: string | null;
+  days_since_issue: number | null;
+  /** In the days looked back over. */
+  issued_qty: string;
+  item_code: string | null;
+  item_id: string;
+  item_name: string | null;
+  last_issue: string | null;
+  movement: Movement;
+  qty: string;
+  value: string;
+  warehouse_code: string | null;
+  warehouse_id: string;
+};
+
 export type DecisionView = {
   decided_at: string;
   /** `approve` or `reject`. */
@@ -2911,6 +3769,19 @@ export type ApprovalRequest = {
   /** `pending`, `executed`, `failed`, `stale`, `rejected`, or `expired`
    * (pending past `expires_at`). */
   status: string;
+};
+
+export type OurCertificate = {
+  /** The certificate in PEM: what to give the partner. */
+  certificate: string;
+  created_at: string;
+  /** The newest: what we sign with and what the partner should encrypt
+   * for. */
+  current: boolean;
+  /** SHA-256 of the certificate, for checking it over the telephone. */
+  fingerprint: string;
+  id: string;
+  not_after: string;
 };
 
 export type LinkedDocument = {
@@ -3031,6 +3902,8 @@ export type PostingView = {
       qty_after: string | null;
       /** The document line the entry comes from. */
       source_line_id: string | null;
+      /** Of a receipt at standard cost: what it cost beyond its standard. */
+      std_variance: string | null;
       /** Cost of one unit. */
       unit_cost: string | null;
       /** Unit of measure. */
@@ -3308,7 +4181,7 @@ export type RoleAccount = {
   id: string;
 };
 
-export type Row = {
+export type ConsolidationReportRow = {
   code: string;
   /** Translated plus eliminated. */
   consolidated: string;
@@ -3321,7 +4194,7 @@ export type Row = {
 };
 
 export type Section = {
-  rows: Array<Row>;
+  rows: Array<ConsolidationReportRow>;
   total: string;
 };
 
@@ -3380,9 +4253,67 @@ export type Member = {
   currency: string;
 };
 
+export type DocumentView = {
+  /** The content the document's type defines. See the fields and
+   * collections of the type in `meta.describe`. */
+  body: Json;
+  company_id: string;
+  created_at: string;
+  created_by: string;
+  /** The name of the user who created the document, for whoever may
+   * read the document. Present where a document is read or listed. */
+  created_by_name: string | null;
+  doc_date: string;
+  doc_type: string;
+  id: string;
+  /** Only the linked documents the reader may read. */
+  links: Array<LinkedDocument>;
+  locked: boolean;
+  memo: string | null;
+  number: string | null;
+  postings: Array<PostingView>;
+  status: string;
+  /** The figures the document's type keeps with every document: see
+   * `summary` of the type in `meta.describe`. A figure that is not
+   * known yet, such as a value that posting sets, is null. */
+  summary: Json;
+  updated_at: string;
+  version: number;
+};
+
 export type Issued = {
   customer_id: string;
   statement_id: string;
+};
+
+export type Resolution = {
+  /** The command, such as `fiscal_period.reopen`. */
+  command: string;
+  /** Input to start from, where it is known. */
+  input?: Json;
+  /** The same as an MCP tool name, such as `fiscal_period_reopen`. */
+  tool: string;
+  /** What running it would do about the blocker. */
+  why: string;
+};
+
+export type Blocker = {
+  /** The collection and line (from 1) of the document it is about. */
+  collection?: string | null;
+  /** The figures it is about: quantities, the period, the rule. */
+  facts: Json;
+  field?: string | null;
+  /** What kind of thing: `state`, `forbidden`, `approval_pending`,
+   * `approval_required`, `stock_short`, `reserved_elsewhere`,
+   * `period_closed`, `no_period`, or `refused` for what the trial was
+   * refused with otherwise. */
+  kind: string;
+  line?: number | null;
+  /** A sentence for a person. */
+  message: string;
+  /** What would resolve it. Empty where nothing the caller could run
+   * would, such as a missing permission. */
+  resolve: Array<Resolution>;
 };
 
 export type Document = {
@@ -3435,6 +4366,8 @@ export type PartyView = {
   additional_street: string | null;
   /** For a customer: the reference it asks invoices to quote. */
   buyer_reference: string | null;
+  ca_bn: string | null;
+  ca_qst: string | null;
   city: string | null;
   contact_email: string | null;
   contact_name: string | null;
@@ -3448,6 +4381,8 @@ export type PartyView = {
   legal_registration: string | null;
   name: string | null;
   postcode: string | null;
+  region: string | null;
+  siren: string | null;
   street: string | null;
   tax_number: string | null;
   vat_id: string | null;
@@ -3459,6 +4394,114 @@ export type Sent = {
   message_id: string | null;
   /** Why it was not sent, such as a customer without an email address. */
   skipped: string | null;
+};
+
+export type CheckedMessage = {
+  /** ST02 or the UNH reference. */
+  control: string;
+  /** `in` or `out`; none for a message no guide describes. */
+  direction: string | null;
+  /** Such as 850 or ORDERS. */
+  message: string;
+  /** For an order: what it reads as. */
+  order: Json;
+  /** Its place in the file, from 1. */
+  position: number;
+  /** Every constraint of the guide the message breaks. */
+  violations: Array<string>;
+};
+
+export type Constraint = {
+  codes?: Array<string> | null;
+  /** Counted from 1, within the element. */
+  component?: number | null;
+  /** Counted from 1; the segment as a whole when left out. */
+  element?: number | null;
+  max?: number | null;
+  min?: number | null;
+  not_used?: boolean;
+  required?: boolean;
+  segment: string;
+};
+
+export type ExtraElement = {
+  components?: Array<ExtraElement> | null;
+  expr?: string | null;
+  value?: string | null;
+};
+
+export type Extra = {
+  /** Written after this segment (after each, inside a line). */
+  after?: string | null;
+  /** Written before this segment (before each, inside a line). */
+  before?: string | null;
+  /** Written only where this is true. */
+  condition?: string | null;
+  elements: Array<ExtraElement>;
+  segment: string;
+};
+
+export type AckDetail = "line" | "header";
+
+export type Dates = {
+  /** The qualifier of the date after which the order is cancelled. */
+  cancel?: string | null;
+  /** The qualifiers of the date to ship by, the first found wins. */
+  ship: Array<string>;
+};
+
+export type Hierarchy = "SOPI" | "SOTPI" | "SOIP" | "SOI";
+
+export type ItemKind = "gtin" | "seller_item" | "buyer_item";
+
+export type ItemMatch = {
+  kind: ItemKind;
+  qualifiers: Array<string>;
+};
+
+export type ShipTo = {
+  /** The id qualifier its place is looked up by; any when left out. */
+  qualifier?: string | null;
+  /** The party's role as the typed order has it, such as `ST`. */
+  role: string;
+};
+
+export type Options = {
+  /** Sent (order response): every line, or the header alone. */
+  ack_detail?: AckDetail | null;
+  /** Received: which date qualifiers say when to ship. */
+  dates?: Dates | null;
+  /** Sent: what replaces a separator in a description. Identifiers are
+   * never altered. Left out, the separator is dropped. */
+  free_text?: string | null;
+  /** Sent (ship notice): the levels of the tree. */
+  hierarchy?: Hierarchy | null;
+  /** Received: the kinds of cross-reference an item is looked up by, in
+   * order, each with the product id qualifiers that carry it. */
+  item_match?: Array<ItemMatch> | null;
+  /** Sent (ship notice): the code for what the shipment is packed in. */
+  pack_qualifier?: string | null;
+  /** Received: the reference qualifiers kept, to be echoed in what is
+   * sent back. All are kept when this is left out. */
+  references?: Array<string> | null;
+  /** Received: the party that is the place to ship to. */
+  ship_to?: ShipTo | null;
+  /** Sent: the code written for a unit, by the code the order named. */
+  uom?: {
+    [key: string]: string;
+  } | null;
+};
+
+export type Spec = {
+  constraints?: Array<Constraint>;
+  extra?: Array<Extra>;
+  options?: Options;
+};
+
+export type FileMessage = {
+  direction: string;
+  message: string;
+  spec: Spec;
 };
 
 export type InterchangeOut = {
@@ -3537,6 +4580,31 @@ export type Generated = {
   supersedes: string | null;
 };
 
+export type LineChange = {
+  item_id: string | null;
+  /** The partner's line id. */
+  line_id: string;
+  /** The sales order's line it changes; none for a line added. */
+  order_line_id: string | null;
+  partner_price: string | null;
+  /** As the partner stated them. */
+  partner_qty: string | null;
+  partner_uom: string;
+  price_after: string | null;
+  price_before: string | null;
+  qty_after: string | null;
+  qty_before: string | null;
+  /** `add`, `delete`, `quantity`, `price`. */
+  what: string;
+};
+
+export type OrderRef = {
+  id: string;
+  number: string | null;
+  status: string;
+  version: number;
+};
+
 export type PendingDelivery = {
   /** The delivery. */
   delivery_id: string;
@@ -3550,6 +4618,15 @@ export type PendingDelivery = {
   packed: boolean;
   /** The partner's code. */
   partner_code: string;
+};
+
+export type Expiring = {
+  fingerprint: string;
+  not_after: string;
+  transport_code: string;
+  transport_id: string;
+  /** `ours` or `theirs`. */
+  whose: string;
 };
 
 export type PendingMessage = {
@@ -3567,6 +4644,19 @@ export type PendingMessage = {
   partner_code: string;
   /** The message's state. */
   state: string;
+};
+
+export type PolledFile = {
+  error: string | null;
+  interchanges: Array<string>;
+  /** The name as the server gave it, recorded, never used as a path. */
+  name: string;
+  /** `received` (stored for a partner, then taken from the mailbox),
+   * `repeat` (received before; taken from the mailbox now),
+   * `not_ours` (unroutable or another transport's partner: left there),
+   * `unreadable` (left there), `too_large` or `error` (left there). */
+  outcome: string;
+  size: number;
 };
 
 export type CustomerRef = {
@@ -3605,7 +4695,7 @@ export type PartnerRef = {
   name: string;
 };
 
-export type ShipTo = {
+export type EdiProposalShipTo = {
   /** One of the customer's addresses; none for the customer's default. */
   address_id: string | null;
   /** `location` (by a location cross-reference), `chosen`, `default`
@@ -3613,6 +4703,38 @@ export type ShipTo = {
   how: string;
   /** The ship-to as the order names it: role, name, qualifier and code. */
   sent: Json;
+};
+
+export type Deduction = {
+  /** Whether the policy takes it as it is. */
+  allowed: boolean;
+  amount: string;
+  reason: string;
+  /** The document it is taken off; none for the whole payment. */
+  reference: string | null;
+};
+
+export type RemitLine = {
+  /** What the partner deducts from it. */
+  deducted: string;
+  discount: string;
+  /** What is open on it now, in its currency. */
+  open: string | null;
+  /** The open item found for it, if any. */
+  open_item_id: string | null;
+  paid: string;
+  /** The document's number as the partner names it. */
+  reference: string;
+};
+
+export type SentFile = {
+  attempts: number;
+  error: string | null;
+  interchange_id: string;
+  name: string;
+  next_attempt_at: string | null;
+  /** `sent`, `retry` (tried again at `next_attempt_at`) or `failed`. */
+  outcome: string;
 };
 
 export type EinvoiceExportFinding = {
@@ -3942,6 +5064,56 @@ export type GlCashFlowRow = {
   name: string;
 };
 
+export type ExportFile = {
+  /** The media type, with its character set. */
+  content_type: string;
+  /** The file's bytes, in base64. */
+  data: string;
+  /** What to save it as. */
+  filename: string;
+  /** The rows of data in it. */
+  rows: number;
+  /** The SHA-256 of the bytes, in hex: what the export log keeps. */
+  sha256: string;
+  /** The file as text, for reading. */
+  text: string;
+  /** What the file leaves out or could not say, for whoever sends it on. */
+  warnings: Array<string>;
+};
+
+export type EntryRow = {
+  /** The account, for who may read accounts. */
+  account_code: string | null;
+  account_name: string | null;
+  account_type: string | null;
+  /** The posting is a year-end close. */
+  closing: boolean;
+  credit: string | null;
+  /** The entry's own currency, and its amounts and rate in it. */
+  currency: string | null;
+  /** Absent, as each field below, when a rule withholds it from the
+   * reader on ledger entries. */
+  debit: string | null;
+  /** The values of the company's dimensions, as DIMENSION:VALUE. */
+  dimensions: string | null;
+  doc_type: string;
+  document_id: string;
+  document_number: string | null;
+  fx_rate: string | null;
+  line_no: number;
+  memo: string | null;
+  party_code: string | null;
+  party_name: string | null;
+  /** customer or vendor, when the entry is for one. */
+  party_type: string | null;
+  posting_date: string;
+  posting_id: string;
+  /** The posting takes back another. */
+  reversal: boolean;
+  txn_credit: string | null;
+  txn_debit: string | null;
+};
+
 export type GlIncomeStatementReportRow = {
   account_id: string;
   /** Positive in the natural direction of the section. */
@@ -3984,6 +5156,34 @@ export type TrialBalanceRow = {
   dimension_value_id: string | null;
   dimension_value_name: string | null;
   name: string;
+};
+
+export type Form = "us_1099" | "ca_t5018";
+
+export type ReturnRow = {
+  /** Paid in the period, in the accounting currency: money out less
+   * money back. */
+  amount: string;
+  /** For a 1099, the box: nec_1, misc_1, misc_2, misc_3, misc_6 or misc_10. */
+  box: string | null;
+  city: string | null;
+  country_code: string | null;
+  form: Form;
+  /** What filing needs and the vendor's data lacks. */
+  missing: string | null;
+  postcode: string | null;
+  region: string | null;
+  /** The amount reaches the threshold. */
+  reportable: boolean;
+  street: string | null;
+  threshold: string;
+  /** Whole for who may export the return, else its last four digits. */
+  tin: string | null;
+  /** EIN or SSN (US), BN or SIN (Canada). */
+  tin_type: string | null;
+  vendor_code: string | null;
+  vendor_id: string;
+  vendor_name: string | null;
 };
 
 export type BalanceRow = {
@@ -4095,6 +5295,9 @@ export type CommandMeta = {
   /** JSON Schema of the output. */
   output_schema: Json;
   permission: string | null;
+  /** Whether a call may ask for a preview. A command whose output leaves
+   * the system when it is returned (an export file) may not. */
+  previewable: boolean;
   /** When an interface should make the command a record's primary
    * action: the first command whose condition matches. Without one
    * matching, the first command that is not destructive. */
@@ -4583,6 +5786,10 @@ export type Profile = {
   /** For a customer: the reference it asks its invoices to quote; for a
    * German public buyer its Leitweg-ID. */
   invoice_reference: string | null;
+  /** The language the party is written to in, ISO 639-1 (`de`, `en`):
+   * its printed documents. Left out on a customer or vendor: the
+   * company's; on the company: English. */
+  language: string | null;
   /** Legal form, share capital, managing directors. */
   legal_info: string | null;
   /** The registered name, when it is not the record's name. */
@@ -4598,7 +5805,10 @@ export type TaxIdRecord = {
   /** The country that issued it. */
   country_code: string | null;
   /** `eu_vat`, `tax_number` (a national tax number, such as the German
-   * Steuernummer), `us_ein`, `ca_bn` or `other`. One of each. */
+   * Steuernummer), `us_ein`, `ca_bn` (the Canadian business number, which
+   * carries the GST/HST account), `ca_qst` (the Quebec sales tax number),
+   * `ca_sin` (a Canadian Social Insurance Number), `us_ssn` (a US Social
+   * Security Number), `fr_siren` (nine digits) or `other`. One of each. */
   scheme: string;
   /** As the authority writes it, such as DE123456789. */
   value: string;
@@ -4613,6 +5823,9 @@ export type PaymentRunSendRemittancesSent = {
 };
 
 export type Suggestion = {
+  /** What buying whole purchase units brings in beyond `qty`, in stock
+   * units. */
+  extra: string;
   /** Absent for a caller who may not read items. */
   item_code: string | null;
   item_id: string;
@@ -4625,9 +5838,19 @@ export type Suggestion = {
   planned: string;
   /** What is left once every open order is done. */
   projected: string;
+  purchase_factor: string | null;
+  purchase_qty: string | null;
+  /** With `purchase_uom`: the price per that unit, as the vendor's price
+   * list has it for that unit (or per stock unit times the factor), else
+   * the rule's or the last price paid times the factor. */
+  purchase_unit_price: string | null;
+  /** For an item bought in another unit (the rule's `purchase_uom`):
+   * that unit, how many stock units one is, and how many of it to buy,
+   * rounded up to whole units. */
+  purchase_uom: string | null;
   /** What to order or make: up to the rule's fill-up quantity (or its
    * minimum, or zero without a rule), less what is planned, rounded up
-   * to its multiple. */
+   * to its multiple. In stock units. */
   qty: string;
   /** `buy` or `make`: what the rule says; else `buy` when the rule names a
    * vendor, `make` when the item has an active bill of materials, else
@@ -4636,12 +5859,86 @@ export type Suggestion = {
   /** The price a purchase order would ask: the rule's, else the last
    * price paid on an open or closed purchase order of the company.
    * Absent when there is none, and for a caller who may not read reorder
-   * rules. */
+   * rules. Per stock unit. */
   unit_price: string | null;
   /** The vendor the rule names, for an item bought. Absent for a caller
    * who may not read reorder rules. */
   vendor_id: string | null;
   /** Absent for a caller who may not read warehouses. */
+  warehouse_code: string | null;
+  warehouse_id: string;
+};
+
+export type Pegged = ({
+  document_id: string;
+  kind: "sales_order";
+  line_id: string;
+} | {
+  document_id: string;
+  kind: "production_order";
+} | {
+  kind: "safety_stock";
+} | {
+  kind: "planned_order";
+  planned: number;
+}) & {
+  date: string;
+  qty: string;
+};
+
+export type PlannedOrder = {
+  bom_id: string | null;
+  /** When it is to be in stock. */
+  due_date: string;
+  item_id: string;
+  pegs: Array<Pegged>;
+  /** In stock units. */
+  qty: string;
+  /** When to order or start it. */
+  release_date: string;
+  /** `buy` or `make`. */
+  source: string;
+  vendor_id: string | null;
+  warehouse_id: string;
+};
+
+export type ReceiptKind = "purchase_order" | "production_order" | "draft_purchase_order" | "draft_production_order";
+
+export type ExceptionOut = {
+  /** The date it has (due, or release for a planned order). */
+  date: string;
+  /** The order it is about; none for a planned order. */
+  document_id: string | null;
+  item_code: string | null;
+  item_id: string;
+  /** `expedite`, `defer`, `cancel`, `past_due` or `release_late`. */
+  kind: string;
+  /** The order's number. */
+  number: string | null;
+  /** The planned order it is about, by its place in the plan. */
+  planned: number | null;
+  qty: string;
+  receipt: ReceiptKind | null;
+  /** The date it should have: needed by (expedite), not needed before
+   * (defer). */
+  to_date: string | null;
+  warehouse_id: string;
+};
+
+export type PlannedOut = {
+  bom_id: string | null;
+  /** When it is to be in stock. */
+  due_date: string;
+  item_code: string | null;
+  item_id: string;
+  pegs: Array<Pegged>;
+  /** In stock units. */
+  qty: string;
+  /** When to order or start it. */
+  release_date: string;
+  /** `buy` or `make`. */
+  source: string;
+  vendor_id: string | null;
   warehouse_code: string | null;
   warehouse_id: string;
 };
@@ -4664,10 +5961,18 @@ export type AwaitingRow = {
   vendor_name: string;
 };
 
+export type Failed = {
+  code: string;
+  error: string;
+  recurring_invoice_id: string;
+};
+
 export type Made = {
   code: string;
   invoice_date: string;
   invoice_id: string;
+  /** Why a template that posts left this one as a draft. */
+  not_posted: string | null;
   /** Posted; else left as a draft. */
   posted: boolean;
   recurring_invoice_id: string;
@@ -4786,34 +6091,6 @@ export type ProviderView = {
   scopes: string;
   slug: string;
   trusted_for_admins: boolean;
-};
-
-export type DocumentView = {
-  /** The content the document's type defines. See the fields and
-   * collections of the type in `meta.describe`. */
-  body: Json;
-  company_id: string;
-  created_at: string;
-  created_by: string;
-  /** The name of the user who created the document, for whoever may
-   * read the document. Present where a document is read or listed. */
-  created_by_name: string | null;
-  doc_date: string;
-  doc_type: string;
-  id: string;
-  /** Only the linked documents the reader may read. */
-  links: Array<LinkedDocument>;
-  locked: boolean;
-  memo: string | null;
-  number: string | null;
-  postings: Array<PostingView>;
-  status: string;
-  /** The figures the document's type keeps with every document: see
-   * `summary` of the type in `meta.describe`. A figure that is not
-   * known yet, such as a value that posting sets, is null. */
-  summary: Json;
-  updated_at: string;
-  version: number;
 };
 
 export type DueRow = {
@@ -5091,6 +6368,121 @@ export type LoadRow = {
   work_center_id: string;
 };
 
+export type AnalysisInventoryAgingOutput = {
+  as_of: string;
+  company_id: string;
+  currency: string;
+  rows: Array<AgingRow>;
+  totals: AgingRow;
+};
+
+export type AnalysisInventoryTurnoverOutput = {
+  company_id: string;
+  currency: string;
+  from: string;
+  rows: Array<TurnoverRow>;
+  to: string;
+  totals: TurnoverRow;
+};
+
+export type AnalysisKpisOutput = {
+  as_of: string;
+  /** Ordered and not yet delivered, at the lines' net price. */
+  backlog_to_deliver: string;
+  /** Delivered and not yet invoiced, at the lines' net price. */
+  backlog_to_invoice: string;
+  company_id: string;
+  /** The cost of those sales, as the stock ledger posted it. */
+  cost_of_sales: string;
+  currency: string;
+  /** Assets classed as cash or operating (accumulated depreciation left
+   * out) over liabilities classed as operating. */
+  current_assets: string;
+  current_liabilities: string;
+  current_ratio: string | null;
+  days: number;
+  /** Days inventory outstanding: inventory over cost of sales, times the
+   * days. */
+  dio: string | null;
+  /** Days payables outstanding: payables over cost of sales, times the
+   * days. */
+  dpo: string | null;
+  /** Days sales outstanding: receivables over revenue, times the days. */
+  dso: string | null;
+  /** The first day of the days counted. */
+  from: string;
+  gross_margin_percent: string | null;
+  /** The stock ledger's value. */
+  inventory: string;
+  /** Open sales orders. */
+  open_orders: number;
+  /** The balance of the accounts the open payables are kept on. */
+  payables: string;
+  /** The balance of the accounts the open receivables are kept on. */
+  receivables: string;
+  /** Net sales over the days, as posted. */
+  revenue: string;
+};
+
+export type AnalysisPurchasesOutput = {
+  company_id: string;
+  /** With `compare`: the range compared with. */
+  compare_from: string | null;
+  compare_to: string | null;
+  /** The accounting currency. */
+  currency: string;
+  /** With `currency`: the documents' currency. */
+  document_currency: string | null;
+  from: string;
+  rows: Array<Row>;
+  to: string;
+  /** Of every row, also those `limit` leaves out. */
+  totals: Row;
+};
+
+export type AnalysisSalesOutput = {
+  company_id: string;
+  /** With `compare`: the range compared with. */
+  compare_from: string | null;
+  compare_to: string | null;
+  /** The accounting currency. */
+  currency: string;
+  /** With `currency`: the documents' currency. */
+  document_currency: string | null;
+  from: string;
+  rows: Array<Row>;
+  to: string;
+  /** Of every row, also those `limit` leaves out. */
+  totals: Row;
+};
+
+export type AnalysisSlowMoversOutput = {
+  as_of: string;
+  company_id: string;
+  currency: string;
+  days: number;
+  /** The value of the dead stock, and of the slow. */
+  dead_value: string;
+  rows: Array<SlowRow>;
+  slow_value: string;
+};
+
+export type AnalysisTopOutput = {
+  company_id: string;
+  /** With `compare`: the range compared with. */
+  compare_from: string | null;
+  compare_to: string | null;
+  /** The accounting currency. */
+  currency: string;
+  /** With `currency`: the documents' currency. */
+  document_currency: string | null;
+  from: string;
+  rows: Array<Row>;
+  to: string;
+  /** Of every row, also those `limit` leaves out. */
+  totals: Row;
+};
+
 export type ApprovalApproveOutput = {
   /** How many distinct people must approve. */
   approvals_needed: number;
@@ -5247,6 +6639,16 @@ export type ApprovalRejectOutput = {
   /** `pending`, `executed`, `failed`, `stale`, `rejected`, or `expired`
    * (pending past `expires_at`). */
   status: string;
+};
+
+export type As2CertificateOutput = {
+  certificates: Array<OurCertificate>;
+  transport_id: string;
+};
+
+export type As2RotateOutput = {
+  certificates: Array<OurCertificate>;
+  transport_id: string;
 };
 
 export type AssetDisposalPostOutput = {
@@ -5514,6 +6916,118 @@ export type BudgetReportOutput = {
   totals: Array<PeriodTotals>;
 };
 
+export type CommissionRunCancelOutput = {
+  /** The content the document's type defines. See the fields and
+   * collections of the type in `meta.describe`. */
+  body: Json;
+  company_id: string;
+  created_at: string;
+  created_by: string;
+  /** The name of the user who created the document, for whoever may
+   * read the document. Present where a document is read or listed. */
+  created_by_name: string | null;
+  doc_date: string;
+  doc_type: string;
+  id: string;
+  /** Only the linked documents the reader may read. */
+  links: Array<LinkedDocument>;
+  locked: boolean;
+  memo: string | null;
+  number: string | null;
+  postings: Array<PostingView>;
+  status: string;
+  /** The figures the document's type keeps with every document: see
+   * `summary` of the type in `meta.describe`. A figure that is not
+   * known yet, such as a value that posting sets, is null. */
+  summary: Json;
+  updated_at: string;
+  version: number;
+};
+
+export type CommissionRunPostOutput = {
+  /** The content the document's type defines. See the fields and
+   * collections of the type in `meta.describe`. */
+  body: Json;
+  company_id: string;
+  created_at: string;
+  created_by: string;
+  /** The name of the user who created the document, for whoever may
+   * read the document. Present where a document is read or listed. */
+  created_by_name: string | null;
+  doc_date: string;
+  doc_type: string;
+  id: string;
+  /** Only the linked documents the reader may read. */
+  links: Array<LinkedDocument>;
+  locked: boolean;
+  memo: string | null;
+  number: string | null;
+  postings: Array<PostingView>;
+  status: string;
+  /** The figures the document's type keeps with every document: see
+   * `summary` of the type in `meta.describe`. A figure that is not
+   * known yet, such as a value that posting sets, is null. */
+  summary: Json;
+  updated_at: string;
+  version: number;
+};
+
+export type CommissionRunProposeOutput = {
+  /** The content the document's type defines. See the fields and
+   * collections of the type in `meta.describe`. */
+  body: Json;
+  company_id: string;
+  created_at: string;
+  created_by: string;
+  /** The name of the user who created the document, for whoever may
+   * read the document. Present where a document is read or listed. */
+  created_by_name: string | null;
+  doc_date: string;
+  doc_type: string;
+  id: string;
+  /** Only the linked documents the reader may read. */
+  links: Array<LinkedDocument>;
+  locked: boolean;
+  memo: string | null;
+  number: string | null;
+  postings: Array<PostingView>;
+  status: string;
+  /** The figures the document's type keeps with every document: see
+   * `summary` of the type in `meta.describe`. A figure that is not
+   * known yet, such as a value that posting sets, is null. */
+  summary: Json;
+  updated_at: string;
+  version: number;
+};
+
+export type CommissionRunReverseOutput = {
+  /** The content the document's type defines. See the fields and
+   * collections of the type in `meta.describe`. */
+  body: Json;
+  company_id: string;
+  created_at: string;
+  created_by: string;
+  /** The name of the user who created the document, for whoever may
+   * read the document. Present where a document is read or listed. */
+  created_by_name: string | null;
+  doc_date: string;
+  doc_type: string;
+  id: string;
+  /** Only the linked documents the reader may read. */
+  links: Array<LinkedDocument>;
+  locked: boolean;
+  memo: string | null;
+  number: string | null;
+  postings: Array<PostingView>;
+  status: string;
+  /** The figures the document's type keeps with every document: see
+   * `summary` of the type in `meta.describe`. A figure that is not
+   * known yet, such as a value that posting sets, is null. */
+  summary: Json;
+  updated_at: string;
+  version: number;
+};
+
 export type CompanyLogoGetOutput = {
   company_id: string;
   /** `image/png` or `image/jpeg`; absent when the company has no logo. */
@@ -5589,6 +7103,41 @@ export type ConsolidationReportOutput = {
   to: string;
 };
 
+export type CostVersionActivateOutput = {
+  /** The content the document's type defines. See the fields and
+   * collections of the type in `meta.describe`. */
+  body: Json;
+  company_id: string;
+  created_at: string;
+  created_by: string;
+  /** The name of the user who created the document, for whoever may
+   * read the document. Present where a document is read or listed. */
+  created_by_name: string | null;
+  doc_date: string;
+  doc_type: string;
+  id: string;
+  /** Only the linked documents the reader may read. */
+  links: Array<LinkedDocument>;
+  locked: boolean;
+  memo: string | null;
+  number: string | null;
+  postings: Array<PostingView>;
+  status: string;
+  /** The figures the document's type keeps with every document: see
+   * `summary` of the type in `meta.describe`. A figure that is not
+   * known yet, such as a value that posting sets, is null. */
+  summary: Json;
+  updated_at: string;
+  version: number;
+};
+
+export type CostVersionRollupOutput = {
+  version: DocumentView;
+  /** Bought items with no cost anywhere (not on the version, no standard,
+   * no stock): rolled up at nothing. Give them a line. */
+  without_cost: Array<string>;
+};
+
 export type CustomerStatementIssueOutput = {
   /** The content the document's type defines. See the fields and
    * collections of the type in `meta.describe`. */
@@ -5620,6 +7169,57 @@ export type CustomerStatementIssueOutput = {
 export type CustomerStatementIssueAllOutput = {
   /** The statements issued, one per customer. */
   statements: Array<Issued>;
+};
+
+export type DatevExportAccountsOutput = {
+  /** The media type, with its character set. */
+  content_type: string;
+  /** The file's bytes, in base64. */
+  data: string;
+  /** What to save it as. */
+  filename: string;
+  /** The rows of data in it. */
+  rows: number;
+  /** The SHA-256 of the bytes, in hex: what the export log keeps. */
+  sha256: string;
+  /** The file as text, for reading. */
+  text: string;
+  /** What the file leaves out or could not say, for whoever sends it on. */
+  warnings: Array<string>;
+};
+
+export type DatevExportPartiesOutput = {
+  /** The media type, with its character set. */
+  content_type: string;
+  /** The file's bytes, in base64. */
+  data: string;
+  /** What to save it as. */
+  filename: string;
+  /** The rows of data in it. */
+  rows: number;
+  /** The SHA-256 of the bytes, in hex: what the export log keeps. */
+  sha256: string;
+  /** The file as text, for reading. */
+  text: string;
+  /** What the file leaves out or could not say, for whoever sends it on. */
+  warnings: Array<string>;
+};
+
+export type DatevExportPostingsOutput = {
+  /** The media type, with its character set. */
+  content_type: string;
+  /** The file's bytes, in base64. */
+  data: string;
+  /** What to save it as. */
+  filename: string;
+  /** The rows of data in it. */
+  rows: number;
+  /** The SHA-256 of the bytes, in hex: what the export log keeps. */
+  sha256: string;
+  /** The file as text, for reading. */
+  text: string;
+  /** What the file leaves out or could not say, for whoever sends it on. */
+  warnings: Array<string>;
 };
 
 export type DepreciationRunPostOutput = {
@@ -5676,6 +7276,21 @@ export type DepreciationRunReverseOutput = {
   summary: Json;
   updated_at: string;
   version: number;
+};
+
+export type DocumentBlockersOutput = {
+  blockers: Array<Blocker>;
+  /** Nothing stands in the way: the step would go through now. */
+  clear: boolean;
+  doc_type: string;
+  id: string;
+  number: string | null;
+  status: string;
+  /** The step checked, as a command. */
+  step: string;
+  /** The step tried after it, when the first creates a document: its
+   * posting. */
+  then: string | null;
 };
 
 export type DocumentCreateOutput = {
@@ -5923,6 +7538,46 @@ export type DunningRunSendOutput = {
   sent: Array<Sent>;
 };
 
+export type EdiGuideCheckOutput = {
+  guide_code: string;
+  messages: Array<CheckedMessage>;
+};
+
+export type EdiGuideDeriveOutput = {
+  /** The messages proposed, to review and save as a guide's. */
+  messages: Array<FileMessage>;
+  /** How many messages each proposal rests on. */
+  samples: {
+    [key: string]: number;
+  };
+  syntax: string;
+  /** Product id qualifiers seen that the module does not know the kind
+   * of: say in `item_match` what they are, or leave them. */
+  unknown_qualifiers: Array<string>;
+  /** As the files' envelopes name it, such as 004010 or D96A. */
+  version: string;
+};
+
+export type EdiGuideExportOutput = {
+  /** The code of the guide it builds on, of the company it is imported
+   * into. */
+  base?: string | null;
+  code: string;
+  /** Always `erpcraft-edi-guide`. */
+  format: string;
+  messages: Array<FileMessage>;
+  name: string;
+  notes?: string | null;
+  syntax: string;
+  version: string;
+};
+
+export type EdiGuideImportOutput = {
+  created: boolean;
+  guide_id: string;
+  messages: number;
+};
+
 export type EdiInterchangeContentOutput = {
   /** The bytes as text: UTF-8, else ISO 8859-1. */
   content: string;
@@ -5983,6 +7638,41 @@ export type EdiShipmentShipOutput = {
   notice: Generated;
 };
 
+export type EdiTransportCreateOutput = Json;
+
+export type EdiTransportDeleteOutput = Json;
+
+export type EdiTransportSetSecretOutput = Json;
+
+export type EdiTransportTestOutput = {
+  error: string | null;
+  /** Files in the inbound directory that match the pattern. */
+  inbound_matching: number | null;
+  /** Connected, signed in and listed both directories. */
+  ok: boolean;
+  outbound_files: number | null;
+  transport_id: string;
+};
+
+export type EdiTransportUpdateOutput = Json;
+
+export type EdiApplyChangeOutput = Json;
+
+export type EdiChangeProposalOutput = {
+  /** Whether the whole order is called off. */
+  cancels_order: boolean;
+  changes: Array<LineChange>;
+  findings: Array<Finding>;
+  message_id: string;
+  /** The sales order changed, if one was found. */
+  order: OrderRef | null;
+  /** The partner's order number the change is to. */
+  order_number: string;
+  state: string;
+  /** Whether edi.apply_change would apply it as it stands. */
+  would_apply: boolean;
+};
+
 export type EdiDismissOutput = {
   id: string;
   reason: string;
@@ -6017,11 +7707,25 @@ export type EdiDraftOutput = {
   version: number;
 };
 
+export type EdiDraftRemittanceOutput = Json;
+
 export type EdiExplainOutput = {
   segments: Array<ExplainedSegment>;
 };
 
 export type EdiGenerateOutput = {
+  findings: Array<Finding>;
+  /** The message on record; none for a preview. */
+  message: MessageOut | null;
+  /** The message's segments, each with what it says. */
+  segments: Array<ExplainedSegment>;
+  /** `ready`, or `invalid` with the findings that say why. */
+  state: string;
+  /** The message this one replaces. */
+  supersedes: string | null;
+};
+
+export type EdiInventoryAdviceOutput = {
   findings: Array<Finding>;
   /** The message on record; none for a preview. */
   message: MessageOut | null;
@@ -6059,6 +7763,8 @@ export type EdiLabelOutput = {
 export type EdiPendingOutput = {
   /** Deliveries of EDI orders posted with no ship notice made. */
   deliveries_without_notice: Array<PendingDelivery>;
+  /** AS2 certificates, ours and partners', that expire within 30 days. */
+  expiring_certificates: Array<Expiring>;
   /** Messages to send that failed their checks. */
   invalid: Array<PendingMessage>;
   /** Messages sent and not acknowledged in the partner's hours. */
@@ -6069,6 +7775,16 @@ export type EdiPendingOutput = {
   ready: Array<PendingMessage>;
   /** Messages the partner rejected and nothing has replaced. */
   rejected: Array<PendingMessage>;
+};
+
+export type EdiPollOutput = {
+  /** Why the mailbox could not be read at all. */
+  error: string | null;
+  /** The files looked at, by name. */
+  files: Array<PolledFile>;
+  /** Files that match and wait for the next poll. */
+  left: number;
+  transport_id: string;
 };
 
 export type EdiProposalOutput = {
@@ -6085,7 +7801,7 @@ export type EdiProposalOutput = {
   /** The order as it was sent, every value as read. */
   order: Json;
   partner: PartnerRef;
-  ship_to: ShipTo;
+  ship_to: EdiProposalShipTo;
   state: string;
   /** The lines at the partner's prices, without tax. */
   total_net: string | null;
@@ -6103,6 +7819,40 @@ export type EdiReceiveOutput = {
   messages: Array<MessageOut>;
   /** These bytes were received before; this is what became of them then. */
   repeat: boolean;
+};
+
+export type EdiRemittanceAdviceOutput = {
+  findings: Array<Finding>;
+  /** The message on record; none for a preview. */
+  message: MessageOut | null;
+  /** The message's segments, each with what it says. */
+  segments: Array<ExplainedSegment>;
+  /** `ready`, or `invalid` with the findings that say why. */
+  state: string;
+  /** The message this one replaces. */
+  supersedes: string | null;
+};
+
+export type EdiRemittanceProposalOutput = {
+  amount: string | null;
+  currency: string | null;
+  /** The day the money is paid: the payment's date. */
+  date: string;
+  deductions: Array<Deduction>;
+  findings: Array<Finding>;
+  lines: Array<RemitLine>;
+  message_id: string;
+  state: string;
+  /** The payment's trace number. */
+  trace: string;
+  /** Whether edi.draft_remittance would draft it as it stands. */
+  would_draft: boolean;
+};
+
+export type EdiSendPendingOutput = {
+  error: string | null;
+  sent: Array<SentFile>;
+  transport_id: string;
 };
 
 export type EinvoiceExportOutput = {
@@ -6271,6 +8021,23 @@ export type FxRevaluationReverseOutput = {
   version: number;
 };
 
+export type GdpduExportOutput = {
+  /** The media type, with its character set. */
+  content_type: string;
+  /** The file's bytes, in base64. */
+  data: string;
+  /** What to save it as. */
+  filename: string;
+  /** The rows of data in it. */
+  rows: number;
+  /** The SHA-256 of the bytes, in hex: what the export log keeps. */
+  sha256: string;
+  /** The file as text, for reading. */
+  text: string;
+  /** What the file leaves out or could not say, for whoever sends it on. */
+  warnings: Array<string>;
+};
+
 export type GlAccountLedgerOutput = {
   account_id: string;
   /** The opening balance plus all entries in the range, not only those
@@ -6328,6 +8095,17 @@ export type GlCashFlowOutput = {
   operating: Array<GlCashFlowRow>;
 };
 
+export type GlExportOutput = {
+  company_id: string;
+  /** With csv: the file. */
+  file: ExportFile | null;
+  from: string;
+  rows: Array<EntryRow>;
+  to: string;
+  /** The entries of the range. */
+  total: number;
+};
+
 export type GlIncomeStatementOutput = {
   company_id: string;
   currency: string;
@@ -6350,6 +8128,36 @@ export type GlTrialBalanceOutput = {
   rows: Array<TrialBalanceRow>;
   total_credit: string;
   total_debit: string;
+};
+
+export type InformationReturnExportOutput = {
+  /** The media type, with its character set. */
+  content_type: string;
+  /** The file's bytes, in base64. */
+  data: string;
+  /** What to save it as. */
+  filename: string;
+  /** The rows of data in it. */
+  rows: number;
+  /** The SHA-256 of the bytes, in hex: what the export log keeps. */
+  sha256: string;
+  /** The file as text, for reading. */
+  text: string;
+  /** What the file leaves out or could not say, for whoever sends it on. */
+  warnings: Array<string>;
+};
+
+export type InformationReturnReportOutput = {
+  company_id: string;
+  currency: string;
+  form: Form;
+  from: string;
+  /** Vendors to report. */
+  reportable: number;
+  /** What they were paid. */
+  reportable_amount: string;
+  rows: Array<ReturnRow>;
+  to: string;
 };
 
 export type IntercompanyBalancesOutput = {
@@ -6774,6 +8582,10 @@ export type PlanningDraftProductionOrdersOutput = {
 };
 
 export type PlanningDraftPurchaseOrdersOutput = {
+  planned_without_price: Array<PlannedOrder>;
+  /** MRP's planned orders to buy that name no vendor, or have no price:
+   * not drafted. */
+  planned_without_vendor: Array<PlannedOrder>;
   /** The purchase orders drafted, one per vendor. */
   purchase_order_ids: Array<string>;
   /** Suggestions to buy with no price: neither the rule's nor one paid
@@ -6782,6 +8594,17 @@ export type PlanningDraftPurchaseOrdersOutput = {
   /** Suggestions to buy that name no vendor: no order was drafted for
    * them. */
   without_vendor: Array<Suggestion>;
+};
+
+export type PlanningMrpOutput = {
+  as_of: string;
+  company_id: string;
+  exceptions: Array<ExceptionOut>;
+  /** Each item's low-level code. */
+  levels: {
+    [key: string]: number;
+  };
+  planned_orders: Array<PlannedOut>;
 };
 
 export type PlanningSuggestionsOutput = {
@@ -7233,6 +9056,8 @@ export type PurchaseReturnReverseOutput = {
 };
 
 export type RecurringInvoiceRunOutput = {
+  /** Templates that could not run; the others ran. */
+  failed: Array<Failed>;
   invoices: Array<Made>;
 };
 
@@ -8765,6 +10590,13 @@ export type YearEndCloseReverseOutput = {
 
 /** The output of every command, by command name, as far as the server describes it. */
 export interface CommandOutputs {
+  "analysis.inventory_aging": AnalysisInventoryAgingOutput;
+  "analysis.inventory_turnover": AnalysisInventoryTurnoverOutput;
+  "analysis.kpis": AnalysisKpisOutput;
+  "analysis.purchases": AnalysisPurchasesOutput;
+  "analysis.sales": AnalysisSalesOutput;
+  "analysis.slow_movers": AnalysisSlowMoversOutput;
+  "analysis.top": AnalysisTopOutput;
   "approval.approve": ApprovalApproveOutput;
   "approval.delegate": ApprovalDelegateOutput;
   "approval.delegations": ApprovalDelegationsOutput;
@@ -8772,6 +10604,8 @@ export interface CommandOutputs {
   "approval.get": ApprovalGetOutput;
   "approval.list": ApprovalListOutput;
   "approval.reject": ApprovalRejectOutput;
+  "as2.certificate": As2CertificateOutput;
+  "as2.rotate": As2RotateOutput;
   "asset_disposal.post": AssetDisposalPostOutput;
   "asset_disposal.reverse": AssetDisposalReverseOutput;
   "asset.capitalise": AssetCapitaliseOutput;
@@ -8793,15 +10627,25 @@ export interface CommandOutputs {
   "budget.copy_actuals": BudgetCopyActualsOutput;
   "budget.import": BudgetImportOutput;
   "budget.report": BudgetReportOutput;
+  "commission_run.cancel": CommissionRunCancelOutput;
+  "commission_run.post": CommissionRunPostOutput;
+  "commission_run.propose": CommissionRunProposeOutput;
+  "commission_run.reverse": CommissionRunReverseOutput;
   "company_logo.get": CompanyLogoGetOutput;
   "company_logo.remove": CompanyLogoRemoveOutput;
   "company_logo.set": CompanyLogoSetOutput;
   "company.setup": CompanySetupOutput;
   "consolidation.report": ConsolidationReportOutput;
+  "cost_version.activate": CostVersionActivateOutput;
+  "cost_version.rollup": CostVersionRollupOutput;
   "customer_statement.issue": CustomerStatementIssueOutput;
   "customer_statement.issue_all": CustomerStatementIssueAllOutput;
+  "datev.export_accounts": DatevExportAccountsOutput;
+  "datev.export_parties": DatevExportPartiesOutput;
+  "datev.export_postings": DatevExportPostingsOutput;
   "depreciation_run.post": DepreciationRunPostOutput;
   "depreciation_run.reverse": DepreciationRunReverseOutput;
+  "document.blockers": DocumentBlockersOutput;
   "document.create": DocumentCreateOutput;
   "document.delete": DocumentDeleteOutput;
   "document.get": DocumentGetOutput;
@@ -8817,6 +10661,10 @@ export interface CommandOutputs {
   "dunning_run.post": DunningRunPostOutput;
   "dunning_run.propose": DunningRunProposeOutput;
   "dunning_run.send": DunningRunSendOutput;
+  "edi_guide.check": EdiGuideCheckOutput;
+  "edi_guide.derive": EdiGuideDeriveOutput;
+  "edi_guide.export": EdiGuideExportOutput;
+  "edi_guide.import": EdiGuideImportOutput;
   "edi_interchange.content": EdiInterchangeContentOutput;
   "edi_interchange.mark_sent": EdiInterchangeMarkSentOutput;
   "edi_interchange.purge": EdiInterchangePurgeOutput;
@@ -8824,14 +10672,27 @@ export interface CommandOutputs {
   "edi_shipment.auto_pack": EdiShipmentAutoPackOutput;
   "edi_shipment.pack": EdiShipmentPackOutput;
   "edi_shipment.ship": EdiShipmentShipOutput;
+  "edi_transport.create": EdiTransportCreateOutput;
+  "edi_transport.delete": EdiTransportDeleteOutput;
+  "edi_transport.set_secret": EdiTransportSetSecretOutput;
+  "edi_transport.test": EdiTransportTestOutput;
+  "edi_transport.update": EdiTransportUpdateOutput;
+  "edi.apply_change": EdiApplyChangeOutput;
+  "edi.change_proposal": EdiChangeProposalOutput;
   "edi.dismiss": EdiDismissOutput;
   "edi.draft": EdiDraftOutput;
+  "edi.draft_remittance": EdiDraftRemittanceOutput;
   "edi.explain": EdiExplainOutput;
   "edi.generate": EdiGenerateOutput;
+  "edi.inventory_advice": EdiInventoryAdviceOutput;
   "edi.label": EdiLabelOutput;
   "edi.pending": EdiPendingOutput;
+  "edi.poll": EdiPollOutput;
   "edi.proposal": EdiProposalOutput;
   "edi.receive": EdiReceiveOutput;
+  "edi.remittance_advice": EdiRemittanceAdviceOutput;
+  "edi.remittance_proposal": EdiRemittanceProposalOutput;
+  "edi.send_pending": EdiSendPendingOutput;
   "einvoice.export": EinvoiceExportOutput;
   "einvoice.export_pdf": EinvoiceExportPdfOutput;
   "einvoice.import": EinvoiceImportOutput;
@@ -8846,11 +10707,15 @@ export interface CommandOutputs {
   "fiscal_period.split_months": FiscalPeriodSplitMonthsOutput;
   "fx_revaluation.post": FxRevaluationPostOutput;
   "fx_revaluation.reverse": FxRevaluationReverseOutput;
+  "gdpdu.export": GdpduExportOutput;
   "gl.account_ledger": GlAccountLedgerOutput;
   "gl.balance_sheet": GlBalanceSheetOutput;
   "gl.cash_flow": GlCashFlowOutput;
+  "gl.export": GlExportOutput;
   "gl.income_statement": GlIncomeStatementOutput;
   "gl.trial_balance": GlTrialBalanceOutput;
+  "information_return.export": InformationReturnExportOutput;
+  "information_return.report": InformationReturnReportOutput;
   "intercompany.balances": IntercompanyBalancesOutput;
   "intercompany.mirror": IntercompanyMirrorOutput;
   "journal_entry.post": JournalEntryPostOutput;
@@ -8873,6 +10738,7 @@ export interface CommandOutputs {
   "payment.reverse": PaymentReverseOutput;
   "planning.draft_production_orders": PlanningDraftProductionOrdersOutput;
   "planning.draft_purchase_orders": PlanningDraftPurchaseOrdersOutput;
+  "planning.mrp": PlanningMrpOutput;
   "planning.suggestions": PlanningSuggestionsOutput;
   "print_template.builtin": PrintTemplateBuiltinOutput;
   "print_template.preview": PrintTemplatePreviewOutput;
@@ -8980,6 +10846,13 @@ export interface CommandOutputs {
 
 /** The input of every command, by command name. */
 export interface CommandInputs {
+  "analysis.inventory_aging": AnalysisInventoryAgingInput;
+  "analysis.inventory_turnover": AnalysisInventoryTurnoverInput;
+  "analysis.kpis": AnalysisKpisInput;
+  "analysis.purchases": AnalysisPurchasesInput;
+  "analysis.sales": AnalysisSalesInput;
+  "analysis.slow_movers": AnalysisSlowMoversInput;
+  "analysis.top": AnalysisTopInput;
   "approval.approve": ApprovalApproveInput;
   "approval.delegate": ApprovalDelegateInput;
   "approval.delegations": ApprovalDelegationsInput;
@@ -8987,6 +10860,8 @@ export interface CommandInputs {
   "approval.get": ApprovalGetInput;
   "approval.list": ApprovalListInput;
   "approval.reject": ApprovalRejectInput;
+  "as2.certificate": As2CertificateInput;
+  "as2.rotate": As2RotateInput;
   "asset_disposal.post": AssetDisposalPostInput;
   "asset_disposal.reverse": AssetDisposalReverseInput;
   "asset.capitalise": AssetCapitaliseInput;
@@ -9008,15 +10883,25 @@ export interface CommandInputs {
   "budget.copy_actuals": BudgetCopyActualsInput;
   "budget.import": BudgetImportInput;
   "budget.report": BudgetReportInput;
+  "commission_run.cancel": CommissionRunCancelInput;
+  "commission_run.post": CommissionRunPostInput;
+  "commission_run.propose": CommissionRunProposeInput;
+  "commission_run.reverse": CommissionRunReverseInput;
   "company_logo.get": CompanyLogoGetInput;
   "company_logo.remove": CompanyLogoRemoveInput;
   "company_logo.set": CompanyLogoSetInput;
   "company.setup": CompanySetupInput;
   "consolidation.report": ConsolidationReportInput;
+  "cost_version.activate": CostVersionActivateInput;
+  "cost_version.rollup": CostVersionRollupInput;
   "customer_statement.issue": CustomerStatementIssueInput;
   "customer_statement.issue_all": CustomerStatementIssueAllInput;
+  "datev.export_accounts": DatevExportAccountsInput;
+  "datev.export_parties": DatevExportPartiesInput;
+  "datev.export_postings": DatevExportPostingsInput;
   "depreciation_run.post": DepreciationRunPostInput;
   "depreciation_run.reverse": DepreciationRunReverseInput;
+  "document.blockers": DocumentBlockersInput;
   "document.create": DocumentCreateInput;
   "document.delete": DocumentDeleteInput;
   "document.get": DocumentGetInput;
@@ -9032,6 +10917,10 @@ export interface CommandInputs {
   "dunning_run.post": DunningRunPostInput;
   "dunning_run.propose": DunningRunProposeInput;
   "dunning_run.send": DunningRunSendInput;
+  "edi_guide.check": EdiGuideCheckInput;
+  "edi_guide.derive": EdiGuideDeriveInput;
+  "edi_guide.export": EdiGuideExportInput;
+  "edi_guide.import": EdiGuideImportInput;
   "edi_interchange.content": EdiInterchangeContentInput;
   "edi_interchange.mark_sent": EdiInterchangeMarkSentInput;
   "edi_interchange.purge": EdiInterchangePurgeInput;
@@ -9039,14 +10928,27 @@ export interface CommandInputs {
   "edi_shipment.auto_pack": EdiShipmentAutoPackInput;
   "edi_shipment.pack": EdiShipmentPackInput;
   "edi_shipment.ship": EdiShipmentShipInput;
+  "edi_transport.create": EdiTransportCreateInput;
+  "edi_transport.delete": EdiTransportDeleteInput;
+  "edi_transport.set_secret": EdiTransportSetSecretInput;
+  "edi_transport.test": EdiTransportTestInput;
+  "edi_transport.update": EdiTransportUpdateInput;
+  "edi.apply_change": EdiApplyChangeInput;
+  "edi.change_proposal": EdiChangeProposalInput;
   "edi.dismiss": EdiDismissInput;
   "edi.draft": EdiDraftInput;
+  "edi.draft_remittance": EdiDraftRemittanceInput;
   "edi.explain": EdiExplainInput;
   "edi.generate": EdiGenerateInput;
+  "edi.inventory_advice": EdiInventoryAdviceInput;
   "edi.label": EdiLabelInput;
   "edi.pending": EdiPendingInput;
+  "edi.poll": EdiPollInput;
   "edi.proposal": EdiProposalInput;
   "edi.receive": EdiReceiveInput;
+  "edi.remittance_advice": EdiRemittanceAdviceInput;
+  "edi.remittance_proposal": EdiRemittanceProposalInput;
+  "edi.send_pending": EdiSendPendingInput;
   "einvoice.export": EinvoiceExportInput;
   "einvoice.export_pdf": EinvoiceExportPdfInput;
   "einvoice.import": EinvoiceImportInput;
@@ -9061,11 +10963,15 @@ export interface CommandInputs {
   "fiscal_period.split_months": FiscalPeriodSplitMonthsInput;
   "fx_revaluation.post": FxRevaluationPostInput;
   "fx_revaluation.reverse": FxRevaluationReverseInput;
+  "gdpdu.export": GdpduExportInput;
   "gl.account_ledger": GlAccountLedgerInput;
   "gl.balance_sheet": GlBalanceSheetInput;
   "gl.cash_flow": GlCashFlowInput;
+  "gl.export": GlExportInput;
   "gl.income_statement": GlIncomeStatementInput;
   "gl.trial_balance": GlTrialBalanceInput;
+  "information_return.export": InformationReturnExportInput;
+  "information_return.report": InformationReturnReportInput;
   "intercompany.balances": IntercompanyBalancesInput;
   "intercompany.mirror": IntercompanyMirrorInput;
   "journal_entry.post": JournalEntryPostInput;
@@ -9088,6 +10994,7 @@ export interface CommandInputs {
   "payment.reverse": PaymentReverseInput;
   "planning.draft_production_orders": PlanningDraftProductionOrdersInput;
   "planning.draft_purchase_orders": PlanningDraftPurchaseOrdersInput;
+  "planning.mrp": PlanningMrpInput;
   "planning.suggestions": PlanningSuggestionsInput;
   "print_template.builtin": PrintTemplateBuiltinInput;
   "print_template.preview": PrintTemplatePreviewInput;
@@ -9196,4 +11103,4 @@ export interface CommandInputs {
 export type CommandName = keyof CommandInputs;
 
 /** Commands that only read. */
-export type ReadOnlyCommandName = "approval.delegations" | "approval.get" | "approval.list" | "asset.cost_lines" | "asset.register" | "asset.schedule" | "audit.history" | "audit.list" | "auth.events" | "bank_statement.proposals" | "bank.reconciliation" | "budget.report" | "company_logo.get" | "consolidation.report" | "document.get" | "document.list" | "document.messages" | "document.parties" | "document.render" | "document.render_pdf" | "edi_interchange.content" | "edi.explain" | "edi.label" | "edi.pending" | "edi.proposal" | "einvoice.export" | "einvoice.export_pdf" | "einvoice.read" | "entity.get" | "entity.list" | "gl.account_ledger" | "gl.balance_sheet" | "gl.cash_flow" | "gl.income_statement" | "gl.trial_balance" | "intercompany.balances" | "meta.describe" | "open_item.aging" | "open_item.list" | "outbox.list" | "party.get" | "payment_run.bank_file" | "planning.suggestions" | "print_template.builtin" | "print_template.preview" | "purchase_order.awaiting_credit" | "sales_order.awaiting_credit" | "search.records" | "setup.templates" | "smtp_settings.get" | "sso_identity.list" | "sso_provider.list" | "stock_transfer.in_transit" | "stock.availability" | "stock.lot_proposal" | "stock.lots" | "stock.on_hand" | "stock.reservations" | "stock.trace" | "tax.exemptions" | "tax.oss_report" | "tax.report" | "user.get" | "user.list" | "webhook.deliveries" | "work_center.load";
+export type ReadOnlyCommandName = "analysis.inventory_aging" | "analysis.inventory_turnover" | "analysis.kpis" | "analysis.purchases" | "analysis.sales" | "analysis.slow_movers" | "analysis.top" | "approval.delegations" | "approval.get" | "approval.list" | "as2.certificate" | "asset.cost_lines" | "asset.register" | "asset.schedule" | "audit.history" | "audit.list" | "auth.events" | "bank_statement.proposals" | "bank.reconciliation" | "budget.report" | "company_logo.get" | "consolidation.report" | "document.blockers" | "document.get" | "document.list" | "document.messages" | "document.parties" | "document.render" | "document.render_pdf" | "edi_guide.check" | "edi_guide.derive" | "edi_guide.export" | "edi_interchange.content" | "edi_transport.test" | "edi.change_proposal" | "edi.explain" | "edi.label" | "edi.pending" | "edi.proposal" | "edi.remittance_proposal" | "einvoice.export" | "einvoice.export_pdf" | "einvoice.read" | "entity.get" | "entity.list" | "gl.account_ledger" | "gl.balance_sheet" | "gl.cash_flow" | "gl.income_statement" | "gl.trial_balance" | "information_return.report" | "intercompany.balances" | "meta.describe" | "open_item.aging" | "open_item.list" | "outbox.list" | "party.get" | "payment_run.bank_file" | "planning.mrp" | "planning.suggestions" | "print_template.builtin" | "print_template.preview" | "purchase_order.awaiting_credit" | "sales_order.awaiting_credit" | "search.records" | "setup.templates" | "smtp_settings.get" | "sso_identity.list" | "sso_provider.list" | "stock_transfer.in_transit" | "stock.availability" | "stock.lot_proposal" | "stock.lots" | "stock.on_hand" | "stock.reservations" | "stock.trace" | "tax.exemptions" | "tax.oss_report" | "tax.report" | "user.get" | "user.list" | "webhook.deliveries" | "work_center.load";

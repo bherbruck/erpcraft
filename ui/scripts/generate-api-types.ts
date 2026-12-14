@@ -86,6 +86,8 @@ for (const command of commands) {
 // things in two commands gets the command's name in front.
 
 const shared = new Map<string, string>();
+/** The shapes being named, for one that refers to itself. */
+const naming = new Set<string>();
 const sharedOrder: string[] = [];
 
 function nameFor(command: Command, ref: string, root: JsonObject): string | null {
@@ -94,10 +96,18 @@ function nameFor(command: Command, ref: string, root: JsonObject): string | null
   if (!match?.[1] || !defs || typeof defs !== "object" || Array.isArray(defs)) return null;
   const definition = defs[match[1]];
   if (definition === undefined) return null;
-  const text = withNamedRefs(
-    (inner, innerRoot) => nameFor(command, inner, innerRoot),
-    () => schemaToType(definition, root, ""),
-  );
+  // A type that holds itself refers to itself by its name.
+  if (naming.has(match[1])) return match[1];
+  naming.add(match[1]);
+  let text: string;
+  try {
+    text = withNamedRefs(
+      (inner, innerRoot) => nameFor(command, inner, innerRoot),
+      () => schemaToType(definition, root, ""),
+    );
+  } finally {
+    naming.delete(match[1]);
+  }
   for (const candidate of [match[1], `${pascal(command.name)}${match[1]}`]) {
     const existing = shared.get(candidate);
     if (existing === undefined) {

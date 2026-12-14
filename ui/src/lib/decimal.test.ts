@@ -1,5 +1,13 @@
 import { expect, test } from "bun:test";
-import { formatDecimal, isDecimalDraft, isZeroDecimal, parseLocalDecimal, sameDecimal, toLocalDraft } from "./decimal";
+import {
+  formatDecimal,
+  isDecimalDraft,
+  isZeroDecimal,
+  parseLocalDecimal,
+  roundDecimal,
+  sameDecimal,
+  toLocalDraft,
+} from "./decimal";
 
 test("formats without rounding and without floating point", () => {
   expect(formatDecimal("50100.0000", { minFraction: 2, locale: "en-US" })).toBe("50,100.00");
@@ -50,4 +58,14 @@ test("reads decimals as people type them, exactly, in German and English", () =>
   expect(parseLocalDecimal("1,234.56", "en-US")).toBe("1234.56");
   expect(parseLocalDecimal("abc", "de-DE")).toBeNull();
   expect(toLocalDraft("9.750000", "de-DE")).toBe("9,750000");
+});
+
+test("figures are rounded for showing, exactly", () => {
+  expect(roundDecimal("45.678", 0)).toBe("46");
+  expect(roundDecimal("45.5", 0)).toBe("46");
+  expect(roundDecimal("0.04", 1)).toBe("0.0");
+  expect(roundDecimal("-1.25", 1)).toBe("-1.3");
+  expect(roundDecimal("-0.04", 1)).toBe("0.0");
+  expect(roundDecimal("12345678901234567890.995", 2)).toBe("12345678901234567891.00");
+  expect(roundDecimal("7", 2)).toBe("7.00");
 });

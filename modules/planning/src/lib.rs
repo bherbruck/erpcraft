@@ -838,6 +838,10 @@ pub struct DraftInput {
     /// Planned orders of MRP to release by this day are drafted; the
     /// order date (today) when omitted.
     release_by: Option<NaiveDate>,
+    /// Only these items (suggestions and planned orders); every item when
+    /// empty.
+    #[serde(default)]
+    item_ids: Vec<Uuid>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -873,8 +877,8 @@ impl Command for DraftPurchaseOrders {
              nothing more. Suggestions without a vendor or a price are returned, not ordered. \
              For items planned by MRP, the planned orders to buy whose release date is by \
              release_by (the order date when omitted) are drafted too, one order per vendor and \
-             due date, expected on it. Takes the right to read reorder rules (and, with MRP, \
-             the rights planning.mrp takes).",
+             due date, expected on it. item_ids limits both to those items. Takes the right to \
+             read reorder rules (and, with MRP, the rights planning.mrp takes).",
         )
         .permission("purchase_order:create")
     }
@@ -891,6 +895,7 @@ impl Command for DraftPurchaseOrders {
             .await?
             .into_iter()
             .filter(|s| s.source == "buy")
+            .filter(|s| input.item_ids.is_empty() || input.item_ids.contains(&s.item_id))
             .collect();
         let mut by_vendor: BTreeMap<Uuid, Vec<&Suggestion>> = BTreeMap::new();
         let mut without_vendor = vec![];
@@ -954,6 +959,9 @@ impl Command for DraftPurchaseOrders {
         let mut by_due: BTreeMap<(Uuid, NaiveDate), Vec<(mrp::PlannedOrder, Decimal)>> =
             BTreeMap::new();
         for p in mrp_run::to_release(ctx, company, doc_date, release_by, "buy").await? {
+            if !input.item_ids.is_empty() && !input.item_ids.contains(&p.item_id) {
+                continue;
+            }
             let Some(vendor) = p.vendor_id else {
                 planned_without_vendor.push(p);
                 continue;
@@ -1027,6 +1035,10 @@ pub struct DraftProductionInput {
     /// Planned orders of MRP to start by this day are drafted; the order
     /// date (today) when omitted.
     release_by: Option<NaiveDate>,
+    /// Only these items (suggestions and planned orders); every item when
+    /// empty.
+    #[serde(default)]
+    item_ids: Vec<Uuid>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -1056,8 +1068,8 @@ impl Command for DraftProductionOrders {
              be made without an active bill are returned, not drafted. For items planned by \
              MRP, every planned order to make whose release date is by release_by (the order \
              date when omitted) is drafted too, dated its release (or the order date, if that \
-             has passed) and due its due date. Takes the right to read reorder rules and bills \
-             of materials.",
+             has passed) and due its due date. item_ids limits both to those items. Takes the \
+             right to read reorder rules and bills of materials.",
         )
         .permission("production_order:create")
     }
@@ -1081,6 +1093,7 @@ impl Command for DraftProductionOrders {
                 .await?
                 .into_iter()
                 .filter(|s| s.source == "make")
+                .filter(|s| input.item_ids.is_empty() || input.item_ids.contains(&s.item_id))
                 .partition(|s| s.note.is_none());
         let mut ids = vec![];
         for s in make {
@@ -1115,6 +1128,9 @@ impl Command for DraftProductionOrders {
         // start (today, if that has passed) and due when it is needed.
         let release_by = input.release_by.unwrap_or(doc_date);
         for p in mrp_run::to_release(ctx, company, doc_date, release_by, "make").await? {
+            if !input.item_ids.is_empty() && !input.item_ids.contains(&p.item_id) {
+                continue;
+            }
             let Some(bom) = p.bom_id else { continue };
             let view = document::create(
                 ctx,

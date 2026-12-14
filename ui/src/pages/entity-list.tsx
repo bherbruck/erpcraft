@@ -5,6 +5,7 @@ import { api } from "@/api/client";
 import type { EntityMeta, EntityRecord } from "@/api/types";
 import { useApp, useCompany } from "@/app/context";
 import { Button } from "@/components/button";
+import { CompanyActions } from "@/components/company-actions";
 import { FieldValue } from "@/components/field-value";
 import { fieldColumn, ListGrid } from "@/components/list-grid";
 import { PageHeader } from "@/components/page";
@@ -153,6 +154,7 @@ function EntityList({ entity }: { entity: EntityMeta }) {
           <>
             {setupButton}
             {makerButtons}
+            <CompanyActions resource={entity.name} onDone={list.reload} />
             {newButton}
           </>
         }

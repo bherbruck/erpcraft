@@ -7,6 +7,7 @@ import { SmtpEditPage } from "@/pages/company-settings";
 import { CompanySetupPage } from "@/pages/company-setup";
 import { DocumentListPage } from "@/pages/document-list";
 import { DocumentPage } from "@/pages/document-page";
+import { EdiTransportFormPage } from "@/pages/edi-transport-form";
 import { EntityListPage } from "@/pages/entity-list";
 import { EntityRecordPage } from "@/pages/entity-record";
 import { HomePage } from "@/pages/home";
@@ -42,6 +43,8 @@ export const createAppRouter = () =>
           children: [
             { index: true, element: <HomePage /> },
             { path: "e/:entity", element: <EntityListPage /> },
+            { path: "e/edi_transport/new", element: <EdiTransportFormPage /> },
+            { path: "e/edi_transport/:id/edit", element: <EdiTransportFormPage /> },
             { path: "e/:entity/new", element: <EntityRecordPage /> },
             { path: "e/:entity/:id", element: <EntityRecordPage /> },
             { path: "e/:entity/:id/party", element: <PartyEditPage /> },

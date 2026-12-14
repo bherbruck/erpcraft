@@ -697,11 +697,11 @@ const partner = await ensure(
     their_id: "NORTHFIELDMERC",
   },
 );
-await ensure("edi_uom_xref", { partner_uom: "EA" }, { uom: "ea" });
-await ensure("edi_item_xref", { item_id: hammer, kind: "gtin" }, { value: "040000100010" });
+await ensure("edi_uom_xref", { company_id: company, partner_uom: "EA" }, { uom: "ea" });
+await ensure("edi_item_xref", { company_id: company, item_id: hammer, kind: "gtin" }, { value: "040000100010" });
 await ensure(
   "edi_item_xref",
-  { partner_id: partner, item_id: tape, kind: "gtin" },
+  { company_id: company, partner_id: partner, item_id: tape, kind: "gtin" },
   { value: "10400001000202", partner_uom: "CA", units_per: "6" },
 );
 const dc07 = asArray(
@@ -713,7 +713,7 @@ const dc07 = asArray(
 if (dc07) {
   await ensure(
     "edi_location_xref",
-    { partner_id: partner, qualifier: "92", code: "0007" },
+    { company_id: company, partner_id: partner, qualifier: "92", code: "0007" },
     { address_id: asString(dc07.id) },
   );
 }
@@ -793,5 +793,46 @@ const flourIn = await ensureDoc("stock_adjustment", company, "Demo: flour in two
   ],
 }));
 await advance("stock_adjustment", flourIn, "draft", "post");
+
+// ------------------------------------------------------------ MRP
+
+// Gears are planned by MRP: a customer's order wanted a month from the day the seed runs, bought
+// from Parts Inc a week ahead, at least ten at a time. The MRP workbench plans an order for them.
+const gear = await ensure("item", { code: "GEAR" }, { name: "Gear", uom: "ea" });
+await ensure(
+  "item_vendor",
+  { company_id: company, item_id: gear, vendor_id: vendor },
+  { lead_time_days: 7, min_order_qty: "10" },
+);
+await ensure(
+  "reorder_rule",
+  { company_id: company, item_id: gear, warehouse_id: warehouse },
+  { method: "mrp", procure: "buy", vendor_id: vendor, unit_price: "4.50" },
+);
+const daysFromNow = (days: number): string => new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+const gearOrder = await ensureDoc("sales_order", company, "Demo: gears wanted next month", daysFromNow(0), () => ({
+  customer_id: customer,
+  requested_date: daysFromNow(30),
+  lines: [line({ item_id: gear, warehouse_id: warehouse, qty: "24", unit_price: "9.00" })],
+}));
+await advance("sales_order", gearOrder, "draft", "approve");
+
+// ------------------------------------------------------------ budget
+
+// A budget for the demo year: sales and rent, month by month, to set against what was posted.
+const budget = await ensure(
+  "budget",
+  { company_id: company, code: "B2026" },
+  { name: "Budget 2026", starts_on: "2026-01-01", ends_on: "2026-12-31" },
+);
+const budgetLines = asObject(
+  await session.run("entity.list", { entity: "budget_line", filters: { budget_id: budget }, limit: 1 }),
+);
+if (asArray(budgetLines.items).length === 0) {
+  const months = Array.from({ length: 12 }, (_, index) => `2026-${String(index + 1).padStart(2, "0")}`);
+  const csv = ["account,month,amount", ...months.flatMap((month) => [`4000,${month},500.00`, `6000,${month},120.00`])];
+  await session.run("budget.import", { id: budget, csv: `${csv.join("\n")}\n` });
+  log("budget lines of B2026", "created");
+}
 
 console.log(`\n${created} created, ${found} already there.`);
