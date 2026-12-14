@@ -1088,7 +1088,7 @@ impl DocumentHandler for SalesOrder {
                 .chain([
                     FieldMeta::new("qty", "Quantity", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .required(),
                     FieldMeta::new("uom", "Unit", FieldType::Text).help(
                         "One of the item's sales units (item_uom), or its stock unit when left \
@@ -1112,21 +1112,21 @@ impl DocumentHandler for SalesOrder {
                         .readonly(),
                     FieldMeta::new("qty_delivered", "Delivered", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .readonly()
                         .help("Net of what came back."),
                     FieldMeta::new("qty_invoiced", "Invoiced", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .readonly()
                         .help("Net of what was credited for goods that came back."),
                     FieldMeta::new("qty_returned", "Returned", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .readonly(),
                     FieldMeta::new("qty_credited", "Credited", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .readonly()
                         .help("Of what came back, what the customer has been credited."),
                 ])

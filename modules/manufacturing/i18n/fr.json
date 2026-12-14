@@ -23,7 +23,7 @@
   "Hours": "Heures",
   "Hours once per production order.": "Heures, une fois par ordre de fabrication.",
   "Hours per day": "Heures par jour",
-  "Hours per unit of the product made.": "Heures par unité du produit fabriqué.",
+  "Hours per unit of the bill's output, in the unit the bill states it in (its output unit): per dozen for a bill by the dozen.": "Heures par unité de la sortie de la nomenclature, dans l'unité où elle l'indique (son unité de sortie) : par douzaine pour une nomenclature à la douzaine.",
   "Hours recorded": "Heures saisies",
   "How many days an order takes from its start until its product is in stock: what planning plans a production order's start by.": "Combien de jours un ordre prend de son lancement à l'entrée en stock de son produit : ce sur quoi la planification cale le lancement d'un ordre de fabrication.",
   "How many hours it can work in a day: its capacity.": "Le nombre d'heures de travail possibles en une journée : sa capacité.",

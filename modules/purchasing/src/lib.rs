@@ -823,7 +823,7 @@ impl DocumentHandler for PurchaseOrder {
                 .chain([
                     FieldMeta::new("qty", "Quantity", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .required(),
                     FieldMeta::new("uom", "Unit", FieldType::Text).help(
                         "One of the item's purchase units (item_uom), or its stock unit when \
@@ -847,21 +847,21 @@ impl DocumentHandler for PurchaseOrder {
                         .readonly(),
                     FieldMeta::new("qty_received", "Received", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .readonly()
                         .help("Net of what was returned."),
                     FieldMeta::new("qty_invoiced", "Invoiced", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .readonly()
                         .help("Net of what was credited for returned goods."),
                     FieldMeta::new("qty_returned", "Returned", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .readonly(),
                     FieldMeta::new("qty_credited", "Credited", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .readonly()
                         .help("Of what was returned, what the vendor has credited."),
                 ])

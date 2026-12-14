@@ -23,7 +23,7 @@
   "Hours": "Stunden",
   "Hours once per production order.": "Stunden einmal je Fertigungsauftrag.",
   "Hours per day": "Stunden je Tag",
-  "Hours per unit of the product made.": "Stunden je gefertigter Einheit.",
+  "Hours per unit of the bill's output, in the unit the bill states it in (its output unit): per dozen for a bill by the dozen.": "Stunden je Einheit der Ausbringung der Stückliste, in deren Einheit (der Ausbringungseinheit): je Dutzend bei einer Stückliste nach Dutzend.",
   "Hours recorded": "Erfasste Stunden",
   "How many days an order takes from its start until its product is in stock: what planning plans a production order's start by.": "Wie viele Tage ein Auftrag von seinem Start bis zum Lagereingang seines Produkts dauert: danach plant die Planung den Start eines Fertigungsauftrags.",
   "How many hours it can work in a day: its capacity.": "Wie viele Stunden am Tag gearbeitet werden kann: die Kapazität.",

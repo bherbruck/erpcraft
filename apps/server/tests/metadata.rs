@@ -82,7 +82,11 @@ async fn fields_say_what_they_mean_and_what_they_start_as() {
         json!({ "role": "unit_price", "scale": 6,
                 "currency": { "from": "document", "field": "currency" }, "unit": null })
     );
-    assert_eq!(named(order_lines, "qty")["decimal"]["unit"], item_unit);
+    // An order line's quantity is in the line's own unit.
+    assert_eq!(
+        named(order_lines, "qty")["decimal"]["unit"],
+        json!({ "from": "field", "field": "uom" })
+    );
     // A receipt line has no item of its own: the unit is not known there.
     let receipt_lines = &doc_type("purchase_receipt")["collections"][0]["fields"];
     assert_eq!(named(receipt_lines, "qty")["decimal"]["unit"], Value::Null);

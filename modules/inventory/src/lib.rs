@@ -243,7 +243,7 @@ impl DocumentHandler for StockAdjustment {
                         .required(),
                     FieldMeta::new("qty", "Quantity", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .required(),
                     FieldMeta::new("unit_cost", "Unit cost", FieldType::Decimal).unit_price(),
                     uom_field(),
@@ -299,9 +299,11 @@ impl DocumentHandler for StockAdjustment {
 
         let units = line_units(
             &mut *ctx.conn,
+            "stock_adjustment_line",
+            doc.id,
             body.lines
                 .iter()
-                .map(|l| (l.item_id, l.uom.as_deref(), l.qty)),
+                .map(|l| (l.id, l.item_id, l.uom.as_deref(), l.qty)),
         )
         .await?;
         let warehouses: Vec<Uuid> = body.lines.iter().map(|l| l.warehouse_id).collect();
@@ -417,23 +419,42 @@ struct LineUnit {
     stock_qty: Decimal,
 }
 
-/// The units of lines given as item, unit and quantity: each a unit of its
-/// item, its quantity in stock units exact, or the line is refused.
+/// The units of lines given as their stored id, item, unit and quantity:
+/// each a unit of its item, its quantity in stock units exact, or the line
+/// is refused. A line saved before keeps the factor it was saved with
+/// while its item and unit stay (`table` holds the saved lines): the
+/// quantity it shows was worked out with that factor, so saving it again
+/// after the item's unit changed must not change its stock quantity.
 async fn line_units<'a>(
     conn: &mut PgConnection,
-    lines: impl Iterator<Item = (Uuid, Option<&'a str>, Decimal)>,
+    table: &'static str,
+    document_id: Uuid,
+    lines: impl Iterator<Item = (Option<Uuid>, Uuid, Option<&'a str>, Decimal)>,
 ) -> Result<Vec<LineUnit>> {
+    let saved: Vec<(Uuid, Uuid, Option<String>, Decimal)> = sqlx::query_as(&format!(
+        "SELECT id, item_id, uom, factor FROM {table} WHERE document_id = $1"
+    ))
+    .bind(document_id)
+    .fetch_all(&mut *conn)
+    .await?;
     let mut out = vec![];
-    for (index, (item, uom, qty)) in lines.enumerate() {
+    for (index, (id, item, uom, qty)) in lines.enumerate() {
         let n = index + 1;
-        let (code, factor) =
+        let (code, mut factor) =
             erpcraft_stock::units::unit(&mut *conn, item, uom, erpcraft_stock::units::Purpose::Any)
                 .await
                 .map_err(|e| Error::line("lines", n, Some("uom"), e.to_string()))?;
+        let unit = uom.filter(|u| !u.trim().is_empty()).map(|_| code.clone());
+        if let Some((.., kept)) = saved
+            .iter()
+            .find(|(sid, sitem, suom, _)| Some(*sid) == id && *sitem == item && *suom == unit)
+        {
+            factor = *kept;
+        }
         let stock_qty = erpcraft_stock::units::to_stock_or(qty, factor, &code)
             .map_err(|e| Error::line("lines", n, Some("qty"), e.to_string()))?;
         out.push(LineUnit {
-            uom: uom.filter(|u| !u.trim().is_empty()).map(|_| code),
+            uom: unit,
             factor,
             stock_qty,
         });
@@ -871,16 +892,16 @@ impl DocumentHandler for StockTransfer {
                     FieldMeta::new("item_id", "Item", FieldType::link("item")).required(),
                     FieldMeta::new("qty", "Quantity", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .required(),
                     FieldMeta::new("qty_received", "Received", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .readonly()
                         .help("Of a shipped transfer: what has arrived at the destination."),
                     FieldMeta::new("qty_written_off", "Written off", FieldType::Decimal)
                         .quantity()
-                        .unit_of("item_id", "uom")
+                        .unit_in("uom")
                         .readonly()
                         .help("Of a transfer closed short: what never arrived."),
                     uom_field(),
@@ -956,9 +977,11 @@ impl DocumentHandler for StockTransfer {
         }
         let units = line_units(
             &mut *ctx.conn,
+            "stock_transfer_line",
+            doc.id,
             body.lines
                 .iter()
-                .map(|l| (l.item_id, l.uom.as_deref(), l.qty)),
+                .map(|l| (l.id, l.item_id, l.uom.as_deref(), l.qty)),
         )
         .await?;
         let mut warehouses = vec![body.from_warehouse_id, body.to_warehouse_id];

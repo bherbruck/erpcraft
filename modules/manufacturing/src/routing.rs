@@ -83,7 +83,10 @@ pub(crate) fn entities() -> Vec<EntityMeta> {
             .field(
                 FieldMeta::new("run_hours", "Run hours per unit", FieldType::Decimal)
                     .quantity()
-                    .help("Hours per unit of the product made."),
+                    .help(
+                        "Hours per unit of the bill's output, in the unit the bill states it \
+                         in (its output unit): per dozen for a bill by the dozen.",
+                    ),
             )
             .field(created())
             .order_by(&["bom_id", "seq"])

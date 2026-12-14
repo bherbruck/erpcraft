@@ -514,7 +514,7 @@ impl DocumentHandler for ProductionOrder {
                 FieldMeta::new("bom_id", "Bill of materials", FieldType::link("bom")).required(),
                 FieldMeta::new("qty", "Quantity to make", FieldType::Decimal)
                     .quantity()
-                    .unit_of("item_id", "uom")
+                    .unit_in("uom")
                     .required(),
                 FieldMeta::new("uom", "Unit", FieldType::Text).help(
                     "A unit of the product (item_uom) the quantity to make is in; its stock unit \
@@ -634,20 +634,38 @@ impl DocumentHandler for ProductionOrder {
             );
         };
         // To make in any unit of the product, kept in stock units.
-        let (uom, factor) = erpcraft_stock::units::unit(
+        let (uom, mut factor) = erpcraft_stock::units::unit(
             &mut *ctx.conn,
             product,
             body.uom.as_deref(),
             erpcraft_stock::units::Purpose::Any,
         )
         .await?;
-        let stock_qty = erpcraft_stock::units::to_stock_or(body.qty, factor, &uom)
-            .map_err(|e| e.with_field("qty"))?;
+        let uom_code = uom.clone();
         let uom = body
             .uom
             .as_deref()
             .filter(|u| !u.trim().is_empty())
             .map(|_| uom);
+        // A draft saved before keeps the factor it was saved with while its
+        // product and unit stay: the quantity it shows was worked out with
+        // it, so saving it again after the product's unit changed does not
+        // change what it makes.
+        let saved: Option<(Uuid, Option<String>, Decimal)> = sqlx::query_as(
+            "SELECT b.item_id, o.uom, o.factor FROM production_order o
+             JOIN bom b ON b.id = o.bom_id WHERE o.document_id = $1",
+        )
+        .bind(doc.id)
+        .fetch_optional(&mut *ctx.conn)
+        .await?;
+        if let Some((item, saved_uom, kept)) = saved
+            && item == product
+            && saved_uom == uom
+        {
+            factor = kept;
+        }
+        let stock_qty = erpcraft_stock::units::to_stock_or(body.qty, factor, &uom_code)
+            .map_err(|e| e.with_field("qty"))?;
         let warehouse = [body.warehouse_id];
         if !company::owns_all(&mut *ctx.conn, "warehouse", &warehouse, doc.company_id).await? {
             return Err(
@@ -767,6 +785,21 @@ impl Command for Release {
         // lines in stock units: runs of the bill are the one over its
         // output quantity.
         let made = erpcraft_stock::units::from_stock(order.qty, output_factor);
+        // What a bill's quantity per run comes to for this order, in one
+        // step: per run x the order's stock quantity / the run's in stock
+        // units. Dividing into runs first (10 each of a bill by the dozen
+        // is 0.8333... runs) and multiplying after would lose what never
+        // terminates, and refuse an order whose components come out even.
+        let runs_in_stock = output_qty
+            .checked_mul(output_factor)
+            .filter(|r| !r.is_zero())
+            .ok_or_else(|| Error::validation("the quantity to make is too large"))?;
+        let scaled = |per_run: Decimal| {
+            per_run
+                .checked_mul(order.qty)
+                .and_then(|needed| needed.checked_div(runs_in_stock))
+                .ok_or_else(|| Error::validation("the quantity to make is too large"))
+        };
         let facts = json!({ "bom_code": code, "active": active });
         let ruling = ctx
             .policy(INACTIVE_BOM, doc.company_id)
@@ -795,11 +828,7 @@ impl Command for Release {
         let mut items = Vec::with_capacity(lines.len());
         let mut quantities = Vec::with_capacity(lines.len());
         for (item_id, item, per_run) in &lines {
-            let qty = per_run
-                .checked_mul(made)
-                .and_then(|needed| needed.checked_div(output_qty))
-                .ok_or_else(|| Error::validation("the quantity to make is too large"))?
-                .normalize();
+            let qty = scaled(*per_run)?.normalize();
             if qty.scale() > 6 {
                 return Err(Error::validation(format!(
                     "making {} takes {} of item {item}, which has more than 6 decimal places; \
@@ -844,11 +873,7 @@ impl Command for Release {
                     "this company has no rate for activity {code}: add a cost_activity_rate"
                 )));
             };
-            let qty = per_run
-                .checked_mul(made)
-                .and_then(|needed| needed.checked_div(output_qty))
-                .ok_or_else(|| Error::validation("the quantity to make is too large"))?
-                .round_dp(6);
+            let qty = scaled(*per_run)?.round_dp(6);
             if qty.is_zero() {
                 continue;
             }
