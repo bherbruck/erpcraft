@@ -215,7 +215,7 @@ interface Shot {
   /** Signs in with this token instead of the administrator's. */
   token?: string;
   /** The language of the UI's own words (English when left out). */
-  language?: "en" | "de";
+  language?: string;
 }
 
 async function pick(browser: Browser, selector: string, search: string): Promise<void> {

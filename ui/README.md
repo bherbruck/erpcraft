@@ -70,7 +70,7 @@ src/api/generated.ts   Generated: the input and output type of every command, an
 src/api/types.ts       Shorter names for the generated types, and the few shapes the server does not describe.
 src/api/client.ts      The one API client. Nothing else calls fetch. Everything but sign-in is a command.
 src/app/sso.ts         Finishes a single sign-on before the router starts.
-src/i18n/              t() and the English dictionary. All of the UI's own text is here.
+src/i18n/              t() and the catalogues (en.json, de.json). All of the UI's own text is here.
 src/lib/               meta.ts (reading the registry), decimal.ts (decimal strings, never numbers), dates.ts,
                        link-labels.ts and doc-labels.ts (names of referenced records and documents), url-state.ts.
 src/components/ui/     shadcn/ui, as `bunx shadcn@latest add` wrote it (components.json). Not edited by hand.
@@ -108,7 +108,7 @@ In development builds only (`import.meta.env.DEV`), a page opened with `#token=<
 - **Lots and serial numbers**: a stock line's lots (`lots`) are a column of the lines grid that shows them as "F-0601 ×30, F-0602 ×20" (also what is copied, and what may be typed or pasted). Enter opens a dialog to name them, with expiry and manufacturing dates for a new lot and "Propose lots" (`stock.lot_proposal`, first expiring first) for goods going out. "Lots on hand" (`stock.lots`) filters by item, warehouse, lot and expiry, and each lot opens its trace; "Lot traceability" (`stock.trace`) shows, forward or backward, the lots reached through production, every movement with its document and party, and the customers or vendors involved.
 
 - **One primary action**: a document's primary button is the action whose `primary_when` (states, and a collection that must be empty or not) the document meets, such as Propose on a payment run without lines and Approve once it has some; without one, the first action that neither ends nor undoes anything.
-- **German**: the UI's own words are in `src/i18n/en.ts` and `src/i18n/de.ts` (TypeScript checks that German has every key). The language is chosen beside the user's name, and on the sign-in page, and kept in the browser (per user once signed in); switching reloads the page. In German, numbers and dates are written as in Germany (1.234,56 and 25.11.2026), and amounts are typed that way and read exactly ("1.234,56" is 1234.56; a point alone before other than three digits, "1.5", is a decimal point). `ERPCRAFT_E2E_LANGUAGE=de bun run e2e sign-in lists documents` drives the UI in German.
+- **German**: the UI's own words are in `src/i18n/en.json`, the source of truth whose keys TypeScript checks every `t()` against, and `src/i18n/de.json`; a missing German word is shown in English. Another language is one more JSON file (see ../CONTRIBUTING.md). The language is chosen beside the user's name, and on the sign-in page, and kept in the browser (per user once signed in); switching reloads the page. In German, numbers and dates are written as in Germany (1.234,56 and 25.11.2026), and amounts are typed that way and read exactly ("1.234,56" is 1234.56; a point alone before other than three digits, "1.5", is a decimal point). `ERPCRAFT_E2E_LANGUAGE=de bun run e2e sign-in lists documents` drives the UI in German.
 
 ## What does not exist yet
 

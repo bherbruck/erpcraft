@@ -1,30 +1,23 @@
-// The UI's own words, in German. Labels of fields, entities, document types,
-// states and the text of errors come from the server and are not here.
-import type { MessageKey } from "./en";
-
-export const de: Record<MessageKey, string> = {
+{
+  "language.name": "Deutsch",
+  "language.locale": "de-DE",
   "app.name": "erpcraft",
   "app.loading": "Wird geladen",
   "app.load_failed": "Die Anwendung konnte nicht geladen werden",
-
   "error.unexpected": "Im Browser ist ein Fehler aufgetreten. Es wurde nichts gesendet.",
   "error.network": "Der Server war nicht erreichbar. Es wurde nichts geändert.",
   "error.status": "Der Server antwortete mit Status {status}.",
-
   "action.cancel": "Abbrechen",
   "action.close": "Schließen",
   "action.delete": "Löschen",
   "action.refresh": "Aktualisieren",
   "action.retry": "Erneut versuchen",
   "action.save": "Speichern",
-
   "actions.unavailable": "Derzeit nicht möglich, und warum",
-
   "columns.button": "Spalten",
   "views.button": "Ansichten",
   "views.title": "Gespeicherte Ansichten dieser Liste",
-  "views.none":
-    "Noch keine. Legen Sie Suche, Filter, Sortierung und Spalten fest und speichern Sie sie unter einem Namen.",
+  "views.none": "Noch keine. Legen Sie Suche, Filter, Sortierung und Spalten fest und speichern Sie sie unter einem Namen.",
   "views.name": "Name der Ansicht",
   "views.save": "Speichern",
   "views.current": "Aktuell angezeigt",
@@ -32,11 +25,9 @@ export const de: Record<MessageKey, string> = {
   "views.local": "Nur für Sie, in diesem Browser gespeichert.",
   "columns.title": "Angezeigte Spalten",
   "columns.reset": "Standardspalten wiederherstellen",
-
   "policy.choose": "Richtlinienpunkt wählen…",
   "policy.unknown": "{point} (kein Richtlinienpunkt dieses Servers)",
-  "policy.pick_first":
-    "Wählen Sie einen Richtlinienpunkt, um zu sehen, was er entscheidet und welche Fakten eine Bedingung verwenden kann.",
+  "policy.pick_first": "Wählen Sie einen Richtlinienpunkt, um zu sehen, was er entscheidet und welche Fakten eine Bedingung verwenden kann.",
   "policy.decides": "Was dieser Punkt entscheidet",
   "policy.facts": "Fakten für Bedingungen",
   "policy.fact": "Fakt",
@@ -48,7 +39,6 @@ export const de: Record<MessageKey, string> = {
   "policy.refusal": "Was dem Benutzer bei Ablehnung mitgeteilt wird",
   "policy.condition_hint": "Ein Ausdruck über die Fakten, etwa {example}. Leer lassen für eine Regel, die immer gilt.",
   "policy.use_default": "Mit der Standardbedingung beginnen",
-
   "auth.title": "Anmelden",
   "auth.subtitle": "Verwenden Sie die E-Mail-Adresse und das Passwort Ihres erpcraft-Benutzers.",
   "auth.email": "E-Mail",
@@ -56,10 +46,8 @@ export const de: Record<MessageKey, string> = {
   "auth.sign_in": "Anmelden",
   "auth.sign_out": "Abmelden",
   "auth.failed": "Anmeldung fehlgeschlagen",
-
   "sso.or": "Oder über Ihre Organisation anmelden",
-  "sso.list_hint":
-    "Identitätsanbieter, über die man sich anmelden kann, etwa Microsoft Entra ID, Google, Okta oder Keycloak. Wer sie ändern darf, kann sich an Stelle jedes Benutzers anmelden, der kein Administrator ist.",
+  "sso.list_hint": "Identitätsanbieter, über die man sich anmelden kann, etwa Microsoft Entra ID, Google, Okta oder Keycloak. Wer sie ändern darf, kann sich an Stelle jedes Benutzers anmelden, der kein Administrator ist.",
   "sso.secret": "Client-Secret",
   "sso.secret_set": "Secret gesetzt",
   "sso.secret_missing": "Kein Secret",
@@ -67,8 +55,7 @@ export const de: Record<MessageKey, string> = {
   "sso.inactive": "Inaktiv",
   "sso.resets_title": "Beim Speichern wird der Anbieter abgeschaltet und sein Secret gelöscht",
   "sso.redirect_uri": "Beim Anbieter zu registrierende Redirect-URI",
-  "sso.redirect_hint":
-    "Übernehmen Sie sie genau in die Anwendungseinstellungen des Anbieters. Sie ändert sich, wenn sich der Slug ändert.",
+  "sso.redirect_hint": "Übernehmen Sie sie genau in die Anwendungseinstellungen des Anbieters. Sie ändert sich, wenn sich der Slug ändert.",
   "sso.no_public_url": "Erst bekannt, wenn der Server eine öffentliche URL hat (ERPCRAFT_PUBLIC_URL).",
   "sso.copy": "Kopieren",
   "sso.copied": "Kopiert",
@@ -88,7 +75,6 @@ export const de: Record<MessageKey, string> = {
   "sso.unbind_title": "Bindung von {email} aufheben?",
   "sso.bind_user": "Benutzer an eine Identität bei diesem Anbieter binden",
   "sso.bind_subject": "Identität beim Anbieter (Subject)",
-
   "bank.file": "Datei",
   "bank.account": "Bankkonto",
   "bank.choose_account": "Wählen Sie ein Bankkonto zum Abstimmen.",
@@ -106,19 +92,15 @@ export const de: Record<MessageKey, string> = {
   "bank.first_opening": "Anfangssaldo des ersten Kontoauszugs",
   "bank.explained": "Erklärt",
   "bank.unexplained": "Nicht erklärt",
-  "document.server_lines":
-    "Diese Positionen werden beim Anlegen des Belegs ermittelt: Speichern Sie ihn, um sie zu sehen.",
+  "document.server_lines": "Diese Positionen werden beim Anlegen des Belegs ermittelt: Speichern Sie ihn, um sie zu sehen.",
   "document.no_server_lines": "Nichts anzuzeigen: Für diesen Beleg gab es nichts zu übernehmen.",
   "approval.details": "Details: die Eingabe, wie der Befehl sie erhält",
   "approval.facts_short": "Fakten",
   "approval.input_none": "Nichts außer dem Datensatz, auf den er wirkt.",
   "picker.failed": "Die Positionen konnten nicht gelesen werden",
-  "picker.capitalise_help":
-    "Wählen Sie die gebuchte Position, mit der die Anlage gekauft wurde: eine Sollbuchung auf das Anschaffungskostenkonto ihrer Anlagenklasse, aus der noch keine Anlage aktiviert wurde. Ihr Betrag wird zu den Anschaffungskosten der Anlage.",
-  "picker.capitalise_no_account":
-    "Die Anlagenklasse nennt kein Anschaffungskostenkonto, daher kann keine Position gewählt werden. Legen Sie zuerst eine Kontenregel dafür an.",
-  "picker.capitalise_none":
-    "Auf dem Anschaffungskostenkonto der Klasse ist keine gebuchte Position mehr zu aktivieren: Buchen Sie zuerst den Kauf, etwa mit einem Buchungssatz.",
+  "picker.capitalise_help": "Wählen Sie die gebuchte Position, mit der die Anlage gekauft wurde: eine Sollbuchung auf das Anschaffungskostenkonto ihrer Anlagenklasse, aus der noch keine Anlage aktiviert wurde. Ihr Betrag wird zu den Anschaffungskosten der Anlage.",
+  "picker.capitalise_no_account": "Die Anlagenklasse nennt kein Anschaffungskostenkonto, daher kann keine Position gewählt werden. Legen Sie zuerst eine Kontenregel dafür an.",
+  "picker.capitalise_none": "Auf dem Anschaffungskostenkonto der Klasse ist keine gebuchte Position mehr zu aktivieren: Buchen Sie zuerst den Kauf, etwa mit einem Buchungssatz.",
   "picker.capitalise_lines": "Aktivierbare Positionen",
   "picker.choose": "{number} wählen",
   "picker.continue": "Weiter",
@@ -164,11 +146,9 @@ export const de: Record<MessageKey, string> = {
   "document.new_without": "Neue(r) {label} ohne {source}",
   "attached.none": "Noch keine {label}.",
   "assets.ties": "Anlagenverzeichnis und Hauptbuch stimmen überein",
-  "assets.ties_detail":
-    "Jedes Konto, das die Anlagenklassen nennen, enthält, was das Anlagenverzeichnis darauf ausweist.",
+  "assets.ties_detail": "Jedes Konto, das die Anlagenklassen nennen, enthält, was das Anlagenverzeichnis darauf ausweist.",
   "assets.does_not_tie": "Anlagenverzeichnis und Hauptbuch weichen ab",
-  "assets.does_not_tie_detail":
-    "Ein Konto unten enthält mehr oder weniger als das Anlagenverzeichnis: eine Buchung darauf, die zu keiner Anlage gehört, oder eine Anlage, deren Eröffnungsbuchung fehlt.",
+  "assets.does_not_tie_detail": "Ein Konto unten enthält mehr oder weniger als das Anlagenverzeichnis: eine Buchung darauf, die zu keiner Anlage gehört, oder eine Anlage, deren Eröffnungsbuchung fehlt.",
   "assets.none": "An diesem Tag sind keine Anlagen in den Büchern.",
   "assets.accounts": "Die Konten, auf denen sie stehen",
   "assets.account_ties": "Anlagenverzeichnis und Hauptbuch",
@@ -186,8 +166,7 @@ export const de: Record<MessageKey, string> = {
   "assets.choose_asset": "Wählen Sie eine Anlage, um ihre Abschreibung Monat für Monat zu sehen.",
   "assets.no_months": "Nichts ist abgeschrieben oder geplant: Die Anlage ist noch nicht in Betrieb.",
   "bank.agrees": "Bücher und Kontoauszüge stimmen überein.",
-  "bank.disagrees":
-    "Etwas ist weder gebucht noch auf einem Kontoauszug: Klären Sie es, bevor Sie die Periode abschließen.",
+  "bank.disagrees": "Etwas ist weder gebucht noch auf einem Kontoauszug: Klären Sie es, bevor Sie die Periode abschließen.",
   "bank.outstanding": "Gebucht, noch nicht auf einem Kontoauszug",
   "bank.unmatched_lines": "Auf einem Kontoauszug, noch nicht gebucht",
   "bank.none_outstanding": "Alles Gebuchte steht auf einem Kontoauszug.",
@@ -216,13 +195,11 @@ export const de: Record<MessageKey, string> = {
   "bank.edit_mapping": "Spalten der CSV-Dateien dieses Kontos",
   "bank.no_mapping": "Für dieses Konto sind noch keine CSV-Spalten gespeichert.",
   "bank.new_mapping": "Angeben, welche Spalte was enthält",
-
   "setup.template": "Vorlage",
   "setup.company": "Die neue Firma",
   "setup.country_currency": "{country}, {currency}",
   "setup.preview": "Anzeigen, was angelegt wird",
-  "setup.preview_hint":
-    "Wählen Sie eine Vorlage und füllen Sie die Firmendaten aus. Hier sehen Sie dann, was angelegt wird, bevor etwas angelegt wird.",
+  "setup.preview_hint": "Wählen Sie eine Vorlage und füllen Sie die Firmendaten aus. Hier sehen Sie dann, was angelegt wird, bevor etwas angelegt wird.",
   "setup.will_create": "{name} ({code}) wird angelegt mit",
   "setup.accounts": "Konten",
   "setup.fiscal_periods": "Geschäftsjahre",
@@ -232,7 +209,6 @@ export const de: Record<MessageKey, string> = {
   "setup.notes": "Nicht eingerichtet",
   "setup.failed": "Die Firma wurde nicht eingerichtet",
   "setup.new_company": "Neue Firma einrichten",
-
   "approval.would_need": "Dies erfordert eine Freigabe, bevor es ausgeführt wird",
   "approval.waiting": "Wartet auf Freigabe: Noch wurde nichts ausgeführt",
   "approval.decided_by": "Entschieden von",
@@ -273,7 +249,6 @@ export const de: Record<MessageKey, string> = {
   "approval.status.stale": "Veraltet",
   "approval.status.rejected": "Abgelehnt",
   "approval.status.expired": "Abgelaufen",
-
   "users.roles": "Rollen",
   "users.role": "Rolle",
   "users.company": "Firma",
@@ -284,25 +259,19 @@ export const de: Record<MessageKey, string> = {
   "sso.sign_in_with": "Mit {name} anmelden",
   "sso.error.provider_unavailable": "Der Anmeldeanbieter war nicht erreichbar. Versuchen Sie es gleich noch einmal.",
   "sso.error.provider_refused": "Der Anmeldeanbieter hat Sie nicht durchgelassen.",
-  "sso.error.invalid_state":
-    "Die Anmeldung hat zu lange gedauert oder wurde in einem anderen Browser begonnen. Beginnen Sie sie neu.",
-  "sso.error.invalid_token":
-    "Der Antwort des Anmeldeanbieters konnte nicht vertraut werden, daher wurden Sie nicht angemeldet.",
+  "sso.error.invalid_state": "Die Anmeldung hat zu lange gedauert oder wurde in einem anderen Browser begonnen. Beginnen Sie sie neu.",
+  "sso.error.invalid_token": "Der Antwort des Anmeldeanbieters konnte nicht vertraut werden, daher wurden Sie nicht angemeldet.",
   "sso.error.no_email": "Der Anmeldeanbieter hat Ihre E-Mail-Adresse nicht mitgeteilt.",
   "sso.error.email_not_verified": "Der Anmeldeanbieter hat Ihre E-Mail-Adresse nicht bestätigt.",
-  "sso.error.domain_not_allowed":
-    "Ihre E-Mail-Adresse gehört zu keiner Domain, die sich auf diese Weise anmelden darf.",
+  "sso.error.domain_not_allowed": "Ihre E-Mail-Adresse gehört zu keiner Domain, die sich auf diese Weise anmelden darf.",
   "sso.error.no_account": "Es gibt keinen erpcraft-Benutzer mit Ihrer E-Mail-Adresse.",
   "sso.error.inactive": "Ihr erpcraft-Benutzer ist deaktiviert.",
   "sso.error.not_bound": "Ihr erpcraft-Benutzer meldet sich über einen anderen Anbieter oder ein anderes Konto an.",
   "sso.error.admin_not_allowed": "Administratoren können sich nicht über diesen Anbieter anmelden.",
-  "sso.error.failed":
-    "Die Anmeldung über den Anbieter hat nicht funktioniert. Versuchen Sie es erneut oder verwenden Sie Ihr Passwort.",
-
+  "sso.error.failed": "Die Anmeldung über den Anbieter hat nicht funktioniert. Versuchen Sie es erneut oder verwenden Sie Ihr Passwort.",
   "nav.label": "Masken",
   "nav.toggle": "Menü ein- oder ausblenden",
   "nav.breadcrumb": "Sie sind hier",
-
   "company.label": "Firma",
   "company.switch": "Aktuelle Firma. Wählen Sie eine andere, um zu wechseln.",
   "company.none_title": "Es gibt noch keine Firma",
@@ -311,10 +280,7 @@ export const de: Record<MessageKey, string> = {
   "company.unknown_title": "Keine Firma mit dem Code „{code}“",
   "company.unknown_body": "Sie wurde möglicherweise umbenannt oder gelöscht, oder Sie haben keinen Zugriff darauf.",
   "company.go_to": "Zu {name}",
-
-  "home.hint":
-    "Jede Maske, die Sie öffnen können, ist hier und im Menü aufgeführt. Drücken Sie Strg+K, um zu einer Maske zu springen oder einen Datensatz zu finden.",
-
+  "home.hint": "Jede Maske, die Sie öffnen können, ist hier und im Menü aufgeführt. Drücken Sie Strg+K, um zu einer Maske zu springen oder einen Datensatz zu finden.",
   "palette.title": "Zu einer Maske gehen oder einen Datensatz finden",
   "palette.placeholder": "Name einer Maske, Code, Name oder Belegnummer eingeben",
   "palette.open": "Suchen",
@@ -325,7 +291,6 @@ export const de: Record<MessageKey, string> = {
   "palette.switch_company": "Firma wechseln",
   "palette.new": "Neu: {label}",
   "palette.nothing": "Keine Treffer für „{query}“.",
-
   "list.new": "Neu: {label}",
   "children.empty": "Diese(r) {parent} hat noch keine {label}.",
   "list.search": "{label} durchsuchen",
@@ -337,8 +302,7 @@ export const de: Record<MessageKey, string> = {
   "bulk.clear": "Auswahl aufheben",
   "bulk.confirm_title": "{action}: {count} {label}?",
   "bulk.confirm": "{action}: {count}",
-  "bulk.no_preview":
-    "Führt {action} für {count} Belege nacheinander aus, ohne Vorschau. Jeder wird einzeln ausgeführt oder abgelehnt; das Ergebnis wird je Beleg aufgeführt.",
+  "bulk.no_preview": "Führt {action} für {count} Belege nacheinander aus, ohne Vorschau. Jeder wird einzeln ausgeführt oder abgelehnt; das Ergebnis wird je Beleg aufgeführt.",
   "bulk.progress": "{done} von {total} erledigt…",
   "bulk.result_title": "{action}: {ok} erledigt, {failed} abgelehnt",
   "bulk.succeeded": "Erledigt",
@@ -357,7 +321,6 @@ export const de: Record<MessageKey, string> = {
   "list.clear_filters": "Suche und Filter zurücksetzen",
   "list.past_end": "Diese Seite liegt hinter dem Ende der Liste.",
   "list.first_page": "Zur ersten Seite",
-
   "record.new": "Neu: {label}",
   "record.new_document": "Neu: {label}",
   "record.create": "Anlegen",
@@ -365,7 +328,6 @@ export const de: Record<MessageKey, string> = {
   "record.saved": "Gespeichert",
   "document.created_by_short": "Angelegt von {name}, {at}",
   "document.more_actions": "Weitere Aktionen",
-  // The grid's own words (@erpcraft/grid: menus, filters, pager, announcements).
   "grid.sortAsc": "Aufsteigend sortieren",
   "grid.sortDesc": "Absteigend sortieren",
   "grid.clearSort": "Sortierung aufheben",
@@ -451,8 +413,7 @@ export const de: Record<MessageKey, string> = {
   "tree.at": "{label} hier",
   "tree.none_here": "Keine {label} verweisen auf diese(n) {record}.",
   "delegation.title": "Vertretungen",
-  "delegation.intro":
-    "Während Sie abwesend sind, kann jemand anderes die Anfragen entscheiden, die Sie entscheiden könnten. Deren Entscheidungen weisen aus, dass sie in Vertretung für Sie getroffen wurden.",
+  "delegation.intro": "Während Sie abwesend sind, kann jemand anderes die Anfragen entscheiden, die Sie entscheiden könnten. Deren Entscheidungen weisen aus, dass sie in Vertretung für Sie getroffen wurden.",
   "delegation.from": "Wessen Freigaben",
   "delegation.to": "Entschieden von",
   "delegation.when": "Wann",
@@ -463,15 +424,13 @@ export const de: Record<MessageKey, string> = {
   "delegation.ended": "Beendet",
   "delegation.end": "Beenden",
   "delegation.end_title": "Vertretung durch {name} beenden?",
-  "delegation.end_description":
-    "Ab jetzt entscheidet diese Person nicht mehr an Ihrer Stelle. Bereits getroffene Entscheidungen bleiben bestehen, und die Vertretung bleibt als beendet erfasst.",
+  "delegation.end_description": "Ab jetzt entscheidet diese Person nicht mehr an Ihrer Stelle. Bereits getroffene Entscheidungen bleiben bestehen, und die Vertretung bleibt als beendet erfasst.",
   "delegation.none": "Keine Vertretungen. Übertragen Sie Ihre Freigaben, bevor Sie abwesend sind.",
   "delegation.refused": "Die Vertretung wurde nicht angelegt",
   "lots.times": "×",
   "lots.unreadable": "Chargen werden als Charge ×Menge eingegeben, durch Kommas getrennt: A-1 ×3, A-2 ×2",
   "lots.title": "Chargen der Position {line}: {item}",
-  "lots.description":
-    "Die Chargen oder Seriennummern dieser Position, die zusammen ihre Menge von {qty} ergeben. Die Daten gelten für eine neu eingehende Charge.",
+  "lots.description": "Die Chargen oder Seriennummern dieser Position, die zusammen ihre Menge von {qty} ergeben. Die Daten gelten für eine neu eingehende Charge.",
   "lots.table": "Chargen der Position",
   "lots.lot": "Charge oder Seriennummer",
   "lots.qty": "Menge",
@@ -501,8 +460,7 @@ export const de: Record<MessageKey, string> = {
   "lots.direction": "Richtung",
   "lots.forward": "Vorwärts: wohin es ging",
   "lots.backward": "Rückwärts: woher es kam",
-  "lots.trace_needs":
-    "Wählen Sie einen Artikel und geben Sie die Charge oder Seriennummer ein, die verfolgt werden soll.",
+  "lots.trace_needs": "Wählen Sie einen Artikel und geben Sie die Charge oder Seriennummer ein, die verfolgt werden soll.",
   "lots.traced_lots": "Chargen",
   "lots.not_found": "Keine Charge {lot} dieses Artikels.",
   "lots.movements": "Bewegungen",
@@ -513,8 +471,7 @@ export const de: Record<MessageKey, string> = {
   "lots.no_vendors": "Kein Lieferant hat davon etwas geliefert.",
   "language.choose": "Sprache",
   "grid.keys_label": "Tasten in den Positionen",
-  "grid.keys":
-    "Pfeile bewegen · Tippen bearbeitet · Eingabe in der letzten Zeile fügt eine hinzu · Strg+Eingabe fügt ein · Strg+− löscht · Strg+C / Strg+V mit Excel · Strg+Z macht rückgängig",
+  "grid.keys": "Pfeile bewegen · Tippen bearbeitet · Eingabe in der letzten Zeile fügt eine hinzu · Strg+Eingabe fügt ein · Strg+− löscht · Strg+C / Strg+V mit Excel · Strg+Z macht rückgängig",
   "grid.cells_rejected": "{count} Zellen wurden nicht übernommen",
   "grid.pick_from_list": "Wählen Sie {label} aus der Liste oder geben Sie Name oder Code wie angeboten ein",
   "record.reports": "Berichte ({count})",
@@ -552,10 +509,8 @@ export const de: Record<MessageKey, string> = {
   "edi.price_for": "Stückpreis für Position {line}",
   "edi.remember": "Die gewählten Artikel für diesen Partner merken",
   "edi.accept_notes": "Trotzdem als Entwurf anlegen: Die Hinweise kommen in das Memo des Auftrags",
-  "edi.notes_hint":
-    "Lesen Sie die Hinweise oben und haken Sie dann „Trotzdem als Entwurf anlegen“ an, um den Auftrag anzulegen.",
-  "edi.blocking_hint":
-    "Wählen Sie für jede Position, die der Server nicht zuordnen konnte, einen Artikel, und legen Sie dann den Auftrag als Entwurf an.",
+  "edi.notes_hint": "Lesen Sie die Hinweise oben und haken Sie dann „Trotzdem als Entwurf anlegen“ an, um den Auftrag anzulegen.",
+  "edi.blocking_hint": "Wählen Sie für jede Position, die der Server nicht zuordnen konnte, einen Artikel, und legen Sie dann den Auftrag als Entwurf an.",
   "edi.not_drafted": "Der Auftrag wurde nicht als Entwurf angelegt",
   "edi.drafted": "Kundenauftrag als Entwurf aus {number} angelegt",
   "edi.dismiss_hint": "Niemand wird diesen Auftrag anlegen. Die Begründung wird mit der Nachricht gespeichert.",
@@ -566,8 +521,7 @@ export const de: Record<MessageKey, string> = {
   "edi.file_segments": "Die Segmente der Nachricht",
   "pdf.download": "PDF",
   "pdf.failed_because": "Das PDF konnte nicht erstellt werden: {reason}",
-  "mail.compose_hint":
-    "An wen es geht und was darin steht. Der Beleg wird als PDF angehängt. Es wird nichts gesendet, bevor Sie die Nachricht gesehen haben.",
+  "mail.compose_hint": "An wen es geht und was darin steht. Der Beleg wird als PDF angehängt. Es wird nichts gesendet, bevor Sie die Nachricht gesehen haben.",
   "mail.preview_hint": "So wird die Nachricht versendet. Senden Sie sie, oder gehen Sie zurück und ändern Sie sie.",
   "mail.preview": "Nachricht anzeigen",
   "mail.back": "Zurück",
@@ -680,16 +634,13 @@ export const de: Record<MessageKey, string> = {
   "record.load_failed": "Der Datensatz konnte nicht geladen werden",
   "record.read_only": "Sie können diesen Datensatz lesen, aber nicht ändern.",
   "record.entry_error": "Eintrag {entry}: {message}",
-  "record.fields_withheld":
-    "Einige Felder dieses Datensatzes werden Ihnen nicht angezeigt, und einige sind für Sie möglicherweise schreibgeschützt.",
-
+  "record.fields_withheld": "Einige Felder dieses Datensatzes werden Ihnen nicht angezeigt, und einige sind für Sie möglicherweise schreibgeschützt.",
   "field.required": " (Pflichtfeld)",
   "field.required_mark": " *",
   "field.about": "Über {label}",
   "field.choose": "Auswählen…",
   "field.immutable": "Kann nach dem Anlegen des Datensatzes nicht mehr geändert werden.",
   "field.json_invalid": "Dies ist noch kein gültiges JSON. Es wird erst gesendet, wenn es gültig ist.",
-
   "value.none": "—",
   "value.none_title": "Leer",
   "value.withheld": "(verborgen)",
@@ -700,11 +651,9 @@ export const de: Record<MessageKey, string> = {
   "value.in_currency": "{label} ({currency})",
   "value.percent_sign": "%",
   "value.separator": " · ",
-
   "reference.choose_document_first": "Wählen Sie zuerst {label}",
   "reference.fill_first": "Füllen Sie zuerst {fields} aus",
   "reference.unknown_entity": "„{name}“ kann nicht verknüpft werden",
-
   "lookup.placeholder": "Auswählen…",
   "lookup.search": "{label} durchsuchen",
   "lookup.no_search": "Aus der Liste wählen",
@@ -716,16 +665,12 @@ export const de: Record<MessageKey, string> = {
   "lookup.all": "Alle {label}",
   "lookup.new": "Neu: {label}…",
   "lookup.new_named": "Neu: {label} „{name}“…",
-
-  "quick_create.description":
-    "Der Datensatz wird angelegt und ausgewählt. Das Formular, von dem Sie kommen, bleibt unverändert.",
+  "quick_create.description": "Der Datensatz wird angelegt und ausgewählt. Das Formular, von dem Sie kommen, bleibt unverändert.",
   "quick_create.submit": "Anlegen und auswählen",
   "lookup.selected": "Ausgewählt",
   "lookup.open_record": "{label} öffnen",
-
   "conflict.title": "Jemand anderes hat dies während Ihrer Bearbeitung geändert",
-  "conflict.body":
-    "Ihre Änderungen wurden nicht gespeichert und sind noch auf dem Bildschirm. Sie können die andere Version laden, wodurch Ihre verworfen werden, oder Ihre behalten und über die andere Version speichern.",
+  "conflict.body": "Ihre Änderungen wurden nicht gespeichert und sind noch auf dem Bildschirm. Sie können die andere Version laden, wodurch Ihre verworfen werden, oder Ihre behalten und über die andere Version speichern.",
   "conflict.take_theirs": "Andere Version laden",
   "conflict.keep_mine": "Meine Änderungen behalten",
   "conflict.was": ": war ",
@@ -734,17 +679,12 @@ export const de: Record<MessageKey, string> = {
   "conflict.doc_date": "Das Datum ist jetzt {date}.",
   "conflict.doc_memo": "Das Memo lautet jetzt „{memo}“.",
   "conflict.doc_body": "Der Inhalt oder seine Positionen wurden geändert.",
-
   "unsaved.title": "Ohne Speichern verlassen?",
-  "unsaved.description":
-    "Sie haben ungespeicherte Änderungen auf dieser Seite. Wenn Sie sie verlassen, gehen sie verloren.",
+  "unsaved.description": "Sie haben ungespeicherte Änderungen auf dieser Seite. Wenn Sie sie verlassen, gehen sie verloren.",
   "unsaved.stay": "Bleiben und weiter bearbeiten",
   "unsaved.leave": "Verlassen und verwerfen",
-
   "delete.title": "{label} löschen?",
-  "delete.description":
-    "Dies kann nicht rückgängig gemacht werden. Der Server lehnt ab, wenn noch etwas darauf verweist.",
-
+  "delete.description": "Dies kann nicht rückgängig gemacht werden. Der Server lehnt ab, wenn noch etwas darauf verweist.",
   "history.title": "Verlauf",
   "history.when": "Wann",
   "history.who": "Wer",
@@ -756,7 +696,6 @@ export const de: Record<MessageKey, string> = {
   "history.input": "Eingabe",
   "history.empty": "Noch kein Befehl hat diesen Datensatz berührt.",
   "history.truncated": "Die neuesten {shown} von {total} Einträgen werden angezeigt.",
-
   "document.tab": "Beleg",
   "document.number": "Nummer",
   "document.date": "Datum",
@@ -778,7 +717,6 @@ export const de: Record<MessageKey, string> = {
   "document.created_at": "{label} {at}",
   "document.changed_at": "{label} {at}",
   "follow_on.failed": "Der Folgebeleg konnte nicht als Entwurf angelegt werden",
-
   "print.print": "Drucken",
   "print_template.start_from_builtin": "Mit der integrierten Vorlage beginnen",
   "print_template.replaces": "Dies ersetzt Ihren bisherigen Inhalt.",
@@ -787,21 +725,17 @@ export const de: Record<MessageKey, string> = {
   "print_template.preview": "Vorschau",
   "print_template.preview_document": "Zu druckende(r) {label}",
   "print_template.preview_pick": "Wählen Sie einen Beleg, um ihn mit dieser Vorlage gedruckt zu sehen.",
-  "print_template.preview_needs_body":
-    "Wählen Sie die Belegart und schreiben Sie die Vorlage (oder beginnen Sie mit der integrierten), um hier einen damit gedruckten Beleg zu sehen.",
+  "print_template.preview_needs_body": "Wählen Sie die Belegart und schreiben Sie die Vorlage (oder beginnen Sie mit der integrierten), um hier einen damit gedruckten Beleg zu sehen.",
   "print.back": "Beleg",
   "print.frame": "Druckansicht von {title}",
   "print.template": "Vorlage",
   "print.template_default": "Die Standardvorlage",
   "print.failed": "Der Beleg konnte nicht für den Druck aufbereitet werden",
   "print.blocked_title": "Das Druckfenster wurde nicht geöffnet",
-  "print.blocked":
-    "Der Browser hat das Fenster blockiert, aus dem die Seite druckt. Erlauben Sie Pop-ups für diese Website, oder drücken Sie Strg+P in der Seite oben.",
+  "print.blocked": "Der Browser hat das Fenster blockiert, aus dem die Seite druckt. Erlauben Sie Pop-ups für diese Website, oder drücken Sie Strg+P in der Seite oben.",
   "document.link_source": "Angelegt aus",
   "document.link_follow_up": "Führte zu",
-
   "lines.line_n": "Position {line}",
-
   "postings.title": "Buchungen",
   "postings.dated": "Gebucht am {date}",
   "postings.reversal": "Storno",
@@ -828,7 +762,6 @@ export const de: Record<MessageKey, string> = {
   "postings.rate": "Satz",
   "postings.base": "Bemessungsgrundlage ({currency})",
   "postings.tax": "Steuer ({currency})",
-
   "preview.title": "{action}: {subject}",
   "preview.heading": "Was geschehen wird",
   "preview.confirm": "{action}",
@@ -842,7 +775,6 @@ export const de: Record<MessageKey, string> = {
   "preview.posting_reversal": "Stornobuchung zum {date}.",
   "preview.body_changed": "Der Server wird außerdem Werte in den Positionen des Belegs ausfüllen oder ändern.",
   "preview.full_result": "Der Datensatz, wie er sein wird",
-
   "report.trial_balance": "Summen- und Saldenliste",
   "report.stock_on_hand": "Lagerbestand",
   "report.balance_sheet": "Bilanz",
@@ -872,8 +804,7 @@ export const de: Record<MessageKey, string> = {
   "open_items.empty": "{company} schuldet nichts und hat nichts zu fordern.",
   "open_items.no_match": "Keine offenen Posten entsprechen dem Filter.",
   "open_items.select": "{number} zur Zahlung auswählen",
-  "open_items.other_party":
-    "Eine Zahlung gleicht die Posten eines Lieferanten oder Kunden aus. Heben Sie die Auswahl auf, um einen anderen zu wählen.",
+  "open_items.other_party": "Eine Zahlung gleicht die Posten eines Lieferanten oder Kunden aus. Heben Sie die Auswahl auf, um einen anderen zu wählen.",
   "open_items.settled_already": "Bei diesem Posten ist nichts offen.",
   "open_items.chosen": "{count} ausgewählt. Der Zahlungsentwurf gleicht aus, was bei jedem offen ist.",
   "open_items.bank": "Zahlung von oder auf",
@@ -881,9 +812,7 @@ export const de: Record<MessageKey, string> = {
   "open_items.credit": "Gutschrift",
   "open_items.discount": "Skonto",
   "open_items.until": "bis {date}",
-  "open_items.discount_open":
-    "{number}: {amount} dürfen bei Zahlung bis {date} einbehalten werden. Tragen Sie es als Skonto in der Zahlungsposition ein.",
-
+  "open_items.discount_open": "{number}: {amount} dürfen bei Zahlung bis {date} einbehalten werden. Tragen Sie es als Skonto in der Zahlungsposition ein.",
   "aging.party": "Lieferant oder Kunde",
   "aging.current": "Noch nicht fällig",
   "aging.days": "{label} Tage überfällig",
@@ -894,10 +823,8 @@ export const de: Record<MessageKey, string> = {
   "aging.accounts": "Die Konten, auf denen die Posten stehen",
   "aging.balance": "Saldo",
   "aging.items_add_up": "Summe der Posten",
-  "open_items.apply_hint":
-    "Wählen Sie eine Gutschrift und eine Rechnung desselben Lieferanten oder Kunden, um sie miteinander zu verrechnen.",
-  "open_items.pay_hint":
-    "Wählen Sie die Posten eines Lieferanten oder Kunden, die gemeinsam ausgeglichen werden sollen.",
+  "open_items.apply_hint": "Wählen Sie eine Gutschrift und eine Rechnung desselben Lieferanten oder Kunden, um sie miteinander zu verrechnen.",
+  "open_items.pay_hint": "Wählen Sie die Posten eines Lieferanten oder Kunden, die gemeinsam ausgeglichen werden sollen.",
   "open_items.clear": "Auswahl aufheben",
   "open_items.pay_failed": "Die Zahlung konnte nicht als Entwurf angelegt werden",
   "report.from": "Von",
@@ -937,8 +864,7 @@ export const de: Record<MessageKey, string> = {
   "report.any": "Alle",
   "report.fill_inputs": "Füllen Sie oben aus, was der Bericht benötigt.",
   "report.empty": "Nichts anzuzeigen.",
-
   "not_found.title": "Hier ist nichts",
   "not_found.body": "Diese Seite existiert nicht, oder Sie haben keinen Zugriff darauf.",
-  "not_found.home": "Zur Startseite",
-};
+  "not_found.home": "Zur Startseite"
+}

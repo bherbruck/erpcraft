@@ -1,4 +1,4 @@
-import { de } from "date-fns/locale";
+import { de, type Locale } from "date-fns/locale";
 import { CalendarIcon } from "lucide-react";
 import { type InputHTMLAttributes, useState } from "react";
 import { Calendar } from "@/components/ui/calendar";
@@ -8,6 +8,10 @@ import { language } from "@/i18n/language";
 import { t } from "@/i18n/t";
 import { calendarDateToLocal, localToCalendarDate } from "@/lib/dates";
 import { cn } from "@/lib/utils";
+
+// The calendar's month and day names, by language; a language without one here shows them in
+// English (the dates themselves are written in the language's locale either way).
+const PICKER_LOCALES: Record<string, Locale> = { de };
 
 /**
  * An input for a calendar date: shadcn/ui's date picker (Popover and Calendar)
@@ -48,7 +52,7 @@ export function DateInput({
           <PopoverContent align="end" className="w-auto p-0">
             <Calendar
               mode="single"
-              locale={language() === "de" ? de : undefined}
+              locale={PICKER_LOCALES[language()]}
               captionLayout="dropdown"
               selected={selected}
               defaultMonth={selected}

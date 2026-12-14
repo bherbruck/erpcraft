@@ -1,10 +1,11 @@
-//! Error messages in German. The messages a command can answer with are
-//! read from the sources: every string written into an `Error::` call in a
-//! crate or module, and every message a migration's trigger raises. Each
-//! must have a German translation in its module's catalogue (or the
-//! kernel's), so a new message fails here until it is translated. And a
-//! refused command answers in the language asked for, its code and field
-//! unchanged.
+//! Error messages in the reader's language. The messages a command can
+//! answer with are read from the sources: every string written into an
+//! `Error::` call in a crate or module, and every message a migration's
+//! trigger raises. English is what the source says; how many of them each
+//! contributed language translates is reported, never failed, and what it
+//! lacks is answered in English. A translation that is there must keep the
+//! message's placeholders. And a refused command answers in the language
+//! asked for, its code and field unchanged.
 
 mod common;
 
@@ -180,13 +181,18 @@ fn messages() -> BTreeSet<(String, String)> {
     out
 }
 
+/// How many error messages each contributed language translates: printed
+/// for its translators, never failed (`cargo test --test
+/// error_translations -- --nocapture coverage`). With
+/// `ERPCRAFT_MISSING_MESSAGES=<path>`, what each lacks is written to
+/// `<path>.<locale>` as JSON.
 #[tokio::test]
-async fn every_error_message_has_a_german_and_a_french_translation() {
+async fn coverage_of_each_language_is_reported() {
     let t = TestApp::start().await;
     let catalogues = t.kernel.registry().catalogues();
     let all = messages();
     assert!(all.len() > 500, "the sources were not found: {}", all.len());
-    for locale in ["de", "fr"] {
+    for locale in catalogues.locales() {
         let missing: Vec<&(String, String)> = all
             .iter()
             .filter(|(module, text)| catalogues.lookup(locale, module, text).is_none())
@@ -199,20 +205,58 @@ async fn every_error_message_has_a_german_and_a_french_translation() {
             )
             .unwrap();
         }
-        let shown: Vec<String> = missing
-            .iter()
-            .take(40)
-            .map(|(module, text)| format!("{module}: {text:?}"))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "{} error messages have no translation into {locale}; add them to the module's \
+        println!(
+            "{locale}: {} of {} error messages lack a translation; add them to the module's \
              i18n/{locale}.json (placeholders such as {{code}}, {{}} or a trigger's % stay as \
-             they are):\n{}",
+             they are)",
             missing.len(),
-            shown.join("\n")
+            all.len()
         );
+        for (module, text) in missing.iter().take(40) {
+            println!("  {module}: {text:?}");
+        }
     }
+    t.stop().await;
+}
+
+/// The placeholders of a message: `{name}`, `{}`, `{:?}` and a trigger's
+/// `%`, sorted.
+fn placeholders(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut rest = text;
+    while let Some(at) = rest.find(['{', '%']) {
+        if rest[at..].starts_with('%') {
+            out.push("%".to_owned());
+            rest = &rest[at + 1..];
+        } else if let Some(end) = rest[at..].find('}') {
+            out.push(rest[at..at + end + 1].to_owned());
+            rest = &rest[at + end + 1..];
+        } else {
+            break;
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A translation that is there keeps the placeholders of its English: a
+/// value it drops would be lost from the message, and one it invents would
+/// be shown as written.
+#[tokio::test]
+async fn translations_keep_the_placeholders_of_their_english() {
+    let t = TestApp::start().await;
+    let catalogues = t.kernel.registry().catalogues();
+    let mut wrong = vec![];
+    for locale in catalogues.locales() {
+        for (module, text) in messages() {
+            if let Some(translation) = catalogues.lookup(locale, &module, &text)
+                && placeholders(translation) != placeholders(&text)
+            {
+                wrong.push(format!("{locale} {module}: {text:?} -> {translation:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} translations:\n{}", wrong.len(), wrong.join("\n"));
     t.stop().await;
 }
 

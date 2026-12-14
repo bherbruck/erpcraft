@@ -60,10 +60,7 @@ impl WebhooksModule {
 
 impl Module for WebhooksModule {
     fn catalogues(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("de", include_str!("../i18n/de.json")),
-            ("fr", include_str!("../i18n/fr.json")),
-        ]
+        erpcraft_kernel::catalogues!()
     }
 
     fn name(&self) -> &'static str {

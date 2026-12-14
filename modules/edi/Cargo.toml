@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+build = "../../crates/erpcraft-kernel/catalogues_build.rs"
 
 # The format layer (`segment`, `x12`, `edifact`, `gs1`, `explain`) uses
 # only chrono, rust_decimal and serde, so it can be fuzzed and tested

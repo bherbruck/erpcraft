@@ -30,10 +30,7 @@ impl Module for KernelModule {
     }
 
     fn catalogues(&self) -> Vec<(&'static str, &'static str)> {
-        vec![
-            ("de", include_str!("../i18n/de.json")),
-            ("fr", include_str!("../i18n/fr.json")),
-        ]
+        crate::catalogues!()
     }
 
     fn migrations(&self) -> Vec<Migration> {

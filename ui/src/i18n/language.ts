@@ -1,25 +1,24 @@
 // The language of the UI's own words, and the locale numbers and dates are written in. It is
 // chosen in the browser (per user once signed in, and the last choice for the sign-in page) and
 // read once as the page loads: switching reloads the page, so every label made at load time
-// (the grid's words, date formats) is made again in the new language.
+// (the grid's words, date formats) is made again in the new language. The languages are the
+// catalogues in this folder (see ./catalogues.ts).
 
-import { de } from "./de";
-import { en, type MessageKey } from "./en";
+import { CATALOGUES, ENGLISH, type Messages } from "./catalogues";
 
-export type Language = "en" | "de";
+/** A language's code: the name of its catalogue, `en`, `de`. */
+export type Language = string;
 
-export const LANGUAGES: { code: Language; label: string; locale: string | undefined }[] = [
-  // English follows the browser's own number and date formats.
-  { code: "en", label: "English", locale: undefined },
-  { code: "de", label: "Deutsch", locale: "de-DE" },
-];
+export const LANGUAGES: { code: Language; label: string; locale: string | undefined }[] = Object.entries(CATALOGUES)
+  .map(([code, words]) => ({ code, label: words["language.name"], locale: words["language.locale"] || undefined }))
+  .sort((a, b) => (a.code === "en" ? -1 : b.code === "en" ? 1 : a.label.localeCompare(b.label)));
 
 const KEY = "erpcraft.language";
 
 function stored(key: string): Language | null {
   try {
     const value = localStorage.getItem(key);
-    return value === "de" || value === "en" ? value : null;
+    return value !== null && value in CATALOGUES ? value : null;
   } catch {
     return null;
   }
@@ -36,12 +35,13 @@ export function locale(): string | undefined {
   return LANGUAGES.find((entry) => entry.code === current)?.locale;
 }
 
-export function dictionary(): Record<MessageKey, string> {
-  return current === "de" ? de : en;
+export function dictionary(): Messages {
+  return CATALOGUES[current] ?? ENGLISH;
 }
 
 /** Choose a language: kept for this browser, and for the user when one is signed in. */
 export function setLanguage(next: Language, userId?: string | null): void {
+  if (!(next in CATALOGUES)) return;
   try {
     localStorage.setItem(KEY, next);
     if (userId) localStorage.setItem(`${KEY}.${userId}`, next);

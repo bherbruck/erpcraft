@@ -11,8 +11,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { de } from "../src/i18n/de";
-import { en, type MessageKey } from "../src/i18n/en";
+import { complete, type MessageKey, type Messages } from "../src/i18n/catalogues";
 import { type Browser, CTRL, launchBrowser } from "./browser";
 import { sweepLeftovers, undoOnSignal } from "./leftovers";
 import {
@@ -30,8 +29,11 @@ const APP = process.env.ERPCRAFT_UI_URL ?? "http://127.0.0.1:5173";
 // The language the UI is driven in: `ERPCRAFT_E2E_LANGUAGE=de bun run e2e sign-in lists documents`.
 // The UI's own words are read from its dictionaries; what the server names (fields, commands,
 // states) stays as the server says it.
-const LANGUAGE: "en" | "de" = process.env.ERPCRAFT_E2E_LANGUAGE === "de" ? "de" : "en";
-const WORDS: Record<MessageKey, string> = LANGUAGE === "de" ? de : en;
+const LANGUAGE: string = process.env.ERPCRAFT_E2E_LANGUAGE || "en";
+const CATALOGUE = resolve(import.meta.dir, `../src/i18n/${LANGUAGE}.json`);
+const WORDS: Messages = complete(JSON.parse(readFileSync(CATALOGUE, "utf8")));
+// Its decimal mark, as a person in that language types it.
+const DECIMAL = new Intl.NumberFormat(WORDS["language.locale"] || "en").format(1.5).replace(/[0-9]/g, "");
 
 /** A word of the UI in the language under test, as the app's t() gives it. */
 function ui(key: MessageKey, params: Record<string, string | number> = {}): string {
@@ -42,7 +44,7 @@ function ui(key: MessageKey, params: Record<string, string | number> = {}): stri
 
 /** A decimal as a person types it in the language under test: 4,25 in German. */
 function num(text: string): string {
-  return LANGUAGE === "de" ? text.replace(".", ",") : text;
+  return text.replace(".", DECIMAL);
 }
 const FAILURES = resolve(import.meta.dir, "../e2e-failures");
 
@@ -380,7 +382,10 @@ async function listChecks(): Promise<void> {
     codes,
   );
 
-  check("modules have readable names in the menu", (await textOf("nav")).includes(asString(named("modules", "gl").label)));
+  check(
+    "modules have readable names in the menu",
+    (await textOf("nav")).includes(asString(named("modules", "gl").label)),
+  );
 }
 
 async function documentChecks(): Promise<void> {

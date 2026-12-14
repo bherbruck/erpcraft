@@ -1,4 +1,4 @@
-import type { MessageKey } from "./en";
+import type { MessageKey } from "./catalogues";
 import { dictionary } from "./language";
 
 export type { MessageKey };

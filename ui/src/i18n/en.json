@@ -1,24 +1,19 @@
-// The UI's own words, in English. Labels of fields, entities, document types,
-// states and the text of errors come from the server and are not here.
-
-export const en = {
+{
+  "language.name": "English",
+  "language.locale": "",
   "app.name": "erpcraft",
   "app.loading": "Loading",
   "app.load_failed": "The application could not be loaded",
-
   "error.unexpected": "Something went wrong in the browser. Nothing was sent.",
   "error.network": "The server could not be reached. Nothing was changed.",
   "error.status": "The server answered with status {status}.",
-
   "action.cancel": "Cancel",
   "action.close": "Close",
   "action.delete": "Delete",
   "action.refresh": "Refresh",
   "action.retry": "Try again",
   "action.save": "Save",
-
   "actions.unavailable": "Not possible right now, and why",
-
   "columns.button": "Columns",
   "views.button": "Views",
   "views.title": "Saved views of this list",
@@ -30,7 +25,6 @@ export const en = {
   "views.local": "Kept in this browser, for you only.",
   "columns.title": "Columns to show",
   "columns.reset": "Back to the default columns",
-
   "policy.choose": "Choose a policy point…",
   "policy.unknown": "{point} (not a policy point of this server)",
   "policy.pick_first": "Choose a policy point to see what it decides and which facts a condition can use.",
@@ -43,10 +37,8 @@ export const en = {
   "policy.default_always": "The server will {effect}, always.",
   "policy.default_when": "The server will {effect} when {condition}, and otherwise do the opposite.",
   "policy.refusal": "What the user is told when it is refused",
-  "policy.condition_hint":
-    "An expression over the facts, such as {example}. Leave it empty for a rule that always applies.",
+  "policy.condition_hint": "An expression over the facts, such as {example}. Leave it empty for a rule that always applies.",
   "policy.use_default": "Start from the default condition",
-
   "auth.title": "Sign in",
   "auth.subtitle": "Use the email address and password of your erpcraft user.",
   "auth.email": "Email",
@@ -54,10 +46,8 @@ export const en = {
   "auth.sign_in": "Sign in",
   "auth.sign_out": "Sign out",
   "auth.failed": "Could not sign in",
-
   "sso.or": "Or sign in through your organisation",
-  "sso.list_hint":
-    "Identity providers people can sign in through, such as Microsoft Entra ID, Google, Okta or Keycloak. Whoever may change them can sign in in the place of every user who is not an administrator.",
+  "sso.list_hint": "Identity providers people can sign in through, such as Microsoft Entra ID, Google, Okta or Keycloak. Whoever may change them can sign in in the place of every user who is not an administrator.",
   "sso.secret": "Client secret",
   "sso.secret_set": "Secret set",
   "sso.secret_missing": "No secret",
@@ -85,7 +75,6 @@ export const en = {
   "sso.unbind_title": "Undo the binding of {email}?",
   "sso.bind_user": "Bind a user to an identity at this provider",
   "sso.bind_subject": "Identity at the provider (subject)",
-
   "bank.file": "File",
   "bank.account": "Bank account",
   "bank.choose_account": "Choose a bank account to reconcile.",
@@ -109,12 +98,9 @@ export const en = {
   "approval.facts_short": "Facts",
   "approval.input_none": "Nothing besides the record it acts on.",
   "picker.failed": "The lines could not be read",
-  "picker.capitalise_help":
-    "Choose the posted line that bought the asset: a debit to its class's asset cost account that no asset was capitalised from yet. Its amount becomes the asset's cost.",
-  "picker.capitalise_no_account":
-    "The asset's class names no asset cost account, so no line can be chosen. Add an account rule for it first.",
-  "picker.capitalise_none":
-    "No posted line on the class's asset cost account is left to capitalise: book the purchase first, for example with a journal entry.",
+  "picker.capitalise_help": "Choose the posted line that bought the asset: a debit to its class's asset cost account that no asset was capitalised from yet. Its amount becomes the asset's cost.",
+  "picker.capitalise_no_account": "The asset's class names no asset cost account, so no line can be chosen. Add an account rule for it first.",
+  "picker.capitalise_none": "No posted line on the class's asset cost account is left to capitalise: book the purchase first, for example with a journal entry.",
   "picker.capitalise_lines": "Lines that can be capitalised",
   "picker.choose": "Choose {number}",
   "picker.continue": "Continue",
@@ -162,8 +148,7 @@ export const en = {
   "assets.ties": "The register and the ledger agree",
   "assets.ties_detail": "Every account the asset classes name holds what the register puts on it.",
   "assets.does_not_tie": "The register and the ledger differ",
-  "assets.does_not_tie_detail":
-    "An account below holds more or less than the register: an entry on it that is not an asset's, or an asset whose opening entry is missing.",
+  "assets.does_not_tie_detail": "An account below holds more or less than the register: an entry on it that is not an asset's, or an asset whose opening entry is missing.",
   "assets.none": "No assets are in the books on this day.",
   "assets.accounts": "The accounts that hold them",
   "assets.account_ties": "Register and ledger",
@@ -210,13 +195,11 @@ export const en = {
   "bank.edit_mapping": "Columns of this account's CSV files",
   "bank.no_mapping": "This account has no CSV columns saved yet.",
   "bank.new_mapping": "Say which column holds what",
-
   "setup.template": "Template",
   "setup.company": "The new company",
   "setup.country_currency": "{country}, {currency}",
   "setup.preview": "Show what will be created",
-  "setup.preview_hint":
-    "Choose a template and fill in the company, then see here what will be created before anything is.",
+  "setup.preview_hint": "Choose a template and fill in the company, then see here what will be created before anything is.",
   "setup.will_create": "{name} ({code}) will be created with",
   "setup.accounts": "Accounts",
   "setup.fiscal_periods": "Fiscal years",
@@ -226,7 +209,6 @@ export const en = {
   "setup.notes": "Not set up",
   "setup.failed": "The company was not set up",
   "setup.new_company": "Set up a new company",
-
   "approval.would_need": "This needs approval before it runs",
   "approval.waiting": "Waiting for approval: nothing has run yet",
   "approval.decided_by": "Decided by",
@@ -267,7 +249,6 @@ export const en = {
   "approval.status.stale": "Outdated",
   "approval.status.rejected": "Rejected",
   "approval.status.expired": "Expired",
-
   "users.roles": "Roles",
   "users.role": "Role",
   "users.company": "Company",
@@ -288,11 +269,9 @@ export const en = {
   "sso.error.not_bound": "Your erpcraft user signs in through another provider or account.",
   "sso.error.admin_not_allowed": "Administrators cannot sign in through this provider.",
   "sso.error.failed": "Signing in through the provider did not work. Try again, or use your password.",
-
   "nav.label": "Screens",
   "nav.toggle": "Show or hide the menu",
   "nav.breadcrumb": "You are here",
-
   "company.label": "Company",
   "company.switch": "Current company. Choose another to switch.",
   "company.none_title": "There is no company yet",
@@ -301,10 +280,7 @@ export const en = {
   "company.unknown_title": "No company with the code “{code}”",
   "company.unknown_body": "It may have been renamed or deleted, or you may not have access to it.",
   "company.go_to": "Go to {name}",
-
-  "home.hint":
-    "Every screen you can open is listed here and in the menu. Press Ctrl+K to jump to a screen or find a record.",
-
+  "home.hint": "Every screen you can open is listed here and in the menu. Press Ctrl+K to jump to a screen or find a record.",
   "palette.title": "Go to a screen or find a record",
   "palette.placeholder": "Type the name of a screen, a code, a name or a document number",
   "palette.open": "Search",
@@ -315,7 +291,6 @@ export const en = {
   "palette.switch_company": "Switch company",
   "palette.new": "New {label}",
   "palette.nothing": "Nothing matches “{query}”.",
-
   "list.new": "New {label}",
   "children.empty": "This {parent} has no {label} yet.",
   "list.search": "Search {label}",
@@ -327,8 +302,7 @@ export const en = {
   "bulk.clear": "Clear the choice",
   "bulk.confirm_title": "{action} {count} {label}?",
   "bulk.confirm": "{action} {count}",
-  "bulk.no_preview":
-    "Will run {action} on {count} documents, one after the other, without a preview. Each is done or refused on its own; the result is listed per document.",
+  "bulk.no_preview": "Will run {action} on {count} documents, one after the other, without a preview. Each is done or refused on its own; the result is listed per document.",
   "bulk.progress": "{done} of {total} done…",
   "bulk.result_title": "{action}: {ok} done, {failed} refused",
   "bulk.succeeded": "Done",
@@ -347,7 +321,6 @@ export const en = {
   "list.clear_filters": "Clear search and filter",
   "list.past_end": "This page is past the end of the list.",
   "list.first_page": "Go to the first page",
-
   "record.new": "New {label}",
   "record.new_document": "New {label}",
   "record.create": "Create",
@@ -355,7 +328,6 @@ export const en = {
   "record.saved": "Saved",
   "document.created_by_short": "Created by {name}, {at}",
   "document.more_actions": "More actions",
-  // The grid's own words (@erpcraft/grid: menus, filters, pager, announcements).
   "grid.sortAsc": "Sort ascending",
   "grid.sortDesc": "Sort descending",
   "grid.clearSort": "Clear sort",
@@ -441,8 +413,7 @@ export const en = {
   "tree.at": "{label} here",
   "tree.none_here": "No {label} name this {record}.",
   "delegation.title": "Delegations",
-  "delegation.intro":
-    "While you are away, someone else can decide the requests you could decide. Their decisions say they decided in your place.",
+  "delegation.intro": "While you are away, someone else can decide the requests you could decide. Their decisions say they decided in your place.",
   "delegation.from": "Whose approvals",
   "delegation.to": "Decided by",
   "delegation.when": "When",
@@ -453,15 +424,13 @@ export const en = {
   "delegation.ended": "Ended",
   "delegation.end": "End",
   "delegation.end_title": "End the delegation to {name}?",
-  "delegation.end_description":
-    "From now on they no longer decide in your place. Decisions already made stand, and the delegation stays on record as ended.",
+  "delegation.end_description": "From now on they no longer decide in your place. Decisions already made stand, and the delegation stays on record as ended.",
   "delegation.none": "No delegations. Delegate your approvals before you go away.",
   "delegation.refused": "The delegation was not made",
   "lots.times": "×",
   "lots.unreadable": "Lots are typed as lot ×quantity, separated by commas: A-1 ×3, A-2 ×2",
   "lots.title": "Lots of line {line}: {item}",
-  "lots.description":
-    "The lots or serial numbers of this line, adding up to its quantity of {qty}. Dates are for a new lot coming in.",
+  "lots.description": "The lots or serial numbers of this line, adding up to its quantity of {qty}. Dates are for a new lot coming in.",
   "lots.table": "Lots of the line",
   "lots.lot": "Lot or serial number",
   "lots.qty": "Quantity",
@@ -502,8 +471,7 @@ export const en = {
   "lots.no_vendors": "No vendor supplied any of it.",
   "language.choose": "Language",
   "grid.keys_label": "Keys in the lines",
-  "grid.keys":
-    "Arrows move · type to edit · Enter on the last line adds one · Ctrl+Enter inserts · Ctrl+− deletes · Ctrl+C / Ctrl+V with Excel · Ctrl+Z undoes",
+  "grid.keys": "Arrows move · type to edit · Enter on the last line adds one · Ctrl+Enter inserts · Ctrl+− deletes · Ctrl+C / Ctrl+V with Excel · Ctrl+Z undoes",
   "grid.cells_rejected": "{count} cells were not accepted",
   "grid.pick_from_list": "Choose the {label} from the list, or type its name or code as offered",
   "record.reports": "Reports ({count})",
@@ -553,16 +521,14 @@ export const en = {
   "edi.file_segments": "The segments of the message",
   "pdf.download": "PDF",
   "pdf.failed_because": "The PDF could not be made: {reason}",
-  "mail.compose_hint":
-    "Who it goes to and what it says. The document goes with it as a PDF. Nothing is sent until you have seen the message.",
+  "mail.compose_hint": "Who it goes to and what it says. The document goes with it as a PDF. Nothing is sent until you have seen the message.",
   "mail.preview_hint": "This is the message as it will go out. Send it, or go back and change it.",
   "mail.preview": "Show the message",
   "mail.back": "Back",
   "mail.send": "Send",
   "mail.failed": "The message was not sent",
   "mail.to": "To",
-  "mail.to_hint":
-    "Several addresses with commas between them. Left empty: the contact on record for the customer or vendor.",
+  "mail.to_hint": "Several addresses with commas between them. Left empty: the contact on record for the customer or vendor.",
   "mail.cc": "Copy to",
   "mail.subject": "Subject",
   "mail.subject_hint": "Left empty: the document's type and number and the company's name.",
@@ -669,14 +635,12 @@ export const en = {
   "record.read_only": "You can read this record but not change it.",
   "record.entry_error": "Entry {entry}: {message}",
   "record.fields_withheld": "Some fields of this record are not shown to you, and some may be read-only for you.",
-
   "field.required": " (required)",
   "field.required_mark": " *",
   "field.about": "About {label}",
   "field.choose": "Choose…",
   "field.immutable": "Cannot be changed after the record is created.",
   "field.json_invalid": "This is not valid JSON yet. It is not sent until it is.",
-
   "value.none": "—",
   "value.none_title": "Empty",
   "value.withheld": "(withheld)",
@@ -687,11 +651,9 @@ export const en = {
   "value.in_currency": "{label} ({currency})",
   "value.percent_sign": "%",
   "value.separator": " · ",
-
   "reference.choose_document_first": "Choose the {label} first",
   "reference.fill_first": "Fill in {fields} first",
   "reference.unknown_entity": "“{name}” is not something that can be linked to",
-
   "lookup.placeholder": "Select…",
   "lookup.search": "Search {label}",
   "lookup.no_search": "Choose from the list",
@@ -703,15 +665,12 @@ export const en = {
   "lookup.all": "All {label}",
   "lookup.new": "New {label}…",
   "lookup.new_named": "New {label} “{name}”…",
-
   "quick_create.description": "The record is created and selected. The form you came from stays as it is.",
   "quick_create.submit": "Create and select",
   "lookup.selected": "Selected",
   "lookup.open_record": "Open {label}",
-
   "conflict.title": "Someone else changed this while you were editing",
-  "conflict.body":
-    "Your changes were not saved and are still on the screen. You can load the other version, which discards yours, or keep yours and save them over the other version.",
+  "conflict.body": "Your changes were not saved and are still on the screen. You can load the other version, which discards yours, or keep yours and save them over the other version.",
   "conflict.take_theirs": "Load their version",
   "conflict.keep_mine": "Keep my changes",
   "conflict.was": ": was ",
@@ -720,15 +679,12 @@ export const en = {
   "conflict.doc_date": "The date is now {date}.",
   "conflict.doc_memo": "The memo is now “{memo}”.",
   "conflict.doc_body": "The content or its lines were changed.",
-
   "unsaved.title": "Leave without saving?",
   "unsaved.description": "You have changes on this page that are not saved. If you leave, they are lost.",
   "unsaved.stay": "Stay and keep editing",
   "unsaved.leave": "Leave and discard",
-
   "delete.title": "Delete {label}?",
   "delete.description": "This cannot be undone. The server refuses if anything still refers to it.",
-
   "history.title": "History",
   "history.when": "When",
   "history.who": "Who",
@@ -740,7 +696,6 @@ export const en = {
   "history.input": "Input",
   "history.empty": "No command has touched this record yet.",
   "history.truncated": "Showing the newest {shown} of {total} entries.",
-
   "document.tab": "Document",
   "document.number": "Number",
   "document.date": "Date",
@@ -762,7 +717,6 @@ export const en = {
   "document.created_at": "{label} {at}",
   "document.changed_at": "{label} {at}",
   "follow_on.failed": "The next document could not be drafted",
-
   "print.print": "Print",
   "print_template.start_from_builtin": "Start from the built-in template",
   "print_template.replaces": "This replaces the body you have.",
@@ -771,21 +725,17 @@ export const en = {
   "print_template.preview": "Preview",
   "print_template.preview_document": "{label} to print",
   "print_template.preview_pick": "Choose a document to see it printed with this template.",
-  "print_template.preview_needs_body":
-    "Choose the document type and write the template (or start from the built-in one) to see a document printed with it here.",
+  "print_template.preview_needs_body": "Choose the document type and write the template (or start from the built-in one) to see a document printed with it here.",
   "print.back": "Document",
   "print.frame": "Print view of {title}",
   "print.template": "Template",
   "print.template_default": "The default template",
   "print.failed": "The document could not be laid out for printing",
   "print.blocked_title": "The print window was not opened",
-  "print.blocked":
-    "The browser blocked the window the page prints from. Allow pop-ups for this site, or press Ctrl+P in the page above.",
+  "print.blocked": "The browser blocked the window the page prints from. Allow pop-ups for this site, or press Ctrl+P in the page above.",
   "document.link_source": "Created from",
   "document.link_follow_up": "Led to",
-
   "lines.line_n": "Line {line}",
-
   "postings.title": "Postings",
   "postings.dated": "Posted on {date}",
   "postings.reversal": "Reversal",
@@ -812,7 +762,6 @@ export const en = {
   "postings.rate": "Rate",
   "postings.base": "Taxed amount ({currency})",
   "postings.tax": "Tax ({currency})",
-
   "preview.title": "{action}: {subject}",
   "preview.heading": "What will happen",
   "preview.confirm": "{action}",
@@ -826,7 +775,6 @@ export const en = {
   "preview.posting_reversal": "Reversing posting dated {date}.",
   "preview.body_changed": "The server will also fill in or change values on the document's lines.",
   "preview.full_result": "The record as it will be",
-
   "report.trial_balance": "Trial balance",
   "report.stock_on_hand": "Stock on hand",
   "report.balance_sheet": "Balance sheet",
@@ -856,8 +804,7 @@ export const en = {
   "open_items.empty": "{company} owes nothing and is owed nothing.",
   "open_items.no_match": "No open items match the filter.",
   "open_items.select": "Choose {number} to pay",
-  "open_items.other_party":
-    "A payment settles the items of one vendor or customer. Clear the chosen items to pick another.",
+  "open_items.other_party": "A payment settles the items of one vendor or customer. Clear the chosen items to pick another.",
   "open_items.settled_already": "Nothing is open on this item.",
   "open_items.chosen": "{count} chosen. The draft payment settles what is open on each.",
   "open_items.bank": "Pay from or into",
@@ -865,9 +812,7 @@ export const en = {
   "open_items.credit": "Credit",
   "open_items.discount": "Early-payment discount",
   "open_items.until": "until {date}",
-  "open_items.discount_open":
-    "{number}: {amount} may be kept back if paid by {date}. Enter it as the discount on the payment's line.",
-
+  "open_items.discount_open": "{number}: {amount} may be kept back if paid by {date}. Enter it as the discount on the payment's line.",
   "aging.party": "Vendor or customer",
   "aging.current": "Not yet due",
   "aging.days": "{label} days past due",
@@ -878,8 +823,7 @@ export const en = {
   "aging.accounts": "The accounts the items are on",
   "aging.balance": "Balance",
   "aging.items_add_up": "Items add up to",
-  "open_items.apply_hint":
-    "Choose one credit and one invoice of the same vendor or customer to set them against each other.",
+  "open_items.apply_hint": "Choose one credit and one invoice of the same vendor or customer to set them against each other.",
   "open_items.pay_hint": "Choose the items of one vendor or customer to settle together.",
   "open_items.clear": "Clear the choice",
   "open_items.pay_failed": "The payment could not be drafted",
@@ -920,10 +864,7 @@ export const en = {
   "report.any": "Any",
   "report.fill_inputs": "Fill in what the report needs above.",
   "report.empty": "Nothing to show.",
-
   "not_found.title": "Nothing here",
   "not_found.body": "This page does not exist, or you do not have access to it.",
-  "not_found.home": "Go to the start page",
-} as const;
-
-export type MessageKey = keyof typeof en;
+  "not_found.home": "Go to the start page"
+}

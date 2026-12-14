@@ -1,7 +1,9 @@
-//! Labels, help and refusals in German and French: every text the
-//! registry describes has a translation in a module's catalogue (or the
-//! kernel's), so a new label fails here until it is translated; and
-//! /api/meta answers in the language asked for, English otherwise.
+//! Labels, help and refusals in the reader's language. English is what
+//! the code says, and is required: every text the registry describes is
+//! written out. Other languages are contributed as catalogues
+//! (`i18n/<locale>.json` beside each module) and may be incomplete: what a
+//! catalogue lacks is reported here, never failed, and shown in English.
+//! And /api/meta answers in the language asked for, English otherwise.
 
 mod common;
 
@@ -9,28 +11,72 @@ use axum::http::StatusCode;
 use common::TestApp;
 use serde_json::Value;
 
-/// The languages erpcraft ships catalogues for, besides English.
-const LOCALES: [&str; 2] = ["de", "fr"];
+/// Every translatable text of a description: labels, plurals, help,
+/// refusals and the titles of fields, wherever they are.
+fn texts<'a>(value: &'a Value, key: Option<&str>, out: &mut Vec<(String, &'a Value)>) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                texts(v, Some(k), out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|v| texts(v, key, out)),
+        _ => {
+            if let Some(key @ ("label" | "plural" | "help" | "refusal")) = key {
+                out.push((key.to_owned(), value));
+            }
+        }
+    }
+}
 
 #[tokio::test]
-async fn every_text_has_a_german_and_a_french_translation() {
+async fn every_text_is_written_in_english() {
     let t = TestApp::start().await;
     let (status, meta) = t.get(&t.admin, "/api/meta").await;
     assert_eq!(status, StatusCode::OK);
-    for locale in LOCALES {
-        let missing = t.kernel.registry().catalogues().missing(&meta, locale);
-        let shown: Vec<String> = missing
-            .iter()
-            .take(60)
-            .map(|(module, text)| format!("{module}: {text:?}"))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            "{} texts have no translation into {locale}; add them to the module's \
-             i18n/{locale}.json (or the kernel's, for a term several modules share):\n{}",
-            missing.len(),
-            shown.join("\n")
+    let mut all = vec![];
+    texts(&meta, None, &mut all);
+    assert!(all.len() > 1000, "the registry was not described: {}", all.len());
+    let empty: Vec<&String> = all
+        .iter()
+        .filter(|(key, v)| {
+            // Help is optional (null); a label is not.
+            !(v.is_null() && key == "help") && v.as_str().is_none_or(|s| s.trim().is_empty())
+        })
+        .map(|(key, _)| key)
+        .collect();
+    assert!(empty.is_empty(), "{} texts are empty: {empty:?}", empty.len());
+    t.stop().await;
+}
+
+/// How much of the registry each contributed language covers: printed for
+/// its translators, never failed (`cargo test --test translations -- \
+/// --nocapture coverage`). With `ERPCRAFT_MISSING_LABELS=<path>`, what
+/// each lacks is written to `<path>.<locale>` as JSON.
+#[tokio::test]
+async fn coverage_of_each_language_is_reported() {
+    let t = TestApp::start().await;
+    let (status, meta) = t.get(&t.admin, "/api/meta").await;
+    assert_eq!(status, StatusCode::OK);
+    let catalogues = t.kernel.registry().catalogues();
+    for locale in catalogues.locales() {
+        let missing = catalogues.missing(&meta, locale);
+        println!(
+            "{locale}: {} texts lack a translation; add them to the module's i18n/{locale}.json \
+             (or the kernel's, for a term several modules share)",
+            missing.len()
         );
+        for (module, text) in missing.iter().take(40) {
+            println!("  {module}: {text:?}");
+        }
+        if let Ok(path) = std::env::var("ERPCRAFT_MISSING_LABELS") {
+            let rows: Vec<_> = missing.iter().map(|(m, t)| serde_json::json!([m, t])).collect();
+            std::fs::write(
+                format!("{path}.{locale}"),
+                serde_json::to_string_pretty(&rows).unwrap(),
+            )
+            .unwrap();
+        }
     }
     t.stop().await;
 }

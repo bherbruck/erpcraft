@@ -199,6 +199,25 @@ impl Template {
 /// The module whose catalogue comes after a module's own.
 pub const SHARED: &str = "kernel";
 
+/// The catalogues a crate embeds: every `i18n/<locale>.json` beside its
+/// `Cargo.toml`, found by its build script (`catalogues_build.rs` in the
+/// kernel's crate, named as `build` in the crate's Cargo.toml), as
+/// `Module::catalogues` returns them. A new language is a new file.
+#[macro_export]
+macro_rules! catalogues {
+    () => {{
+        let found: &[(&'static str, &'static str)] =
+            include!(concat!(env!("OUT_DIR"), "/catalogues.rs"));
+        found.to_vec()
+    }};
+}
+
+/// The environment variable naming a folder of catalogues read when the
+/// server starts, over those built in: `<folder>/<module>/<locale>.json`
+/// (`kernel` for the shared terms). A translator tries a file without
+/// building; a text there replaces the built-in translation of it.
+pub const DIR_VARIABLE: &str = "ERPCRAFT_I18N_DIR";
+
 /// The keys whose text is translated wherever they are. `title` is too,
 /// except the title a JSON schema gives a type (`DecideInput`).
 const KEYS: &[&str] = &["label", "plural", "help", "refusal"];
@@ -219,6 +238,46 @@ impl Catalogues {
             .or_default()
             .extend(entries);
         Ok(())
+    }
+
+    /// Add every catalogue in `dir`, laid out as `<module>/<locale>.json`,
+    /// over what there is. Returns how many files were read.
+    pub fn add_dir(&mut self, dir: &std::path::Path) -> Result<usize> {
+        let unreadable = |e: std::io::Error| {
+            Error::Internal(format!("the catalogues in {} cannot be read: {e}", dir.display()))
+        };
+        let mut read = 0;
+        let mut modules: Vec<_> = std::fs::read_dir(dir)
+            .map_err(unreadable)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        modules.sort();
+        for module_dir in modules {
+            let Some(module) = module_dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let mut files: Vec<_> = std::fs::read_dir(&module_dir)
+                .map_err(unreadable)?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "json"))
+                .collect();
+            files.sort();
+            for file in files {
+                let Some(locale) = file.file_stem().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if locale == "en" {
+                    continue;
+                }
+                let json = std::fs::read_to_string(&file).map_err(unreadable)?;
+                self.add(module, locale, &json)?;
+                read += 1;
+            }
+        }
+        Ok(read)
     }
 
     /// The locales there are catalogues for, beside English.
@@ -509,6 +568,39 @@ mod tests {
         )
         .unwrap();
         c
+    }
+
+    #[test]
+    fn a_folder_of_catalogues_adds_languages_and_overrides_texts() {
+        let dir = std::env::temp_dir().join(format!("erpcraft-i18n-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("kernel")).unwrap();
+        std::fs::create_dir_all(dir.join("stock")).unwrap();
+        std::fs::write(dir.join("kernel/de.json"), r#"{"Sales order": "Auftrag"}"#).unwrap();
+        std::fs::write(dir.join("stock/nl.json"), r#"{"Warehouse": "Magazijn"}"#).unwrap();
+        std::fs::write(dir.join("stock/en.json"), r#"{"Warehouse": "Store"}"#).unwrap();
+        std::fs::write(dir.join("stock/notes.txt"), "not a catalogue").unwrap();
+        let mut c = catalogues();
+        let read = c.add_dir(&dir);
+        std::fs::write(dir.join("kernel/fr.json"), "[]").unwrap();
+        let broken = catalogues().add_dir(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(read.unwrap(), 2);
+        assert_eq!(c.lookup("de", "sales", "Sales order"), Some("Auftrag"));
+        assert_eq!(
+            c.lookup("de", "kernel", "the quantity must be more than zero"),
+            Some("die Menge muss größer als null sein")
+        );
+        assert_eq!(c.lookup("nl", "stock", "Warehouse"), Some("Magazijn"));
+        assert_eq!(c.locales(), ["de", "nl"]);
+        assert!(broken.is_err(), "a catalogue that is not an object is refused");
+    }
+
+    #[test]
+    fn the_crates_catalogues_are_embedded() {
+        let embedded = crate::catalogues!();
+        let locales: Vec<&str> = embedded.iter().map(|(l, _)| *l).collect();
+        assert!(locales.contains(&"de"), "{locales:?}");
+        assert!(!locales.contains(&"en"));
     }
 
     #[test]

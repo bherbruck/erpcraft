@@ -89,7 +89,9 @@ pub trait Module: Send + Sync + 'static {
 
     /// The module's message catalogues: a locale (`de`) and a JSON object
     /// from the English text of its labels, help and refusals to the
-    /// translation, usually `include_str!("../i18n/de.json")`. See
+    /// translation: `erpcraft_kernel::catalogues!()`, which embeds every
+    /// `i18n/<locale>.json` of the crate (with the kernel's
+    /// `catalogues_build.rs` as the crate's build script). See
     /// [`crate::i18n`].
     fn catalogues(&self) -> Vec<(&'static str, &'static str)> {
         vec![]
@@ -1330,6 +1332,13 @@ impl Registry {
             }
         }
         reg.check_references()?;
+        // Catalogues from a folder, over the built-in ones: a translator's
+        // file tried without building.
+        if let Some(dir) = std::env::var_os(crate::i18n::DIR_VARIABLE).filter(|d| !d.is_empty()) {
+            let dir = std::path::PathBuf::from(dir);
+            let read = reg.catalogues.add_dir(&dir)?;
+            tracing::info!(dir = %dir.display(), files = read, "read message catalogues");
+        }
         Ok(reg)
     }
 
