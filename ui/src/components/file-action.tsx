@@ -34,7 +34,7 @@ export function fileActions(meta: Meta, resource: string): CommandMeta[] {
   );
 }
 
-function download(name: string, mediaType: string, text: string): void {
+export function download(name: string, mediaType: string, text: string): void {
   const url = URL.createObjectURL(new Blob([text], { type: mediaType }));
   const link = document.createElement("a");
   link.href = url;

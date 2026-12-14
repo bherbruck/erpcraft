@@ -1207,6 +1207,61 @@ async function transportChecks(): Promise<void> {
   check("the transport is changed on its form", after.name === "E2E AS2 partner (changed)", String(after.name));
 }
 
+/** EDI guides and a partner's page: a guide proposed from a sample order and saved, then tried on it. */
+async function guideChecks(): Promise<void> {
+  const companyId = asString((await first("company", { code: "OHIO" }))?.id);
+  const control = String(Date.now()).slice(-9);
+  const sample = fixture("po850.x12", { CONTROL: control, GROUP: control.slice(-4), ORDER: `G${stamp}` });
+  await open("/c/OHIO/e/edi_guide");
+  await browser.click("Derive", "a");
+  await browser.setFile("#guide-samples", sample);
+  await browser.click("Derive");
+  await browser.settle();
+  const proposal = await textOf("main");
+  check("a guide is proposed from a partner's sample order", proposal.includes("850"), proposal.slice(0, 400));
+  await browser.fill("#guide-code", `G${stamp}`);
+  await browser.fill("#guide-name", "E2E guide");
+  await browser.click(ui("guide.save"));
+  await browser.settle();
+  const location = await browser.location();
+  const id = /\/e\/edi_guide\/([0-9a-f-]{36})$/.exec(location)?.[1];
+  if (id) {
+    cleanup.push(async () => {
+      const messages = asArray(
+        asObject(
+          await session.run("entity.list", { entity: "edi_guide_message", filters: { guide_id: id }, limit: 50 }),
+        ).items,
+      );
+      for (const message of messages)
+        await session
+          .run("entity.delete", { entity: "edi_guide_message", id: asString(asObject(message).id) })
+          .catch(() => null);
+      await session.run("entity.delete", { entity: "edi_guide", id }).catch(() => null);
+    });
+  }
+  check("saving the proposal opens the new guide", id !== undefined, location);
+  await browser.setFile("#guide-sample", sample);
+  await browser.click(ui("guide.check"));
+  await browser.settle();
+  const checked = await textOf("main");
+  check(
+    "the guide reads the sample it was made from without a problem",
+    checked.includes(ui("guide.meets")),
+    checked.slice(0, 600),
+  );
+  const partner = await first("edi_partner", { company_id: companyId, code: "NM" });
+  if (partner) {
+    await open(`/c/OHIO/e/edi_partner/${asString(partner.id)}`);
+    await browser.settle();
+    const page = await textOf("main");
+    check(
+      "a partner's page lists its item numbers, places and messages",
+      page.includes("10400001000202") && page.includes("0007"),
+      page.slice(-600),
+    );
+  }
+}
+
 /** Payment runs: proposed, reviewed with holds, approved, posted, and the bank file. */
 async function paymentRunChecks(): Promise<void> {
   const companyId = asString((await first("company", { code: "OHIO" }))?.id);
@@ -2571,6 +2626,7 @@ const groups: [string, () => Promise<void>][] = [
   ["collections", collectionChecks],
   ["commissions", commissionChecks],
   ["edi transports", transportChecks],
+  ["edi guides", guideChecks],
 ];
 const only = process.argv.slice(2);
 

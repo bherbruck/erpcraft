@@ -8,6 +8,7 @@ import { useApp } from "@/app/context";
 import { canRun, findCommand } from "@/lib/meta";
 import { BANK_IMPORT, BankImportPage } from "./bank-import";
 import { EDI_RECEIVE, EdiReceivePage } from "./edi";
+import { GUIDE_DERIVE, GUIDE_IMPORT, GuideDerivePage, GuideImportPage } from "./edi-guides";
 import { EINVOICE_IMPORT, EinvoiceImportPage } from "./einvoice-import";
 import { NotFoundPage } from "./not-found";
 
@@ -15,6 +16,8 @@ const PAGES: Record<string, () => ReactNode> = {
   [BANK_IMPORT]: BankImportPage,
   [EINVOICE_IMPORT]: EinvoiceImportPage,
   [EDI_RECEIVE]: EdiReceivePage,
+  [GUIDE_IMPORT]: GuideImportPage,
+  [GUIDE_DERIVE]: GuideDerivePage,
 };
 
 /** Whether a command has a screen of its own. */

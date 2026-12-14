@@ -57,6 +57,8 @@ import { ChildRecords } from "./child-records";
 import { CommandCreatePage } from "./command-create";
 import { LogoPanel, SmtpPanel } from "./company-settings";
 import { EDI_MESSAGE, EdiProposalPanel } from "./edi";
+import { EDI_GUIDE, EdiGuidePanel } from "./edi-guides";
+import { EDI_PARTNER, EdiPartnerPanel } from "./edi-partner-panel";
 import { EDI_TRANSPORT } from "./edi-transport-form";
 import { NotFoundPage } from "./not-found";
 import { isParty, PartyPanel } from "./party-details";
@@ -708,6 +710,8 @@ function EntityForm({ entity, id, custom }: { entity: EntityMeta; id: string | n
         {original && entity.name === COMPANY ? <SmtpPanel companyId={original.id} /> : null}
         {original && isParty(entity.name) ? <PartyPanel partyType={entity.name} id={original.id} /> : null}
         {original && entity.name === EDI_MESSAGE ? <EdiProposalPanel messageId={original.id} /> : null}
+        {original && entity.name === EDI_PARTNER ? <EdiPartnerPanel partner={original} /> : null}
+        {original && entity.name === EDI_GUIDE ? <EdiGuidePanel guide={original} /> : null}
         {original && entity.name === EDI_TRANSPORT && original.kind === "as2" ? (
           <As2Certificates transportId={original.id} version={original._version} />
         ) : null}
