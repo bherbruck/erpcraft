@@ -166,7 +166,8 @@ async fn refresh_summaries(kernel: &Kernel, before: Option<i64>) -> Summaries {
     }
 }
 
-/// The HTTP API, the sign-in routes and the MCP endpoint on one router.
+/// The HTTP API, the sign-in routes, the MCP endpoint and the AS2
+/// endpoint (`POST /edi/as2`) on one router.
 pub fn app(kernel: Kernel) -> Router {
     app_with_ui(kernel, None)
 }
@@ -181,6 +182,7 @@ pub fn app_with_ui(kernel: Kernel, ui_dir: Option<&Path>) -> Router {
     };
     catch_panics(
         api.merge(erpcraft_auth::router(kernel.clone()))
+            .merge(erpcraft_edi::as2::server::router(kernel.clone()))
             .merge(erpcraft_mcp::router(kernel))
             .layer(TraceLayer::new_for_http()),
     )

@@ -132,13 +132,18 @@ impl Command for Receive {
                 .collect::<String>()
         });
         sqlx::query(
-            "UPDATE edi_interchange SET transport = 'sftp', transport_id = $2,
+            "UPDATE edi_interchange SET transport = $4, transport_id = $2,
                  transport_ref = COALESCE(transport_ref, $3)
              WHERE id = $1 AND transport_id IS NULL",
         )
         .bind(received.interchange.id)
         .bind(transport.id)
         .bind(name)
+        .bind(if transport.kind == "as2" {
+            "as2"
+        } else {
+            "sftp"
+        })
         .execute(&mut *ctx.conn)
         .await?;
         Ok(received)

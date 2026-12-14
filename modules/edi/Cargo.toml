@@ -27,3 +27,13 @@ sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+aws-lc-rs.workspace = true
+flate2.workspace = true
+reqwest.workspace = true
+axum.workspace = true
+url.workspace = true
+cms.workspace = true
+der.workspace = true
+x509-cert.workspace = true
+spki.workspace = true
+

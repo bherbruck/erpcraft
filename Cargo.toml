@@ -90,6 +90,12 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # stack is, with a server side the tests run in-process.
 russh = { version = "0.65", default-features = false, features = ["aws-lc-rs", "rsa"] }
 russh-sftp = "4"
+# AS2 for EDI (modules/edi, phase 6): the CMS and X.509 structures of
+# RustCrypto, pure Rust; every key operation and cipher is aws-lc-rs.
+cms = { version = "=0.3.0-rc.2", default-features = false, features = ["std"] }
+der = { version = "0.8", features = ["std", "derive", "oid", "pem"] }
+x509-cert = { version = "0.3", default-features = false, features = ["std", "pem"] }
+spki = { version = "0.8", features = ["std"] }
 rust_decimal = "1"
 # `preserve_order` publishes a struct's properties in the order they are
 # declared, so forms ask in that order. It turns on serde_json's

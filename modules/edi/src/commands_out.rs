@@ -253,6 +253,8 @@ pub struct PendingOut {
     pub ready: Vec<PendingMessage>,
     /// Deliveries of EDI orders posted with no ship notice made.
     pub deliveries_without_notice: Vec<PendingDelivery>,
+    /// AS2 certificates, ours and partners', that expire within 30 days.
+    pub expiring_certificates: Vec<crate::as2::keys::Expiring>,
 }
 
 pub struct Pending;
@@ -267,8 +269,9 @@ impl Command for Pending {
             "edi.pending",
             "What EDI waits for somebody on: orders received and not drafted, messages to send \
              that failed their checks, messages the partner rejected, messages sent and not \
-             acknowledged within the partner's hours, messages ready and not sent, and \
-             deliveries of EDI orders posted without a ship notice.",
+             acknowledged within the partner's hours, messages ready and not sent, \
+             deliveries of EDI orders posted without a ship notice, and AS2 certificates (ours \
+             and partners') that expire within 30 days.",
         )
         .permission("edi_message:read")
         .label("EDI pending")
@@ -331,6 +334,8 @@ impl Command for Pending {
             overdue: next(),
             ready: next(),
             deliveries_without_notice: deliveries,
+            expiring_certificates: crate::as2::keys::expiring(&mut *ctx.conn, input.company_id)
+                .await?,
         })
     }
 }

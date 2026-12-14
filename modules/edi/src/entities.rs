@@ -42,7 +42,14 @@ fn transport() -> EntityMeta {
         .field(FieldMeta::new("company_id", "Company", FieldType::link("company")).readonly())
         .field(text("code", "Code"))
         .field(text("name", "Name"))
-        .field(FieldMeta::new("kind", "Kind", FieldType::options(&["manual", "sftp"])).readonly())
+        .field(
+            FieldMeta::new(
+                "kind",
+                "Kind",
+                FieldType::options(&["manual", "sftp", "as2"]),
+            )
+            .readonly(),
+        )
         .field(text("host", "Host"))
         .field(FieldMeta::new("port", "Port", FieldType::Int).readonly())
         .field(text("username", "Username"))
@@ -62,6 +69,24 @@ fn transport() -> EntityMeta {
         .field(FieldMeta::new("poll_minutes", "Poll every (minutes)", FieldType::Int).readonly())
         .field(FieldMeta::new("run_as_user_id", "Runs as", FieldType::link("user")).readonly())
         .field(FieldMeta::new("active", "Active", FieldType::Bool).readonly())
+        .field(text("as2_url", "AS2 URL"))
+        .field(text("our_as2_id", "Our AS2 identifier"))
+        .field(text("their_as2_id", "Partner's AS2 identifier"))
+        .field(text("their_certificate", "Partner's certificate"))
+        .field(text("sign_algorithm", "Signs with"))
+        .field(text("encrypt_algorithm", "Encrypts with"))
+        .field(FieldMeta::new("compress", "Compresses", FieldType::Bool).readonly())
+        .field(
+            FieldMeta::new(
+                "mdn",
+                "Receipt",
+                FieldType::options(&["sync", "async", "none"]),
+            )
+            .readonly(),
+        )
+        .field(text("mdn_url", "Our receipt URL"))
+        .field(FieldMeta::new("allow_legacy", "Allows SHA-1", FieldType::Bool).readonly())
+        .field(FieldMeta::new("certified", "Certified", FieldType::Bool).readonly())
         .field(FieldMeta::new("last_polled_at", "Last polled", FieldType::Timestamp).readonly())
         .field(FieldMeta::new("last_error", "Last error", FieldType::Text).readonly())
         .field(created())

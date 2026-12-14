@@ -231,6 +231,8 @@ SFTP comes before AS2 on purpose. Walmart, Target and Amazon require AS2 softwar
 
 ## Phase 6: AS2
 
+**Built** (December 2026), and its interoperability run passed (README.md, "AS2 interoperability"); not behind a feature. `asx-rs` was not taken: its AS2 feature forces OpenSSL. The migration is `0010_as2.sql`, numbered after the others; there is no `edi_transport_secret` row for AS2: our keys are `edi_as2_key`, several per transport for rotation. `as2/keys.rs` and `as2/settings.rs` hold the module side of keys and settings. 3DES is not supported (refused with a receipt that says so), and SHA-1 is only verified, never signed with.
+
 **Who this is for.** OEMs and smaller partners, who ask that AS2 interoperates and not that it is certified. It is not the way to Walmart, Target or Amazon (phase 5 is). Certifying it with Drummond is a separate, later decision for the project's owner, with a fee and a test event twice a year; nothing in this phase assumes it, and `edi_transport` records `certified` as false so that `edi_transport.create` can warn when a partner's guide demands certification.
 
 **Crates**: see README.md. Before starting, evaluate `asx-rs` (docs/research/2026-11-edi, A): if it has matured, does not force OpenSSL and passes the tampering tests below, use it and drop `as2/cms.rs`. This phase is the riskiest; build it as `src/as2/` behind its own feature until its interoperability test passes.

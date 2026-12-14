@@ -3185,3 +3185,646 @@ async fn sftp_two_servers_share_a_mailbox_unattended() {
     a.stop().await;
     b.stop().await;
 }
+
+// ------------------------------------------------------------------- AS2
+
+use erpcraft_edi::as2::cms::{Cipher, Digest, OwnKey};
+use erpcraft_edi::as2::{cert, mdn, message};
+
+/// Serve a test server's router on a port of this machine, as AS2 needs a
+/// real HTTP endpoint.
+async fn serve(t: &TestApp) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = t.app.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    port
+}
+
+/// A key and certificate of a partner the test plays itself.
+fn partner_key(name: &str) -> (OwnKey, String) {
+    let made = cert::make(name, 30).unwrap();
+    (
+        OwnKey::from_pem(&made.certificate_pem, &made.key_pem).unwrap(),
+        made.certificate_pem,
+    )
+}
+
+/// An AS2 transport for `partner`, run as the administrator.
+async fn as2_transport(t: &TestApp, f: &Fixture, partner: &str, settings: Value) -> String {
+    allow_private();
+    let mut input = json!({
+        "company_id": f.c.id, "code": "AS2", "name": "AS2", "kind": "as2",
+        "run_as_user_id": admin_id(t).await,
+    });
+    for (key, value) in settings.as_object().unwrap() {
+        input[key] = value.clone();
+    }
+    let transport = run(t, "edi_transport.create", input).await;
+    assert_eq!(
+        transport["has_secret"], true,
+        "a key of ours was made: {transport}"
+    );
+    let (status, body) = t
+        .patch(
+            &t.admin,
+            &format!("/api/entities/edi_partner/{partner}"),
+            json!({ "transport_id": transport["id"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    transport["id"].as_str().unwrap().to_owned()
+}
+
+async fn our_certificate(t: &TestApp, transport: &str) -> String {
+    let listed = run(t, "as2.certificate", json!({ "id": transport })).await;
+    assert_eq!(listed["certificates"][0]["current"], true, "{listed}");
+    listed["certificates"][0]["certificate"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Wait for a query to give `true`, at most ten seconds.
+async fn eventually(t: &TestApp, sql: &str) -> bool {
+    for _ in 0..100 {
+        if sqlx::query_scalar::<_, bool>(sql)
+            .fetch_one(&t.pool)
+            .await
+            .unwrap()
+        {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn as2_two_servers_trade_both_ways_with_sync_and_async_receipts() {
+    allow_private();
+    let a = TestApp::start().await;
+    let b = TestApp::start().await;
+    let fa = setup(&a).await;
+    let fb = setup(&b).await;
+    // B is the buyer: its partner is the seller A.
+    sqlx::query("UPDATE edi_partner SET our_id = 'NORTHFIELDMERC', their_id = 'CEDARHOLLOW'")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    let (port_a, port_b) = (serve(&a).await, serve(&b).await);
+    let (_, placeholder) = partner_key("PLACEHOLDER");
+    // B sends with a synchronous receipt, compressed; A with an
+    // asynchronous one.
+    let tb = as2_transport(
+        &b,
+        &fb,
+        &fb.partner,
+        json!({ "as2_url": format!("http://127.0.0.1:{port_a}/edi/as2"),
+                "our_as2_id": "NORTHFIELD AS2", "their_as2_id": "CEDARHOLLOW-AS2",
+                "their_certificate": placeholder, "compress": true }),
+    )
+    .await;
+    let ta = as2_transport(
+        &a,
+        &fa,
+        &fa.partner,
+        json!({ "as2_url": format!("http://127.0.0.1:{port_b}/edi/as2"),
+                "our_as2_id": "CEDARHOLLOW-AS2", "their_as2_id": "NORTHFIELD AS2",
+                "their_certificate": our_certificate(&b, &tb).await,
+                "mdn": "async", "mdn_url": format!("http://127.0.0.1:{port_a}/edi/as2"),
+                "encrypt_algorithm": "aes128-cbc", "sign_algorithm": "sha512" }),
+    )
+    .await;
+    let updated = run(
+        &b,
+        "edi_transport.update",
+        json!({ "id": tb, "their_certificate": our_certificate(&a, &ta).await }),
+    )
+    .await;
+    assert_eq!(updated["certified"], false);
+    assert_eq!(
+        updated["sign_algorithm"], "sha256",
+        "the defaults: {updated}"
+    );
+    assert_eq!(updated["encrypt_algorithm"], "aes256-cbc");
+    let tested = run(&b, "edi_transport.test", json!({ "id": tb })).await;
+    assert_eq!(tested["ok"], true, "{tested}");
+
+    // B's order, ready for its partner.
+    let order = PO850.as_bytes();
+    sqlx::query(
+        "INSERT INTO edi_interchange (id, company_id, partner_id, direction, syntax, control,
+             sha256, size, payload, state)
+         VALUES (gen_random_uuid(), $1::uuid, $2::uuid, 'out', 'x12', '000000417',
+                 encode(sha256($3), 'hex'), octet_length($3), $3, 'ready')",
+    )
+    .bind(&fb.c.id)
+    .bind(&fb.partner)
+    .bind(order)
+    .execute(&b.pool)
+    .await
+    .unwrap();
+    let sent = send(&b, &tb).await;
+    assert_eq!(sent["sent"][0]["outcome"], "sent", "{sent}");
+    let (state, mic, transport): (String, String, String) = sqlx::query_as(
+        "SELECT m.mdn_state, m.mic, i.transport FROM edi_as2_message m
+         JOIN edi_interchange i ON i.id = m.interchange_id
+         WHERE m.direction = 'out' AND i.state = 'sent'",
+    )
+    .fetch_one(&b.pool)
+    .await
+    .unwrap();
+    assert_eq!((state.as_str(), transport.as_str()), ("received", "as2"));
+    assert!(mic.ends_with(", sha-256"), "{mic}");
+
+    // A has the order, read and proposed, and gave its receipt.
+    let (state, transport, ours): (String, String, String) = sqlx::query_as(
+        "SELECT i.state, i.transport, m.mic FROM edi_interchange i
+         JOIN edi_as2_message m ON m.interchange_id = i.id
+         WHERE i.direction = 'in' AND i.control = '000000417' AND m.mdn_state = 'sent'",
+    )
+    .fetch_one(&a.pool)
+    .await
+    .unwrap();
+    assert_eq!((state.as_str(), transport.as_str()), ("read", "as2"));
+    assert_eq!(ours, mic, "both sides agree on what arrived");
+    assert_eq!(
+        a.count("SELECT count(*) FROM edi_message WHERE direction = 'in' AND state = 'proposed'")
+            .await,
+        1
+    );
+
+    // A's 997 goes back; its receipt comes later, by itself.
+    let sent = send(&a, &ta).await;
+    let files = sent["sent"].as_array().unwrap();
+    assert!(
+        !files.is_empty() && files.iter().all(|f| f["outcome"] == "sent"),
+        "{sent}"
+    );
+    assert!(
+        eventually(
+            &a,
+            "SELECT bool_and(mdn_state = 'received') AND count(*) > 0 FROM edi_as2_message
+             WHERE direction = 'out'"
+        )
+        .await,
+        "the asynchronous receipt arrived and matched"
+    );
+    let mic: String =
+        sqlx::query_scalar("SELECT mic FROM edi_as2_message WHERE direction = 'out' LIMIT 1")
+            .fetch_one(&a.pool)
+            .await
+            .unwrap();
+    assert!(mic.ends_with(", sha-512"), "{mic}");
+    assert!(
+        b.count(
+            "SELECT count(*) FROM edi_interchange WHERE direction = 'in' AND state = 'read'
+                 AND transport = 'as2'"
+        )
+        .await
+            >= 1
+    );
+    // The private keys are nowhere in the audit log or the outbox.
+    for t in [&a, &b] {
+        assert_eq!(
+            t.count("SELECT count(*) FROM audit_log WHERE input::text LIKE '%PRIVATE KEY%'")
+                .await
+                + t.count(
+                    "SELECT count(*) FROM outbox_event WHERE payload::text LIKE '%PRIVATE KEY%'"
+                )
+                .await,
+            0
+        );
+    }
+    a.stop().await;
+    b.stop().await;
+}
+
+/// POST an AS2 message to a server as a partner would.
+async fn post_as2(
+    port: u16,
+    from: &str,
+    to: &str,
+    message_id: &str,
+    packed: &message::Packed,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut request = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/edi/as2"))
+        .header("AS2-From", from)
+        .header("AS2-To", to)
+        .header("AS2-Version", "1.2")
+        .header("Message-ID", message_id)
+        .header("Disposition-Notification-To", "edi@example.com")
+        .header(
+            "Disposition-Notification-Options",
+            "signed-receipt-protocol=optional, pkcs7-signature; signed-receipt-micalg=optional, sha-256",
+        );
+    for (name, value) in &packed.outer.headers {
+        request = request.header(*name, value);
+    }
+    let response = request
+        .body(packed.outer.body.clone())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(n, v)| (n.to_string(), v.to_str().unwrap_or("").to_owned()))
+        .collect();
+    (status, headers, response.bytes().await.unwrap().to_vec())
+}
+
+fn packed(
+    payload: &[u8],
+    sign: Option<&OwnKey>,
+    encrypt_for: &str,
+    compress: bool,
+) -> message::Packed {
+    let certificate = erpcraft_edi::as2::cms::certificate_from_pem(encrypt_for).unwrap();
+    message::pack(&message::Packing {
+        payload,
+        payload_type: "application/edi-x12",
+        filename: Some("po.x12"),
+        compress,
+        sign: sign.map(|k| (k, Digest::Sha256)),
+        encrypt: Some((&certificate, Cipher::Aes256)),
+    })
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn as2_a_message_is_taken_only_as_its_partner_and_only_once() {
+    allow_private();
+    let t = TestApp::start().await;
+    let f = setup(&t).await;
+    let port = serve(&t).await;
+    let (nm, nm_certificate) = partner_key("NM");
+    let (bx, bx_certificate) = partner_key("BX");
+    let (stranger, _) = partner_key("STRANGER");
+    let transport = as2_transport(
+        &t,
+        &f,
+        &f.partner,
+        json!({ "as2_url": "http://127.0.0.1:9/edi/as2", "our_as2_id": "CH",
+                "their_as2_id": "NM", "their_certificate": nm_certificate }),
+    )
+    .await;
+    let baxter = second_partner(&t, &f).await;
+    let bx_transport = as2_transport(
+        &t,
+        &f,
+        &baxter,
+        json!({ "code": "AS2BX", "as2_url": "http://127.0.0.1:9/edi/as2",
+                "our_as2_id": "CH", "their_as2_id": "BX", "their_certificate": bx_certificate }),
+    )
+    .await;
+    let ours = erpcraft_edi::as2::cms::certificate_from_pem(&our_certificate(&t, &transport).await)
+        .unwrap();
+    let ours_pem = our_certificate(&t, &transport).await;
+    let read = |headers: &[(String, String)], body: &[u8]| {
+        mdn::read(headers, body, std::slice::from_ref(&ours), true, false).unwrap()
+    };
+    let stored = || t.count("SELECT count(*) FROM edi_interchange WHERE direction = 'in'");
+
+    // The partner's order, signed and encrypted: taken, with a signed
+    // receipt whose MIC is the one the partner expects.
+    let good = packed(PO850.as_bytes(), Some(&nm), &ours_pem, true);
+    let (status, headers, body) = post_as2(port, "NM", "CH", "<po-1@nm.example>", &good).await;
+    assert_eq!(status, 200);
+    let receipt = read(&headers, &body);
+    assert_eq!(receipt.receipt.failure, None, "{receipt:?}");
+    assert_eq!(receipt.receipt.mic.as_ref(), Some(&good.mic));
+    assert_eq!(receipt.receipt.original_message_id, "<po-1@nm.example>");
+    assert_eq!(mdn_header(&headers, "as2-from"), Some("CH"));
+    assert_eq!(stored().await, 1);
+
+    // The same Message-ID again: the same receipt, nothing stored twice.
+    let (status, headers, again) = post_as2(port, "NM", "CH", "<po-1@nm.example>", &good).await;
+    assert_eq!(status, 200);
+    assert_eq!(again, body, "the receipt it got the first time");
+    assert_eq!(read(&headers, &again).receipt.failure, None);
+    assert_eq!(stored().await, 1);
+
+    // Signed by someone else's key: refused, nothing stored.
+    let forged = packed(
+        renumbered(PO850, 418).as_bytes(),
+        Some(&stranger),
+        &ours_pem,
+        false,
+    );
+    let (_, headers, body) = post_as2(port, "NM", "CH", "<po-2@nm.example>", &forged).await;
+    assert_eq!(
+        read(&headers, &body).receipt.failure,
+        Some(erpcraft_edi::as2::Failure::Authentication)
+    );
+    // Baxter's key under Northfield's name: the same.
+    let posing = packed(
+        renumbered(PO850, 419).as_bytes(),
+        Some(&bx),
+        &ours_pem,
+        false,
+    );
+    let (_, headers, body) = post_as2(port, "NM", "CH", "<po-3@nm.example>", &posing).await;
+    assert_eq!(
+        read(&headers, &body).receipt.failure,
+        Some(erpcraft_edi::as2::Failure::Authentication)
+    );
+    // Not signed, where the transport signs: insufficient security.
+    let unsigned = packed(renumbered(PO850, 420).as_bytes(), None, &ours_pem, false);
+    let (_, headers, body) = post_as2(port, "NM", "CH", "<po-4@nm.example>", &unsigned).await;
+    assert_eq!(
+        read(&headers, &body).receipt.failure,
+        Some(erpcraft_edi::as2::Failure::InsufficientSecurity)
+    );
+    // Baxter, correctly signed as itself, carrying Northfield's order: the
+    // interchange is from a partner of another transport. Refused.
+    let bx_ours = our_certificate(&t, &bx_transport).await;
+    let carried = packed(
+        renumbered(PO850, 421).as_bytes(),
+        Some(&bx),
+        &bx_ours,
+        false,
+    );
+    let (_, headers, body) = post_as2(port, "BX", "CH", "<po-5@bx.example>", &carried).await;
+    let bx_ours = erpcraft_edi::as2::cms::certificate_from_pem(&bx_ours).unwrap();
+    let refused = mdn::read(&headers, &body, &[bx_ours], true, false).unwrap();
+    assert_eq!(
+        refused.receipt.failure,
+        Some(erpcraft_edi::as2::Failure::Unexpected),
+        "{refused:?}"
+    );
+    assert!(
+        refused.receipt.text.contains("does not use transport AS2"),
+        "{refused:?}"
+    );
+    // A compressed bomb: refused.
+    let zeros = vec![b'0'; 6 * 1024 * 1024];
+    let bomb = packed(&zeros, Some(&nm), &ours_pem, true);
+    let (_, headers, body) = post_as2(port, "NM", "CH", "<po-6@nm.example>", &bomb).await;
+    assert_eq!(
+        read(&headers, &body).receipt.failure,
+        Some(erpcraft_edi::as2::Failure::Decompression)
+    );
+    assert_eq!(stored().await, 1, "none of these stored anything");
+    assert_eq!(
+        t.count(
+            "SELECT count(*) FROM edi_as2_message WHERE direction = 'in' AND mdn_state = 'failed'"
+        )
+        .await,
+        5
+    );
+    // Identifiers nobody has, and a body over 8 MiB, never get that far.
+    let (status, _, _) = post_as2(port, "NOBODY", "CH", "<x@y>", &good).await;
+    assert_eq!(status, 403);
+    let huge = message::Packed {
+        outer: message::Layer {
+            headers: vec![("Content-Type", "application/edi-x12".into())],
+            body: vec![b'x'; 9 * 1024 * 1024],
+        },
+        mic: good.mic.clone(),
+    };
+    let (status, _, _) = post_as2(port, "NM", "CH", "<big@nm.example>", &huge).await;
+    assert_eq!(status, 413);
+
+    // A new certificate of ours: the old one still decrypts until retired.
+    let rotated = run(&t, "as2.rotate", json!({ "id": transport })).await;
+    assert_eq!(rotated["certificates"].as_array().unwrap().len(), 2);
+    let late = packed(
+        renumbered(PO850, 422).as_bytes(),
+        Some(&nm),
+        &ours_pem,
+        false,
+    );
+    let (_, headers, body) = post_as2(port, "NM", "CH", "<po-7@nm.example>", &late).await;
+    let new_cert = erpcraft_edi::as2::cms::certificate_from_pem(
+        rotated["certificates"][0]["certificate"].as_str().unwrap(),
+    )
+    .unwrap();
+    let receipt = mdn::read(&headers, &body, &[new_cert], true, false).unwrap();
+    assert_eq!(receipt.receipt.failure, None, "{receipt:?}");
+    run(
+        &t,
+        "as2.rotate",
+        json!({ "id": transport, "retire_older": true }),
+    )
+    .await;
+    let (_, headers, body) = post_as2(port, "NM", "CH", "<po-8@nm.example>", &late).await;
+    let listed = run(&t, "as2.certificate", json!({ "id": transport })).await;
+    let newest = erpcraft_edi::as2::cms::certificate_from_pem(
+        listed["certificates"][0]["certificate"].as_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        mdn::read(&headers, &body, &[newest], true, false)
+            .unwrap()
+            .receipt
+            .failure,
+        Some(erpcraft_edi::as2::Failure::Decryption)
+    );
+    t.stop().await;
+}
+
+fn mdn_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// The interoperability run of README.md ("AS2 interoperability"), by
+/// hand: OpenAS2 and pyas2lib, each running as its own program, trade with
+/// this server both ways. Not run by default; the README says how to start
+/// the two and which variables this reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn as2_interoperability_with_openas2_and_pyas2lib() {
+    allow_private();
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let file = |name: &str| std::fs::read_to_string(var(name)).unwrap();
+    let t = TestApp::start().await;
+    let f = setup(&t).await;
+    let port: u16 = var("AS2_INTEROP_PORT").parse().unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let app = t.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let ours = format!("http://127.0.0.1:{port}/edi/as2");
+    let (our_cert, our_key) = (file("AS2_OUR_CERT"), file("AS2_OUR_KEY"));
+
+    // Northfield over OpenAS2, Baxter over pyas2lib.
+    let openas2 = as2_transport(
+        &t,
+        &f,
+        &f.partner,
+        json!({ "code": "OPENAS2", "as2_url": var("OPENAS2_URL"), "our_as2_id": "ERPCRAFT_OID",
+                "their_as2_id": var("OPENAS2_ID"), "their_certificate": file("OPENAS2_CERT"),
+                "compress": true }),
+    )
+    .await;
+    let baxter = second_partner(&t, &f).await;
+    let pyas2 = as2_transport(
+        &t,
+        &f,
+        &baxter,
+        json!({ "code": "PYAS2", "as2_url": format!("{}/as2", var("PYAS2_URL")),
+                "our_as2_id": "ERPCRAFT_PY", "their_as2_id": "PYAS2",
+                "their_certificate": file("PYAS2_CERT") }),
+    )
+    .await;
+    for transport in [&openas2, &pyas2] {
+        run(
+            &t,
+            "as2.rotate",
+            json!({ "id": transport, "certificate": our_cert, "private_key": our_key,
+                    "retire_older": true }),
+        )
+        .await;
+    }
+    let ready = |partner: &str, control: u32, body: String| {
+        let (company, partner) = (f.c.id.clone(), partner.to_owned());
+        let pool = t.pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO edi_interchange (id, company_id, partner_id, direction, syntax,
+                     control, sha256, size, payload, state)
+                 VALUES (gen_random_uuid(), $1::uuid, $2::uuid, 'out', 'x12', $3,
+                         encode(sha256($4), 'hex'), octet_length($4), $4, 'ready')",
+            )
+            .bind(company)
+            .bind(partner)
+            .bind(format!("{control:09}"))
+            .bind(body.into_bytes())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    let mut report = vec![];
+
+    // 1. We send to each, with a synchronous signed receipt.
+    ready(&f.partner, 901, renumbered(PO850, 901)).await;
+    ready(&baxter, 902, from_baxter(&renumbered(PO850, 902))).await;
+    for (name, transport) in [("OpenAS2", &openas2), ("pyas2lib", &pyas2)] {
+        let sent = send(&t, transport).await;
+        report.push(format!(
+            "erpcraft -> {name}, sync receipt: {}",
+            sent["sent"][0]
+        ));
+        assert_eq!(sent["sent"][0]["outcome"], "sent", "{name}: {sent}");
+    }
+    assert_eq!(
+        t.count("SELECT count(*) FROM edi_as2_message WHERE direction = 'out' AND mdn_state = 'received'")
+            .await,
+        2
+    );
+
+    // 2. Again, the receipt posted back to us later.
+    for (name, transport, control) in [("OpenAS2", &openas2, 903), ("pyas2lib", &pyas2, 904)] {
+        run(
+            &t,
+            "edi_transport.update",
+            json!({ "id": transport, "mdn": "async", "mdn_url": ours }),
+        )
+        .await;
+        let partner = if name == "OpenAS2" {
+            &f.partner
+        } else {
+            &baxter
+        };
+        let body = renumbered(PO850, control);
+        let body = if name == "OpenAS2" {
+            body
+        } else {
+            from_baxter(&body)
+        };
+        ready(partner, control, body).await;
+        let sent = send(&t, transport).await;
+        assert_eq!(sent["sent"][0]["outcome"], "sent", "{name}: {sent}");
+    }
+    assert!(
+        eventually(
+            &t,
+            "SELECT count(*) = 4 FROM edi_as2_message WHERE direction = 'out' AND mdn_state = 'received'"
+        )
+        .await,
+        "both asynchronous receipts arrived and matched"
+    );
+    report.push("erpcraft -> both, async receipts: received, MICs match".into());
+
+    // 3. They send to us: OpenAS2 from its outbox, pyas2lib on request,
+    // each signed, encrypted and compressed, with a sync receipt and then
+    // (pyas2lib) an async one.
+    std::fs::write(
+        format!("{}/po905.x12", var("OPENAS2_OUTBOX")),
+        renumbered(PO850, 905),
+    )
+    .unwrap();
+    let get = |url: String| async move {
+        let body = reqwest::get(url).await.unwrap().bytes().await.unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()
+    };
+    let encode = |s: &str| s.replace(':', "%3A").replace('/', "%2F");
+    let py = var("PYAS2_URL");
+    let sync = get(format!("{py}/send?to={}", encode(&ours))).await;
+    report.push(format!(
+        "pyas2lib -> erpcraft, its reading of our sync receipt: {sync}"
+    ));
+    assert_eq!(sync["status"], "processed", "{sync}");
+    let asynchronous = get(format!(
+        "{py}/send?to={}&async={}",
+        encode(&ours),
+        encode(&format!("{py}/mdn"))
+    ))
+    .await;
+    assert_eq!(asynchronous["http"], 200, "{asynchronous}");
+    assert!(
+        eventually(
+            &t,
+            "SELECT count(*) = 3 FROM edi_as2_message WHERE direction = 'in' AND mdn_state = 'sent'"
+        )
+        .await,
+        "OpenAS2's message and pyas2lib's two were taken and answered"
+    );
+    for _ in 0..50 {
+        let status = get(format!("{py}/status")).await;
+        if status["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["async"] == true)
+        {
+            report.push(format!(
+                "pyas2lib's receipts of ours: {}",
+                status["receipts"]
+            ));
+            report.push(format!("pyas2lib received: {}", status["received"]));
+            let all_processed = status["receipts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["status"] == "processed");
+            assert!(all_processed, "{status}");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let stored: Vec<(String, String)> = sqlx::query_as(
+        "SELECT control, state FROM edi_interchange WHERE direction = 'in' AND transport = 'as2'
+         ORDER BY control",
+    )
+    .fetch_all(&t.pool)
+    .await
+    .unwrap();
+    report.push(format!("stored from them: {stored:?}"));
+    assert_eq!(stored.len(), 3, "{stored:?}");
+    for line in &report {
+        println!("{line}");
+    }
+    t.stop().await;
+}

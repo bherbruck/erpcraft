@@ -64,11 +64,22 @@ pub struct Transport {
     pub poll_minutes: i32,
     pub run_as_user_id: Option<Uuid>,
     pub active: bool,
+    pub as2_url: Option<String>,
+    pub our_as2_id: Option<String>,
+    pub their_as2_id: Option<String>,
+    pub their_certificate: Option<String>,
+    pub sign_algorithm: Option<String>,
+    pub encrypt_algorithm: Option<String>,
+    pub compress: bool,
+    pub mdn: String,
+    pub mdn_url: Option<String>,
+    pub allow_legacy: bool,
 }
 
 const COLUMNS: &str = "id, company_id, code, kind, host, port, username, host_key_sha256, \
     inbound_dir, outbound_dir, inbound_pattern, outbound_name, after_read, poll_minutes, \
-    run_as_user_id, active";
+    run_as_user_id, active, as2_url, our_as2_id, their_as2_id, their_certificate, \
+    sign_algorithm, encrypt_algorithm, compress, mdn, mdn_url, allow_legacy";
 
 pub async fn load(conn: &mut PgConnection, id: Uuid) -> Result<Transport> {
     sqlx::query_as(&format!(
@@ -80,7 +91,7 @@ pub async fn load(conn: &mut PgConnection, id: Uuid) -> Result<Transport> {
     .ok_or_else(|| Error::not_found("edi_transport"))
 }
 
-fn allow_private() -> bool {
+pub(crate) fn allow_private() -> bool {
     std::env::var(sftp::ALLOW_PRIVATE).is_ok_and(|v| v == "1")
 }
 
@@ -450,13 +461,14 @@ impl Command for SendPending {
             Vec<u8>,
             i32,
             chrono::DateTime<chrono::Utc>,
+            Option<String>,
         )> = sqlx::query_as(
-            "SELECT i.id, p.code, i.control, i.payload, i.attempts, i.created_at
+            "SELECT i.id, p.code, i.control, i.payload, i.attempts, i.created_at, i.syntax
                  FROM edi_interchange i JOIN edi_partner p ON p.id = i.partner_id
                  WHERE i.direction = 'out' AND i.state = 'ready' AND p.transport_id = $1
                    AND (i.next_attempt_at IS NULL OR i.next_attempt_at <= now())
                  ORDER BY i.created_at, i.id LIMIT 50
-                 FOR UPDATE OF i SKIP LOCKED",
+                 FOR NO KEY UPDATE OF i SKIP LOCKED",
         )
         .bind(transport.id)
         .fetch_all(&mut *ctx.conn)
@@ -466,39 +478,93 @@ impl Command for SendPending {
             sent: vec![],
             error: None,
         };
+        let mut sent_ref: Option<String> = None;
         if due.is_empty() {
             ctx.no_change();
             return Ok(sent);
         }
-        let endpoint = endpoint(&mut *ctx.conn, &transport).await?;
-        let mailbox = Mailbox::connect(&endpoint).await;
-        if let Err(error) = &mailbox {
-            sent.error = Some(error.to_string());
-        }
-        for (id, partner, control, payload, attempts, created_at) in due {
+        let mailbox = if transport.kind == "as2" {
+            None
+        } else {
+            let endpoint = endpoint(&mut *ctx.conn, &transport).await?;
+            let mailbox = Mailbox::connect(&endpoint).await;
+            if let Err(error) = &mailbox {
+                sent.error = Some(error.to_string());
+            }
+            Some(mailbox)
+        };
+        for (id, partner, control, payload, attempts, created_at, syntax) in due {
             ctx.touch("edi_interchange", id);
             let name = file_name(&transport.outbound_name, &partner, control.as_deref(), id);
             let written = match &mailbox {
-                Ok(mailbox) => {
+                Some(Ok(mailbox)) => {
                     mailbox
                         .write(&transport.outbound_dir, &name, &payload)
                         .await
                 }
-                Err(error) => Err(Error::validation(error.to_string())),
+                Some(Err(error)) => Err(Error::validation(error.to_string())),
+                None => {
+                    match crate::as2::client::send(
+                        ctx.kernel.pool(),
+                        &mut *ctx.conn,
+                        &transport,
+                        id,
+                        &name,
+                        &payload,
+                        syntax.as_deref(),
+                    )
+                    .await?
+                    {
+                        Ok(crate::as2::client::Outcome::Delivered { message_id })
+                        | Ok(crate::as2::client::Outcome::Accepted { message_id }) => {
+                            sent_ref = Some(message_id);
+                            Ok(())
+                        }
+                        Ok(crate::as2::client::Outcome::Refused { message_id, why }) => {
+                            // The partner's receipt is final: not tried again.
+                            refused(
+                                ctx,
+                                &transport,
+                                id,
+                                &partner,
+                                attempts + 1,
+                                &message_id,
+                                &why,
+                            )
+                            .await?;
+                            sent.sent.push(SentFile {
+                                interchange_id: id,
+                                name,
+                                outcome: "failed".into(),
+                                attempts: attempts + 1,
+                                next_attempt_at: None,
+                                error: Some(why),
+                            });
+                            continue;
+                        }
+                        Err(crate::as2::client::Retry(why)) => Err(Error::validation(why)),
+                    }
+                }
             };
+            let reference = sent_ref.take().unwrap_or_else(|| name.clone());
             let attempts = attempts + 1;
             let file = match written {
                 Ok(()) => {
                     sqlx::query(
-                        "UPDATE edi_interchange SET transport = 'sftp', transport_id = $2,
+                        "UPDATE edi_interchange SET transport = $5, transport_id = $2,
                              transport_ref = $3, attempts = $4, last_error = NULL,
                              next_attempt_at = NULL
                          WHERE id = $1",
                     )
                     .bind(id)
                     .bind(transport.id)
-                    .bind(&name)
+                    .bind(&reference)
                     .bind(attempts)
+                    .bind(if transport.kind == "as2" {
+                        "as2"
+                    } else {
+                        "sftp"
+                    })
                     .execute(&mut *ctx.conn)
                     .await?;
                     crate::commands::mark_sent(&mut *ctx.conn, id).await?;
@@ -558,6 +624,38 @@ impl Command for SendPending {
     }
 }
 
+/// An interchange whose AS2 receipt says the partner did not take it:
+/// failed, with the event `edi.send_failed`, and not tried again.
+async fn refused(
+    ctx: &mut Ctx<'_>,
+    transport: &Transport,
+    id: Uuid,
+    partner: &str,
+    attempts: i32,
+    message_id: &str,
+    why: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE edi_interchange SET transport = 'as2', transport_id = $2, transport_ref = $3,
+             attempts = $4, last_error = $5, next_attempt_at = NULL, state = 'failed',
+             error = $5
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(transport.id)
+    .bind(message_id)
+    .bind(attempts)
+    .bind(why)
+    .execute(&mut *ctx.conn)
+    .await?;
+    ctx.publish(
+        "edi.send_failed",
+        json!({ "interchange_id": id, "transport_id": transport.id, "partner": partner,
+                "attempts": attempts, "error": why }),
+    )
+    .await
+}
+
 // ------------------------------------------------------------------- test
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -581,9 +679,11 @@ impl Command for Test {
     fn spec(&self) -> CommandSpec {
         CommandSpec::query(
             "edi_transport.test",
-            "Try a transport: connect to its host (refused if the host key is not the one \
-             pinned, saying which it showed), sign in, and list its inbound and outbound \
-             directories. Changes nothing, reads no file, and says why it failed.",
+            "Try a transport: for SFTP, connect to its host (refused if the host key is not \
+             the one pinned, saying which it showed), sign in, and list its inbound and \
+             outbound directories; for AS2, check that its URL leads to a public address, that \
+             we have a key, and that the partner's certificate is valid. Changes nothing, \
+             reads no file, and says why it failed.",
         )
         .permission(MANAGE)
         .label("Test")
@@ -600,6 +700,13 @@ impl Command for Test {
             outbound_files: None,
             error: None,
         };
+        if transport.kind == "as2" {
+            match crate::as2::keys::check(&mut *ctx.conn, &transport).await {
+                Ok(()) => tested.ok = true,
+                Err(error) => tested.error = Some(error.to_string()),
+            }
+            return Ok(tested);
+        }
         let tried = async {
             let endpoint = endpoint(&mut *ctx.conn, &transport).await?;
             let mailbox = Mailbox::connect(&endpoint).await?;
@@ -639,7 +746,7 @@ pub struct TransportInput {
     pub code: Option<String>,
     /// What people call it, such as the VAN's name.
     pub name: Option<String>,
-    /// `sftp` or `manual`.
+    /// `sftp`, `as2` or `manual`.
     pub kind: Option<String>,
     /// The SFTP server's name or address; it must be public.
     pub host: Option<String>,
@@ -676,6 +783,30 @@ pub struct TransportInput {
     pub secret: Option<String>,
     /// How the account signs in: `password` (the default) or `key`.
     pub auth_method: Option<String>,
+    /// AS2: the partner's URL we POST to; https, a public address.
+    pub as2_url: Option<String>,
+    /// AS2: our identifier, `AS2-From` of what we send.
+    pub our_as2_id: Option<String>,
+    /// AS2: the partner's identifier, `AS2-From` of what it sends.
+    pub their_as2_id: Option<String>,
+    /// AS2: the partner's certificate, PEM; several while it rolls one
+    /// over. Pinned: what it sends must be signed by one of them.
+    pub their_certificate: Option<String>,
+    /// AS2: `sha256` (the default), `sha384`, `sha512`, `sha1` (only with
+    /// allow_legacy), or `none`: we do not sign, and the partner need not.
+    pub sign_algorithm: Option<String>,
+    /// AS2: `aes256-cbc` (the default), `aes192-cbc`, `aes128-cbc`, or
+    /// `none`: we do not encrypt, and the partner need not.
+    pub encrypt_algorithm: Option<String>,
+    /// AS2: compress what we send.
+    pub compress: Option<bool>,
+    /// AS2: how the partner's receipt comes back: `sync` (the default),
+    /// `async` (posted to mdn_url) or `none`.
+    pub mdn: Option<String>,
+    /// AS2: our public URL of `POST /edi/as2`, for asynchronous receipts.
+    pub mdn_url: Option<String>,
+    /// AS2: accept SHA-1 from the partner.
+    pub allow_legacy: Option<bool>,
 }
 
 pub struct Save {
@@ -695,7 +826,11 @@ impl Command for Save {
                 "Create a transport: an SFTP mailbox (host, port, username, the host key's \
                  SHA-256 fingerprint, the directories, which inbound files are ours, the name \
                  files are sent under, what becomes of a file read, how often it is polled and \
-                 as whom), with its password or private key. The host must be a public address."
+                 as whom), with its password or private key; or an AS2 connection (kind as2: \
+                 the partner's URL, our and its AS2 identifiers, its certificate in PEM, how we \
+                 sign, encrypt and compress, how its receipt comes back, as whom what it sends \
+                 is received), for which a key and certificate of ours are made (as2.certificate \
+                 gives it to hand to the partner). The host must be a public address."
             } else {
                 "Change a transport. Changing the host or the username clears its secret unless \
                  a new one is given, so it is never sent to another place."
@@ -715,6 +850,18 @@ impl Command for Save {
     async fn run(&self, ctx: &mut Ctx<'_>, input: TransportInput) -> Result<Value> {
         ctx.actor.require_global(MANAGE)?;
         let creating = self.name.ends_with("create");
+        let as2_given = crate::as2::settings::Given {
+            as2_url: input.as2_url.clone(),
+            our_as2_id: input.our_as2_id.clone(),
+            their_as2_id: input.their_as2_id.clone(),
+            their_certificate: input.their_certificate.clone(),
+            sign_algorithm: input.sign_algorithm.clone(),
+            encrypt_algorithm: input.encrypt_algorithm.clone(),
+            compress: input.compress,
+            mdn: input.mdn.clone(),
+            mdn_url: input.mdn_url.clone(),
+            allow_legacy: input.allow_legacy,
+        };
         let id = match (creating, input.id) {
             (true, None) => new_id(),
             (false, Some(id)) => id,
@@ -756,13 +903,17 @@ impl Command for Save {
         let moved = before
             .as_ref()
             .is_some_and(|t| t.host != host || t.username != username || t.port != port);
+        let as2 = crate::as2::settings::merge(&kind, as2_given, before.as_ref()).await?;
         sqlx::query(
             "INSERT INTO edi_transport (id, company_id, code, name, kind, host, port, username,
                  host_key_sha256, inbound_dir, outbound_dir, inbound_pattern, outbound_name,
-                 after_read, poll_minutes, run_as_user_id, active)
+                 after_read, poll_minutes, run_as_user_id, active, as2_url, our_as2_id,
+                 their_as2_id, their_certificate, sign_algorithm, encrypt_algorithm, compress,
+                 mdn, mdn_url, allow_legacy)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, '.'), COALESCE($11, '.'),
                      COALESCE($12, '*'), COALESCE($13, '{partner}_{control}.edi'),
-                     COALESCE($14, 'delete'), COALESCE($15, 15), $16, COALESCE($17, true))
+                     COALESCE($14, 'delete'), COALESCE($15, 15), $16, COALESCE($17, true),
+                     $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
              ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code, name = EXCLUDED.name,
                  kind = EXCLUDED.kind, host = EXCLUDED.host, port = EXCLUDED.port,
                  username = EXCLUDED.username, host_key_sha256 = EXCLUDED.host_key_sha256,
@@ -770,7 +921,13 @@ impl Command for Save {
                  inbound_pattern = EXCLUDED.inbound_pattern,
                  outbound_name = EXCLUDED.outbound_name, after_read = EXCLUDED.after_read,
                  poll_minutes = EXCLUDED.poll_minutes, run_as_user_id = EXCLUDED.run_as_user_id,
-                 active = EXCLUDED.active",
+                 active = EXCLUDED.active, as2_url = EXCLUDED.as2_url,
+                 our_as2_id = EXCLUDED.our_as2_id, their_as2_id = EXCLUDED.their_as2_id,
+                 their_certificate = EXCLUDED.their_certificate,
+                 sign_algorithm = EXCLUDED.sign_algorithm,
+                 encrypt_algorithm = EXCLUDED.encrypt_algorithm, compress = EXCLUDED.compress,
+                 mdn = EXCLUDED.mdn, mdn_url = EXCLUDED.mdn_url,
+                 allow_legacy = EXCLUDED.allow_legacy",
         )
         .bind(id)
         .bind(company_id)
@@ -821,10 +978,24 @@ impl Command for Save {
                 .or(b.as_ref().and_then(|t| t.run_as_user_id)),
         )
         .bind(input.active.or(b.as_ref().map(|t| t.active)))
+        .bind(&as2.as2_url)
+        .bind(&as2.our_as2_id)
+        .bind(&as2.their_as2_id)
+        .bind(&as2.their_certificate)
+        .bind(&as2.sign_algorithm)
+        .bind(&as2.encrypt_algorithm)
+        .bind(as2.compress)
+        .bind(&as2.mdn)
+        .bind(&as2.mdn_url)
+        .bind(as2.allow_legacy)
         .execute(&mut *ctx.conn)
         .await
         .map_err(|e| constraint(e.into()))?;
         ctx.touch("edi_transport", id);
+        if kind == "as2" {
+            // A transport of ours needs a key of ours: made with it.
+            crate::as2::keys::ensure(&mut *ctx.conn, id, as2.our_as2_id.as_deref()).await?;
+        }
         match input.secret {
             Some(secret) => {
                 let kind = match input.auth_method.as_deref() {
@@ -851,7 +1022,9 @@ impl Command for Save {
 async fn view(conn: &mut PgConnection, id: Uuid) -> Result<Value> {
     let row: Value = sqlx::query_scalar(
         "SELECT to_jsonb(t) || jsonb_build_object('has_secret',
-                 EXISTS (SELECT 1 FROM edi_transport_secret s WHERE s.transport_id = t.id))
+                 EXISTS (SELECT 1 FROM edi_transport_secret s WHERE s.transport_id = t.id)
+                 OR EXISTS (SELECT 1 FROM edi_as2_key k
+                            WHERE k.transport_id = t.id AND k.retired_at IS NULL))
          FROM edi_transport t WHERE t.id = $1",
     )
     .bind(id)
@@ -881,6 +1054,17 @@ fn constraint(error: Error) -> Error {
         ),
         ("after_read", "after_read", "is delete, rename or leave"),
         ("poll_minutes", "poll_minutes", "is 1 to 1440"),
+        (
+            "edi_transport_as2_check",
+            "as2_url",
+            "an as2 transport needs as2_url, our_as2_id, their_as2_id and their_certificate, \
+             and mdn_url for asynchronous receipts",
+        ),
+        (
+            "edi_transport_as2_ids",
+            "their_as2_id",
+            "another transport already has these two AS2 identifiers",
+        ),
         (
             "edi_transport_check",
             "host",
@@ -1021,7 +1205,8 @@ impl Command for Delete {
         load(&mut *ctx.conn, input.id).await?;
         let used: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM edi_partner WHERE transport_id = $1)
-                 OR EXISTS (SELECT 1 FROM edi_interchange WHERE transport_id = $1)",
+                 OR EXISTS (SELECT 1 FROM edi_interchange WHERE transport_id = $1)
+                 OR EXISTS (SELECT 1 FROM edi_as2_message WHERE transport_id = $1)",
         )
         .bind(input.id)
         .fetch_one(&mut *ctx.conn)
@@ -1053,8 +1238,13 @@ pub struct SendJob;
 async fn running(kernel: &Kernel, due_by_poll: bool) -> Result<Vec<(Uuid, Uuid)>> {
     Ok(sqlx::query_as(&format!(
         "SELECT id, run_as_user_id FROM edi_transport
-         WHERE kind = 'sftp' AND active AND run_as_user_id IS NOT NULL {}
+         WHERE kind = {} AND active AND run_as_user_id IS NOT NULL {}
          ORDER BY id",
+        if due_by_poll {
+            "'sftp'"
+        } else {
+            "ANY (ARRAY['sftp', 'as2'])"
+        },
         if due_by_poll {
             "AND (last_polled_at IS NULL
                   OR last_polled_at <= now() - make_interval(mins => poll_minutes))"

@@ -70,6 +70,8 @@ aws-lc-rs.workspace = true
 base64.workspace = true
 # The e-invoicing tests write compressed PDF streams by hand.
 flate2.workspace = true
+# The AS2 tests post to servers they run.
+reqwest.workspace = true
 jsonwebtoken.workspace = true
 sha2.workspace = true
 url.workspace = true

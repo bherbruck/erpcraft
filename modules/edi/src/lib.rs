@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use erpcraft_kernel::{DynCommand, EntityMeta, Migration, Module, PolicyPoint, command};
 
+pub mod as2;
 pub mod edifact;
 pub mod explain;
 pub mod gs1;
@@ -141,6 +142,11 @@ impl Module for EdiModule {
                 name: "transport",
                 sql: include_str!("../migrations/0009_transport.sql"),
             },
+            Migration {
+                version: 10,
+                name: "as2",
+                sql: include_str!("../migrations/0010_as2.sql"),
+            },
         ]
     }
 
@@ -194,6 +200,8 @@ impl Module for EdiModule {
             }),
             command(transport::SetSecret),
             command(transport::Delete),
+            command(as2::keys::CertificateOf),
+            command(as2::keys::Rotate),
         ]
     }
 
