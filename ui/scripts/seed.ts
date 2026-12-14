@@ -636,12 +636,14 @@ log("party data of the company, the customer and the vendor", "done");
 
 // ------------------------------------------------------------ mail
 
-// A mail server for the demo company, so documents offer "Send by email". The host does not exist:
-// a message sent from the demo is queued and then fails, which the Sent tab shows.
+// A mail server for the demo company, so documents offer "Send by email". example.com is reserved for
+// documentation (RFC 2606): it resolves to a public address, so the server accepts it without
+// allowing private hosts, and runs no mail server, so a message sent from the demo is queued and
+// then fails, which the Sent tab shows.
 if ((await session.run("smtp_settings.get", { company_id: company })) === null) {
   await session.run("smtp_settings.set", {
     company_id: company,
-    host: "smtp.example.test",
+    host: "example.com",
     security: "none",
     from_address: "accounts@ohio-widgets.example",
     from_name: "Ohio Widgets accounts",

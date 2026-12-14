@@ -756,7 +756,7 @@ if (bigId) {
 
 mkdirSync(OUT, { recursive: true });
 
-const browser = await launchBrowser(9333);
+const browser = await launchBrowser();
 async function undoAll(): Promise<void> {
   await browser.close();
   await removeDrafts();

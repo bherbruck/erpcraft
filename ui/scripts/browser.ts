@@ -62,7 +62,20 @@ export interface Browser {
   close(): Promise<void>;
 }
 
-export async function launchBrowser(port: number): Promise<Browser> {
+/**
+ * A port for Chrome's debugging protocol: `ERPCRAFT_E2E_CDP_PORT` if set, else one free now, so
+ * that two runs (two people, two agents) on one machine do not drive each other's browser.
+ */
+export function debuggingPort(): number {
+  const given = Number.parseInt(process.env.ERPCRAFT_E2E_CDP_PORT ?? "", 10);
+  if (given > 0) return given;
+  const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  const port = probe.port;
+  probe.stop(true);
+  return port;
+}
+
+export async function launchBrowser(port: number = debuggingPort()): Promise<Browser> {
   const profile = mkdtempSync(join(tmpdir(), "erpcraft-chrome-"));
   const chrome = Bun.spawn(
     [

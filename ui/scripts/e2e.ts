@@ -47,6 +47,9 @@ function num(text: string): string {
   return text.replace(".", DECIMAL);
 }
 const FAILURES = resolve(import.meta.dir, "../e2e-failures");
+// Set as the server is: the server then takes test and private mail hosts, so the checks that show
+// its refusal are skipped and the ones that save a mail server run.
+const MAIL_ALLOW_PRIVATE = process.env.ERPCRAFT_MAIL_ALLOW_PRIVATE === "1";
 
 const session: Session = await signIn();
 
@@ -92,7 +95,7 @@ function state(docType: string, name: string): string {
   );
 }
 await sweepLeftovers(session);
-const browser: Browser = await launchBrowser(9334);
+const browser: Browser = await launchBrowser();
 const stamp = Date.now().toString(36).toUpperCase();
 let passed = 0;
 let failed = 0;
@@ -1621,6 +1624,17 @@ async function userChecks(): Promise<void> {
   const user = asObject(asArray(users.items)[0] ?? {});
   if (typeof user.id !== "string")
     throw new Error("the restricted test user does not exist yet; run the field access group");
+  // The role granted below: made here when the database has none of that name.
+  const clerk = await first("role", { name: "Warehouse clerk" });
+  if (!clerk) {
+    const made = asObject(
+      await session.run("entity.create", {
+        entity: "role",
+        data: { name: "Warehouse clerk", permissions: ["warehouse:read", "stock_entry:read"] },
+      }),
+    );
+    cleanup.push(() => session.run("entity.delete", { entity: "role", id: asString(made.id) }).catch(() => null));
+  }
   await open(`/c/OHIO/e/user/${user.id}`);
   await browser.click("Edit user");
   check(
@@ -2426,6 +2440,19 @@ async function mailChecks(): Promise<void> {
     else await session.run("company_logo.remove", { company_id: companyId }).catch(() => null);
   });
 
+  // The email settings as they were, put back whatever this run saves.
+  const smtpBefore = await session.run("smtp_settings.get", { company_id: companyId });
+  cleanup.push(async () => {
+    if (smtpBefore && typeof smtpBefore === "object" && !Array.isArray(smtpBefore)) {
+      // The password is never read back; the demo's mail server has none.
+      const input: JsonObject = { company_id: companyId };
+      for (const name of ["host", "port", "security", "username", "from_address", "from_name", "bcc", "reply_to"]) {
+        const value = smtpBefore[name];
+        if (value !== undefined && value !== null) input[name] = value;
+      }
+      await session.run("smtp_settings.set", input).catch(() => null);
+    }
+  });
   await open(`/c/OHIO/e/company/${companyId}`);
   check("a company shows its logo and its email settings", (await textOf("main")).includes("Email settings"));
   await browser.setFile("#logo-file", resolve(import.meta.dir, "fixtures", "logo.png"));
@@ -2450,16 +2477,28 @@ async function mailChecks(): Promise<void> {
   await browser.settle();
   // The server sends only to a public mail server it can resolve (unless the installation allows
   // private ones, which this one does not): a test host is refused, by the field, and kept as typed.
-  const hostError = await textOf("#smtp-host-error");
-  check(
-    "a mail server the server refuses is named by the host field, and what was typed is kept",
-    hostError.length > 0 && (await value("#smtp-host")) === "smtp.example.test",
-    `${hostError} | ${(await textOf("main")).slice(0, 300)}`,
-  );
-  skip(
-    "Ctrl+S saves the email settings and returns to the company",
-    "needs a public SMTP host: the server refuses test and private hosts unless the installation allows them",
-  );
+  if (MAIL_ALLOW_PRIVATE) {
+    skip(
+      "a mail server the server refuses is named by the host field, and what was typed is kept",
+      "ERPCRAFT_MAIL_ALLOW_PRIVATE=1: the server takes test and private hosts, so there is no refusal to show",
+    );
+    check(
+      "Ctrl+S saves the email settings and returns to the company",
+      (await browser.location()).endsWith(`/e/company/${companyId}`),
+      await browser.location(),
+    );
+  } else {
+    const hostError = await textOf("#smtp-host-error");
+    check(
+      "a mail server the server refuses is named by the host field, and what was typed is kept",
+      hostError.length > 0 && (await value("#smtp-host")) === "smtp.example.test",
+      `${hostError} | ${(await textOf("main")).slice(0, 300)}`,
+    );
+    skip(
+      "Ctrl+S saves the email settings and returns to the company",
+      "needs a mail server the installation may reach: set ERPCRAFT_MAIL_ALLOW_PRIVATE=1 for the server and this run",
+    );
+  }
 
   // A posted invoice: its PDF, and the message it would go out with.
   const invoice = asObject(
@@ -2638,18 +2677,22 @@ undoOnSignal(undoAll);
 
 try {
   await browser.viewport(1440, 900);
-  // The first page a fresh browser asks the development server for makes it compile the whole
-  // app, which on a busy machine can take longer than a page may take to render: it is loaded
-  // first, given a few tries, so the first group judges the app and not the compiler.
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
+  // The first pages a fresh browser asks the development server for make it compile the whole
+  // app, and it may find dependencies to optimise on the way and reload the page; on a busy machine
+  // that takes longer than a page may take to render. So the sign-in page and a signed-in page are
+  // loaded first, until both render, and the first group judges the app and not the compiler.
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
     try {
       await browser.goto(`${APP}/sign-in`);
       // The language is the browser's choice, read as each page loads.
       await browser.evaluate(`localStorage.setItem("erpcraft.language", ${JSON.stringify(LANGUAGE)})`);
+      await browser.settle();
+      await open("/c/OHIO");
+      await browser.settle();
       break;
     } catch (cause) {
       console.log(
-        `warming up the development server (${attempt}/3): ${cause instanceof Error ? cause.message : String(cause)}`,
+        `warming up the development server (${attempt}/5): ${cause instanceof Error ? cause.message : String(cause)}`,
       );
     }
   }
