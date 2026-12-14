@@ -353,18 +353,21 @@ pub(crate) fn definition(kernel: &Kernel, meta: &CommandMeta, speaking: Speaking
                 } else {
                     ""
                 };
-                properties.insert(
-                    "preview".into(),
-                    json!({
-                        "type": "boolean",
-                        "title": "Preview",
-                        "description": format!(
-                            "true: return what the call would do, as {{\"preview\": true, \
-                             \"result\": ...}}, and save nothing.{what}"
-                        ),
-                    }),
-                );
-                properties.insert(
+                if meta.previewable {
+                    properties.insert(
+                        "preview".into(),
+                        json!({
+                            "type": "boolean",
+                            "title": "Preview",
+                            "description": format!(
+                                "true: return what the call would do, as {{\"preview\": true, \
+                                 \"result\": ...}}, and save nothing.{what}"
+                            ),
+                        }),
+                    );
+                }
+                if !meta.redact_output {
+                    properties.insert(
                     "idempotency_key".into(),
                     json!({
                         "type": "string",
@@ -374,6 +377,7 @@ pub(crate) fn definition(kernel: &Kernel, meta: &CommandMeta, speaking: Speaking
                                         second change.",
                     }),
                 );
+                }
             }
         }
     }
@@ -396,7 +400,7 @@ pub(crate) fn definition(kernel: &Kernel, meta: &CommandMeta, speaking: Speaking
         } else {
             meta.output_schema.clone()
         };
-        tool["outputSchema"] = slim(output_schema(&output, meta.read_only));
+        tool["outputSchema"] = slim(output_schema(&output, !meta.previewable));
     }
     tool
 }

@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 use crate::{SALES_ORDER, order_lines, policy, trim};
 
+const STOCK_READ: &str = "stock_entry:read";
+
 pub(crate) struct OrderCheck;
 
 #[async_trait]
@@ -22,6 +24,12 @@ impl BlockerCheck for OrderCheck {
         let elsewhere = ctx
             .policy(policy::RESERVED_ELSEWHERE, doc.company_id)
             .await?;
+        // Stock figures are the stock ledger's to tell: only with the right
+        // to read stock entries of the company, and none of their
+        // quantities withheld. Without it a blocker says what is wrong,
+        // not how much there is.
+        let stock =
+            ctx.actor.can(STOCK_READ, doc.company_id) && !ctx.actor.may_withhold(STOCK_READ, "qty");
         let mut blockers = Vec::new();
         // What earlier lines take of the same item and warehouse.
         let mut taking: BTreeMap<(Uuid, Uuid), Decimal> = BTreeMap::new();
@@ -55,12 +63,16 @@ impl BlockerCheck for OrderCheck {
             .fetch_one(&mut *ctx.conn)
             .await?;
             let n = line.line_no as usize;
-            let figures = json!({
+            let mut figures = json!({
                 "item_id": item_id, "item_code": item_code,
                 "warehouse_id": warehouse_id, "warehouse_code": warehouse_code,
-                "to_deliver": trim(remaining), "on_hand": trim(on_hand),
-                "reserved_for_others": trim(others), "free": trim(free),
+                "to_deliver": trim(remaining),
             });
+            if stock {
+                figures["on_hand"] = json!(trim(on_hand));
+                figures["reserved_for_others"] = json!(trim(others));
+                figures["free"] = json!(trim(free));
+            }
             if remaining > left.max(Decimal::ZERO) {
                 let short = remaining - left.max(Decimal::ZERO);
                 let facts = json!({
@@ -71,21 +83,30 @@ impl BlockerCheck for OrderCheck {
                 if negative.evaluate(facts)? == Decision::Allowed {
                     continue;
                 }
-                let mut figures = figures;
-                figures["short"] = json!(trim(short));
-                let mut blocker = Blocker::new(
-                    "stock_short",
+                let message = if stock {
+                    figures["short"] = json!(trim(short));
                     format!(
                         "line {n}: {} of item {item_code} to deliver from {warehouse_code}, {} on \
                          hand there: {} short",
                         trim(remaining),
                         trim(left.max(Decimal::ZERO)),
                         trim(short)
-                    ),
-                )
-                .line("lines", n)
-                .covers_refusal();
-                let stocked = stocked_elsewhere(ctx, doc.company_id, item_id, warehouse_id).await?;
+                    )
+                } else {
+                    format!(
+                        "line {n}: {} of item {item_code} to deliver from {warehouse_code}, more \
+                         than is on hand there",
+                        trim(remaining)
+                    )
+                };
+                let mut blocker = Blocker::new("stock_short", message)
+                    .line("lines", n)
+                    .covers_refusal();
+                let stocked = if stock {
+                    stocked_elsewhere(ctx, doc.company_id, item_id, warehouse_id).await?
+                } else {
+                    vec![]
+                };
                 if !stocked.is_empty() {
                     figures["elsewhere"] = json!(stocked);
                     blocker = blocker.resolve(
@@ -117,37 +138,42 @@ impl BlockerCheck for OrderCheck {
                 if elsewhere.evaluate(facts)? == Decision::Allowed {
                     continue;
                 }
-                let holders = holders(ctx, item_id, warehouse_id, doc.id).await?;
-                let mut figures = figures;
-                figures["held_by"] = json!(holders);
+                let message = if stock {
+                    figures["held_by"] = json!(holders(ctx, item_id, warehouse_id, doc.id).await?);
+                    format!(
+                        "line {n}: {} of item {item_code} is on hand in {warehouse_code}, but {} \
+                         of it is reserved for other orders; {} is free",
+                        trim(on_hand),
+                        trim(others),
+                        trim(free)
+                    )
+                } else {
+                    format!(
+                        "line {n}: the stock of item {item_code} in {warehouse_code} is reserved \
+                         for other orders"
+                    )
+                };
                 blockers.push(
-                    Blocker::new(
-                        "reserved_elsewhere",
-                        format!(
-                            "line {n}: {} of item {item_code} is on hand in {warehouse_code}, but {} \
-                             of it is reserved for other orders; {} is free",
-                            trim(on_hand),
-                            trim(others),
-                            trim(free)
-                        ),
-                    )
-                    .line("lines", n)
-                    .covers_refusal()
-                    .facts(figures)
-                    .resolve(
-                        Resolution::new("stock.reservations", "see which orders hold it")
-                            .input(json!({ "company_id": doc.company_id, "item_id": item_id,
+                    Blocker::new("reserved_elsewhere", message)
+                        .line("lines", n)
+                        .covers_refusal()
+                        .facts(figures)
+                        .resolve(
+                            Resolution::new("stock.reservations", "see which orders hold it")
+                                .input(json!({ "company_id": doc.company_id, "item_id": item_id,
                                            "warehouse_id": warehouse_id })),
-                    )
-                    .resolve(
-                        Resolution::new(
-                            "entity.create",
-                            "let deliveries take stock other orders reserved (a policy rule)",
                         )
-                        .input(json!({ "entity": "policy_rule", "data": {
+                        .resolve(
+                            Resolution::new(
+                                "entity.create",
+                                "let deliveries take stock other orders reserved (a policy rule)",
+                            )
+                            .input(
+                                json!({ "entity": "policy_rule", "data": {
                             "company_id": doc.company_id, "point": policy::RESERVED_ELSEWHERE,
-                            "effect": "allow" } })),
-                    ),
+                            "effect": "allow" } }),
+                            ),
+                        ),
                 );
             }
         }
@@ -179,6 +205,7 @@ async fn stocked_elsewhere(
 }
 
 /// The other documents holding the item in the warehouse, largest first.
+/// One the actor may not read is counted, not named.
 async fn holders(
     ctx: &mut Ctx<'_>,
     item_id: Uuid,
@@ -196,10 +223,16 @@ async fn holders(
     .bind(document_id)
     .fetch_all(&mut *ctx.conn)
     .await?;
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.1).collect();
+    let readable = erpcraft_kernel::document::readable(ctx, &ids).await?;
     Ok(rows
         .into_iter()
         .map(|(doc_type, id, number, qty)| {
-            json!({ "doc_type": doc_type, "id": id, "number": number, "qty": trim(qty) })
+            if readable.contains(&id) {
+                json!({ "doc_type": doc_type, "id": id, "number": number, "qty": trim(qty) })
+            } else {
+                json!({ "qty": trim(qty) })
+            }
         })
         .collect())
 }

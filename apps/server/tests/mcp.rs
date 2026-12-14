@@ -598,8 +598,16 @@ async fn tools_describe_themselves_from_their_commands() {
         } else {
             assert!(hints["destructiveHint"].is_boolean(), "{name}");
             assert!(hints["idempotentHint"].is_boolean(), "{name}");
-            assert_eq!(properties["preview"]["type"], "boolean", "{name}");
-            assert_eq!(properties["idempotency_key"]["type"], "string", "{name}");
+            // A tool whose output leaves the system, such as an export
+            // file, takes neither a preview nor an idempotency key.
+            let export = name.ends_with("_export") || name.starts_with("datev_export");
+            if export {
+                assert!(properties.get("preview").is_none(), "{name}");
+                assert!(properties.get("idempotency_key").is_none(), "{name}");
+            } else {
+                assert_eq!(properties["preview"]["type"], "boolean", "{name}");
+                assert_eq!(properties["idempotency_key"]["type"], "string", "{name}");
+            }
         }
     }
 

@@ -268,6 +268,8 @@ impl Command for ExportPostings {
              entries left out. In Windows-1252. Records the export in export_log.",
         )
         .permission("datev:export")
+        .no_preview()
+        .redact_output()
         .target(false)
     }
 
@@ -736,6 +738,8 @@ impl Command for ExportParties {
              Windows-1252. Records the export in export_log.",
         )
         .permission("datev:export")
+        .no_preview()
+        .redact_output()
         .target(false)
     }
 
@@ -860,6 +864,8 @@ impl Command for ExportAccounts {
              language. In Windows-1252. Records the export in export_log.",
         )
         .permission("datev:export")
+        .no_preview()
+        .redact_output()
         .target(false)
     }
 

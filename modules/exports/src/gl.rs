@@ -116,6 +116,8 @@ impl Command for Export {
              recorded in export_log). Closing entries only with include_closing.",
         )
         .permission("gl_entry:read")
+        .no_preview()
+        .redact_output()
         .target(false)
     }
 

@@ -943,7 +943,8 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
                 None => json!({ "command": request.command, "user_id": request.requested_by,
                         "approval_request_id": request.id, "approved_by": decided_by }),
                 Some(input) => json!({ "command": request.command, "user_id": request.requested_by,
-                        "input": input, "output": output,
+                        "input": input,
+                        "output": crate::command::outbox_output(&entry.meta, &output),
                         "approval_request_id": request.id, "approved_by": decided_by }),
             };
             sqlx::query("INSERT INTO outbox_event (id, topic, payload) VALUES ($1, $2, $3)")
@@ -957,7 +958,7 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
                  WHERE id = $1",
             )
             .bind(request.id)
-            .bind((!entry.meta.sensitive).then_some(&output))
+            .bind((!entry.meta.sensitive && !entry.meta.redact_output).then_some(&output))
             .execute(&mut *ctx.conn)
             .await?;
         }
