@@ -407,6 +407,19 @@ impl<'a> Tokenizer<'a> {
                 let Some(&next) = self.bytes.get(i + 1) else {
                     return Err(EdiError::at(i, "a release character ends the file"));
                 };
+                // A released byte is data like any other: the same checks.
+                if next < 0x20 || next == 0x7F {
+                    return Err(EdiError::at(
+                        i + 1,
+                        "a control character is inside the data",
+                    ));
+                }
+                if current.len() >= MAX_COMPONENT_BYTES {
+                    return Err(EdiError::at(
+                        i,
+                        format!("a value is longer than {MAX_COMPONENT_BYTES} bytes"),
+                    ));
+                }
                 current.push(next);
                 i += 2;
             } else if d.is_separator(b) {
