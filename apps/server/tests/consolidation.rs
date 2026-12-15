@@ -2,7 +2,7 @@
 //! translated by the current rate method, with intercompany balances and
 //! trading eliminated. A report only.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

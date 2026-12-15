@@ -2,7 +2,7 @@
 //! stock that is not worth its standard, or goes to standard with stock and
 //! no revaluation.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

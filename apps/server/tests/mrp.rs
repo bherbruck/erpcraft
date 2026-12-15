@@ -1,7 +1,7 @@
 //! Time-phased planning: a bike of a frame of two tubes, made at two
 //! plants, planned back from the days its customers want it.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

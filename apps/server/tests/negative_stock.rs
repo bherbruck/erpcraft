@@ -2,7 +2,7 @@
 //! goods leave at, what happens when they arrive, and that the inventory
 //! account equals the value of the stock at every step.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec, id};

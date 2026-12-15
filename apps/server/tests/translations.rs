@@ -5,7 +5,7 @@
 //! catalogue lacks is reported here, never failed, and shown in English.
 //! And /api/meta answers in the language asked for, English otherwise.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

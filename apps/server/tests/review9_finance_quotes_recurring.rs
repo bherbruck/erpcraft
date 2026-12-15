@@ -1,7 +1,7 @@
 //! Review 9: sales quotes and recurring invoices.
 #![allow(dead_code)]
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

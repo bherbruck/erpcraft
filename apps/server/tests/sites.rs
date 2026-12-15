@@ -2,7 +2,7 @@
 //! warehouses, the site's dimension value on what moves there, and access
 //! by site.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec, id};

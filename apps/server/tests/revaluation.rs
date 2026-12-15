@@ -3,7 +3,7 @@
 //! realizes its whole difference against the invoice's rate, so unrealized
 //! and realized differences never count the same movement twice.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

@@ -1,7 +1,7 @@
 //! A command that handles secrets is never kept waiting for approval: its
 //! input would sit on the request and in the audit log until it ran.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

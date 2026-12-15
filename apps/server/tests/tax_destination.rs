@@ -5,7 +5,7 @@
 //! One-Stop Shop past the distance-selling threshold. At every step the
 //! tax report equals the tax accounts.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

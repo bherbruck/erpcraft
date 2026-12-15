@@ -36,14 +36,21 @@ pub(crate) struct Binding {
 /// binding of an administrator decides who can sign in as one, so only an
 /// administrator can.
 async fn target(ctx: &mut Ctx<'_>, user_id: Uuid) -> Result<String> {
-    let user: Option<(String, bool)> =
-        sqlx::query_as("SELECT email, is_admin FROM app_user WHERE id = $1 FOR UPDATE")
+    let user: Option<(String, bool, String)> =
+        sqlx::query_as("SELECT email, is_admin, kind FROM app_user WHERE id = $1 FOR UPDATE")
             .bind(user_id)
             .fetch_optional(&mut *ctx.conn)
             .await?;
-    let Some((email, is_admin)) = user else {
+    let Some((email, is_admin, kind)) = user else {
         return Err(Error::field("user_id", "must be a user"));
     };
+    // A service principal signs in only with tokens.
+    if kind != "person" {
+        return Err(Error::field(
+            "user_id",
+            "must be a person: a service principal signs in only with tokens",
+        ));
+    }
     if is_admin && !ctx.actor.is_admin {
         return Err(Error::forbidden(
             "only an administrator can change how an administrator signs in",

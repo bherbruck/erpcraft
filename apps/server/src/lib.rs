@@ -7,7 +7,7 @@ use axum::Router;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use erpcraft_kernel::maintenance::{self, Retention};
-use erpcraft_kernel::{Kernel, KernelBuilder, PgPool, Result, outbox};
+use erpcraft_kernel::{Kernel, KernelBuilder, PgPool, Result, outbox, scheduler};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::trace::TraceLayer;
 
@@ -65,10 +65,23 @@ const OUTBOX_IDLE: Duration = Duration::from_secs(1);
 const CLEAN_EVERY: Duration = Duration::from_secs(3600);
 
 /// The work a server does besides answering requests: delivering outbox
-/// events and cleaning up. Runs until the task is dropped.
+/// events, modules' jobs, schedules (unless `ERPCRAFT_SCHEDULER=off` on
+/// this server) and cleaning up. Runs until the task is dropped.
 pub async fn background(kernel: Kernel) {
     let mut last_clean: Option<tokio::time::Instant> = None;
     let mut last_jobs: Option<tokio::time::Instant> = None;
+    let mut last_schedules: Option<tokio::time::Instant> = None;
+    let schedules_on = scheduler::enabled();
+    if !schedules_on {
+        tracing::info!("schedules do not run on this server (ERPCRAFT_SCHEDULER=off)");
+    }
+    // The modules' default schedules for the whole installation, inactive
+    // and without a user to run as, so that a person can pick them up.
+    match scheduler::install_module_defaults(&kernel).await {
+        Ok(0) => {}
+        Ok(installed) => tracing::info!(installed, "installed default schedules, inactive"),
+        Err(error) => tracing::error!(%error, "default schedules could not be installed"),
+    }
     // Documents written before their type kept a summary get one, a batch
     // per pass, until none remain or a batch makes no progress.
     let mut summaries = Summaries::Missing(None);
@@ -106,6 +119,21 @@ pub async fn background(kernel: Kernel) {
                 Err(error) => tracing::error!(%error, "background jobs could not run"),
             }
         }
+        // Schedules that are due, each locked while it runs, so that the
+        // servers share them. Its own task, as the outbox pass.
+        if schedules_on && last_schedules.is_none_or(|at| at.elapsed() >= SCHEDULES_EVERY) {
+            last_schedules = Some(tokio::time::Instant::now());
+            let pass = tokio::spawn({
+                let kernel = kernel.clone();
+                async move { scheduler::run_due(&kernel, SCHEDULE_BATCH).await }
+            });
+            match pass.await {
+                Ok(Ok(0)) => {}
+                Ok(Ok(ran)) => tracing::debug!(ran, "schedules ran"),
+                Ok(Err(error)) => tracing::error!(%error, "schedules could not run"),
+                Err(error) => tracing::error!(%error, "the schedule pass panicked"),
+            }
+        }
         if last_clean.is_none_or(|at| at.elapsed() >= CLEAN_EVERY) {
             last_clean = Some(tokio::time::Instant::now());
             match maintenance::clean(&kernel, Retention::default()).await {
@@ -121,6 +149,12 @@ pub async fn background(kernel: Kernel) {
 
 /// How often the background task asks modules' jobs whether they are due.
 const JOBS_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How often the background task looks for schedules that are due. Cron
+/// times are whole minutes.
+const SCHEDULES_EVERY: Duration = Duration::from_secs(10);
+/// How many schedules one pass runs at most.
+const SCHEDULE_BATCH: usize = 10;
 
 /// Documents whose summary one background pass works out.
 const SUMMARY_BATCH: i64 = 200;

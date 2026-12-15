@@ -2,7 +2,7 @@
 //! lots, lot levels never go below zero, a serial number is one unit on
 //! hand once, and lots can be traced.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec, id};

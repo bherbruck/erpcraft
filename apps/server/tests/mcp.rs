@@ -494,17 +494,23 @@ async fn tools_are_listed_in_pages_and_only_those_the_caller_can_run() {
     // The pages together are every command, once, in an order that does
     // not change from one request to the next.
     let all = all_tools(&t, &t.admin).await;
-    let commands = t.kernel.registry().commands().count();
+    // Every command the administrator could use: not those that work
+    // only on what no module here declares, such as queues.
+    let admin = t.kernel.authenticate(&t.admin).await.unwrap();
+    let registry = t.kernel.registry();
+    let commands = registry
+        .commands()
+        .filter(|c| c.meta.offered_to(registry, &admin))
+        .count();
     assert!(commands > 60, "the list is long enough to need paging");
     assert_eq!(all.len(), commands + 2);
     let mut unique = names(&all);
     unique.sort();
     unique.dedup();
     assert_eq!(unique.len(), all.len(), "no tool twice");
-    let mut by_name: Vec<String> = t
-        .kernel
-        .registry()
+    let mut by_name: Vec<String> = registry
         .commands()
+        .filter(|c| c.meta.offered_to(registry, &admin))
         .map(|entry| entry.meta.tool_name())
         .collect();
     by_name.sort();
@@ -530,7 +536,7 @@ async fn tools_are_listed_in_pages_and_only_those_the_caller_can_run() {
     let clerk = clerk(&t, &c).await;
     let listed = all_tools(&t, &clerk).await;
     let shown = names(&listed);
-    assert!(listed.len() < 40, "{shown:?}");
+    assert!(listed.len() < 50, "{shown:?}");
     for name in [
         "erpcraft_modules",
         "erpcraft_tools",
@@ -929,7 +935,15 @@ async fn an_agent_finds_the_tools_it_needs_without_reading_them_all() {
         .iter()
         .map(|m| m["tools"].as_u64().unwrap())
         .sum();
-    assert_eq!(counted as usize, t.kernel.registry().commands().count());
+    let admin = t.kernel.authenticate(&t.admin).await.unwrap();
+    let registry = t.kernel.registry();
+    assert_eq!(
+        counted as usize,
+        registry
+            .commands()
+            .filter(|c| c.meta.offered_to(registry, &admin))
+            .count()
+    );
 
     let found = |token: &str, arguments: Value| {
         let (t, token) = (&t, token.to_owned());

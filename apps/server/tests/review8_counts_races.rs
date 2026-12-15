@@ -1,7 +1,7 @@
 //! Review 8: stock counts racing each other and the stock ledger.
 #![allow(dead_code)]
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec, id};

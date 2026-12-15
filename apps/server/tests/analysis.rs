@@ -1,7 +1,7 @@
 //! Business analysis: sales and purchase analysis, stock aging, slow
 //! movers, turnover and the key figures, all from what was posted.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

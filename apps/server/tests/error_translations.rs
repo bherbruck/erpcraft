@@ -7,7 +7,7 @@
 //! message's placeholders. And a refused command answers in the language
 //! asked for, its code and field unchanged.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

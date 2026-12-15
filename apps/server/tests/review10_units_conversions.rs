@@ -1,6 +1,6 @@
 //! Review 10: units of measure in production, transfers and planning.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

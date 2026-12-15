@@ -229,9 +229,12 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(%bind, "erpcraft is listening");
+    // With the peer's address, for client policies that name the networks
+    // a client may call from.
     axum::serve(
         listener,
-        erpcraft_server::app_with_ui(kernel, ui_dir.as_deref()),
+        erpcraft_server::app_with_ui(kernel, ui_dir.as_deref())
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown())
     .await?;

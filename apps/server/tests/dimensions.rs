@@ -3,7 +3,7 @@
 //! policies decide what combinations are allowed; reversals copy the set;
 //! reports filter and group by it.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec, id};

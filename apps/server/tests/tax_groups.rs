@@ -5,7 +5,7 @@
 //! tax report equals the tax accounts, and open items equal the control
 //! accounts.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

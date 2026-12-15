@@ -1,7 +1,7 @@
 //! Setting up a company from a template, and a whole year of business in
 //! it: buying, selling, tax, paying and being paid, and the year-end close.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

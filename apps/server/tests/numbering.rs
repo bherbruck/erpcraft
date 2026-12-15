@@ -1,7 +1,7 @@
 //! Document numbers are taken at the end of a command, so a posting that
 //! is still at work does not hold up the others of its series.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

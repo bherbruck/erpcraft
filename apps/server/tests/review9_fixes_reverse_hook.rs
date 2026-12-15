@@ -7,7 +7,7 @@
 //! stock ledger locks them only later, in Ledger::reverse. A count that
 //! starts in between is not seen, and the reversal moves a frozen level.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

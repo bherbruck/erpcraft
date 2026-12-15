@@ -1,7 +1,7 @@
 //! Review 8: the last price paid, per stock unit and back to a purchase
 //! unit.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

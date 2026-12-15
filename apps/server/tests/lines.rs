@@ -3,7 +3,7 @@
 //! are what is posted, the books balance, open items equal the control
 //! accounts and the tax report equals the tax accounts.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

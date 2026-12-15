@@ -47,6 +47,16 @@ pub(crate) fn entity() -> EntityMeta {
         .field(FieldMeta::new("is_admin", "Administrator", FieldType::Bool))
         .field(FieldMeta::new("active", "Active", FieldType::Bool))
         .field(
+            FieldMeta::new(
+                "kind",
+                "Kind",
+                FieldType::labelled(&[("person", "Person"), ("service", "Service principal")]),
+            )
+            .help("A service principal is a program: it signs in only with tokens."),
+        )
+        .field(FieldMeta::new("code", "Code", FieldType::Text))
+        .field(FieldMeta::new("owner_id", "Owner", FieldType::link("user")))
+        .field(
             FieldMeta::new("attributes", "Attributes", FieldType::Json)
                 .help("Facts about the user that permission rules read as user.<name>."),
         )
@@ -86,6 +96,12 @@ pub struct UserView {
     pub is_admin: bool,
     /// An inactive user cannot sign in, and their tokens stop working.
     pub active: bool,
+    /// `person`, or `service` for a service principal.
+    pub kind: String,
+    /// A service principal's code; null for a person.
+    pub code: Option<String>,
+    /// The person a service principal belongs to; null for a person.
+    pub owner_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     /// The roles the user holds.
     #[sqlx(json)]
@@ -96,7 +112,8 @@ pub struct UserView {
     pub attributes: Option<Value>,
 }
 
-const VIEW: &str = "SELECT u.id, u.email, u.name, u.is_admin, u.active, u.created_at,
+const VIEW: &str = "SELECT u.id, u.email, u.name, u.is_admin, u.active, u.kind, u.code,
+        u.owner_id, u.created_at,
         COALESCE((SELECT jsonb_agg(jsonb_build_object(
                     'role_id', r.id, 'role_name', r.name,
                     'company_id', ra.company_id, 'company_code', c.code)
@@ -408,6 +425,10 @@ impl Command for Update {
         ctx.actor.require_global(UPDATE)?;
         ctx.touch("user", input.id);
         let (was_admin, active) = lock(ctx, input.id).await?;
+        let kind: String = sqlx::query_scalar("SELECT kind FROM app_user WHERE id = $1")
+            .bind(input.id)
+            .fetch_one(&mut *ctx.conn)
+            .await?;
         if let Some(name) = &input.name {
             let name = name.trim();
             if name.is_empty() || name.chars().count() > 200 {
@@ -425,6 +446,12 @@ impl Command for Update {
             if !ctx.actor.is_admin {
                 return Err(Error::forbidden(
                     "only an administrator can grant or take away administrator rights",
+                ));
+            }
+            if is_admin && kind == "service" {
+                return Err(Error::field(
+                    "is_admin",
+                    "a service principal is never an administrator",
                 ));
             }
             if was_admin && active {

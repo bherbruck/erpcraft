@@ -51,6 +51,7 @@ mod prompts;
 mod resources;
 mod tools;
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -60,6 +61,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use erpcraft_kernel::authz::Refusal;
 use erpcraft_kernel::{Actor, Error, Kernel, command};
 use serde_json::{Value, json};
 
@@ -359,7 +361,31 @@ fn decoded(value: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-async fn handle(State(server): State<Arc<Server>>, headers: HeaderMap, body: Bytes) -> Response {
+/// The address of the peer, when the server was given it.
+struct Peer(Option<IpAddr>);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Peer {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Peer(
+            parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<SocketAddr>>()
+                .map(|info| info.0.ip()),
+        ))
+    }
+}
+
+async fn handle(
+    State(server): State<Arc<Server>>,
+    Peer(peer): Peer,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     // Before anything else, and whatever the request is: a page of another
     // site gets no answer it can use.
     if !origin_allowed(&server.config, &headers) {
@@ -397,6 +423,36 @@ async fn handle(State(server): State<Arc<Server>>, headers: HeaderMap, body: Byt
         Err(err) => {
             tracing::error!(%err, "authentication failed");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    // The client policy's limits, as over HTTP: the address it calls from
+    // (a trusted proxy's `X-Forwarded-For`), its rate and its requests in
+    // flight. The permit is held until the answer.
+    let forwarded: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    let forwarded = (!forwarded.is_empty()).then(|| forwarded.join(","));
+    let address = server.kernel.client_address(peer, forwarded.as_deref());
+    let _permit = match server.kernel.admit(&actor, address, 1).await {
+        Ok(permit) => permit,
+        Err(refusal) => {
+            let message = refusal.message();
+            return match refusal {
+                Refusal::TooMany { retry_after, .. } => {
+                    let mut response = RpcError::new(INVALID_REQUEST, &message)
+                        .respond(StatusCode::TOO_MANY_REQUESTS, None);
+                    response.headers_mut().insert(
+                        axum::http::header::RETRY_AFTER,
+                        axum::http::HeaderValue::from(retry_after),
+                    );
+                    response
+                }
+                Refusal::Address { .. } => {
+                    RpcError::new(INVALID_REQUEST, &message).respond(StatusCode::FORBIDDEN, None)
+                }
+            };
         }
     };
 

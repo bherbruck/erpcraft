@@ -116,6 +116,27 @@ pub(crate) async fn record_on(
     Ok(())
 }
 
+/// Record, in the transaction of the command that makes it, a token
+/// issued, rotated or revoked: who did it and `what`.
+pub(crate) async fn record_token(
+    conn: &mut PgConnection,
+    email: &str,
+    user_id: Uuid,
+    what: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO auth_event (id, kind, email, user_id, outcome, reason)
+         VALUES ($1, 'token', $2, $3, 'success', $4)",
+    )
+    .bind(new_id())
+    .bind(bounded(email))
+    .bind(user_id)
+    .bind(bounded(what))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 #[derive(Deserialize, JsonSchema, Default, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
@@ -136,8 +157,10 @@ pub(crate) struct EventsInput {
     /// Only events of the provider with this slug.
     provider: Option<String>,
     /// Only events of this kind: `password` and `sso` are sign-ins,
-    /// `sso_provider` is a change to a provider's settings or secret, and
-    /// `sso_identity` a change to the identity a user is bound to.
+    /// `sso_provider` is a change to a provider's settings or secret,
+    /// `sso_identity` a change to the identity a user is bound to, `token`
+    /// a token issued, rotated or revoked, and `client_refused` a client
+    /// refused for where it called from.
     kind: Option<String>,
     /// Events per page: 50 by default, 500 at most.
     limit: Option<i64>,
@@ -150,7 +173,8 @@ pub(crate) struct Event {
     id: Uuid,
     at: DateTime<Utc>,
     /// `password` or `sso` for a sign-in; `sso_provider` for a change to
-    /// a provider, `sso_identity` for a change to a user's binding.
+    /// a provider, `sso_identity` for a change to a user's binding, `token`
+    /// for a token issued, rotated or revoked.
     kind: String,
     /// For a sign-in, the address given or stated by the provider. For a
     /// change, the address of who made it.

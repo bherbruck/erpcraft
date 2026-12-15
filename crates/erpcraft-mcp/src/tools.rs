@@ -3,7 +3,7 @@
 //! A tool is described from what its command says about itself: nothing
 //! here is written by hand for one command.
 
-use erpcraft_kernel::command::{self, CommandMeta, Options};
+use erpcraft_kernel::command::{self, CommandMeta, Options, Origin};
 use erpcraft_kernel::registry::humanize;
 use erpcraft_kernel::{Actor, Error, Kernel};
 use serde_json::{Value, json};
@@ -42,7 +42,7 @@ pub(crate) fn visible<'a>(
         .registry()
         .commands()
         .map(|entry| &entry.meta)
-        .filter(|meta| meta.permission.as_deref().is_none_or(|p| actor.can_any(p)))
+        .filter(|meta| meta.offered_to(kernel.registry(), actor))
 }
 
 /// What to call a tool in a list for people: "Post journal entry",
@@ -449,7 +449,10 @@ pub(crate) async fn call(request: &Request<'_>) -> Answer {
         return Err(RpcError::invalid(format!("Unknown tool: {name}")));
     };
 
-    let mut options = Options::default();
+    let mut options = Options {
+        origin: Origin::Mcp,
+        ..Options::default()
+    };
     if returns_document(&entry.meta)
         && let Some(object) = arguments.as_object_mut()
         && let Some(view) = object.remove("view")
@@ -470,7 +473,7 @@ pub(crate) async fn call(request: &Request<'_>) -> Answer {
             .filter(|k| !k.is_empty());
     }
     let preview = options.preview;
-    let outcome = command::execute(
+    let outcome = command::execute_with(
         request.kernel,
         request.actor,
         &entry.meta.name,
@@ -479,7 +482,17 @@ pub(crate) async fn call(request: &Request<'_>) -> Answer {
     )
     .await;
     Ok(match outcome {
-        Ok(output) => result(structured(output, preview), false),
+        Ok(outcome) => {
+            let mut content = structured(outcome.output, preview);
+            // A create whose `$external_key` named a record that exists
+            // returned that record and created nothing.
+            if outcome.existing
+                && let Some(object) = content.as_object_mut()
+            {
+                object.insert("existing".into(), json!(true));
+            }
+            result(content, false)
+        }
         Err(err) => failed(&err, name),
     })
 }

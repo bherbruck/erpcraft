@@ -557,7 +557,7 @@ pub async fn list(ctx: &mut Ctx<'_>, entity: &str, query: &ListQuery) -> Result<
     );
     let mut arguments = arguments(&binds)?;
     arguments
-        .add(query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT))
+        .add(ctx.actor.page_limit(query.limit, DEFAULT_LIMIT, MAX_LIMIT))
         .and_then(|()| arguments.add(query.offset.unwrap_or(0).max(0)))
         .map_err(Error::internal)?;
     let rows = sqlx::query_scalar_with::<_, Value, _>(&sql, checked(&sql, arguments)?)
@@ -615,6 +615,17 @@ pub async fn readable_ids(
     entity: &str,
     ids: &[Uuid],
 ) -> Result<std::collections::BTreeSet<Uuid>> {
+    reachable_ids(ctx, entity, "read", ids).await
+}
+
+/// Of `ids`, the records of `entity` the actor may `action` (`read` or
+/// `update`), by the same rules as reading or updating them.
+pub(crate) async fn reachable_ids(
+    ctx: &mut Ctx<'_>,
+    entity: &str,
+    action: &str,
+    ids: &[Uuid],
+) -> Result<std::collections::BTreeSet<Uuid>> {
     let (kernel, actor) = (ctx.kernel, ctx.actor);
     let meta = kernel.registry().entity(entity)?;
     if ids.is_empty() {
@@ -631,12 +642,12 @@ pub async fn readable_ids(
         "SELECT t.id FROM {} AS t WHERE t.id = ANY($1::uuid[])",
         meta.table
     );
-    match actor.row_filter(
-        &format!("{entity}:read"),
-        &scope,
-        meta.read_needs_global,
-        &mut binds,
-    ) {
+    // As reading and updating need it: the grant for all companies.
+    let global = match action {
+        "read" => meta.read_needs_global,
+        _ => meta.company_field.is_none(),
+    };
+    match actor.row_filter(&format!("{entity}:{action}"), &scope, global, &mut binds) {
         Ok(Some(filter)) => {
             let _ = write!(sql, " AND {filter}");
         }
@@ -995,7 +1006,8 @@ pub async fn delete(
         .execute(&mut *ctx.conn)
         .await;
     match deleted {
-        Ok(_) => Ok(()),
+        // Its external keys go with it.
+        Ok(_) => crate::external_key::forget(ctx, entity, id).await,
         // A foreign key still points at the record.
         Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("23503") => Err(
             Error::in_use(format!("this {entity} is in use and cannot be deleted")),

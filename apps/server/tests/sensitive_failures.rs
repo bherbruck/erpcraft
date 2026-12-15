@@ -2,7 +2,7 @@
 //! sent: a secret pasted into the wrong field, or sent as the wrong type,
 //! appears in no table and in no answer beyond what the caller sent.
 
-mod common;
+use crate::common;
 
 use common::TestApp;
 use serde_json::{Value, json};

@@ -11,7 +11,7 @@
 //! not change by trying again. Anything else is, as the outbox retries.
 
 use erpcraft_kernel::authz::load_actor;
-use erpcraft_kernel::command::{self, Options};
+use erpcraft_kernel::command::{self, Options, Origin};
 use erpcraft_kernel::outbox::{Event, Subscriber};
 use erpcraft_kernel::{Error, Kernel, Result, async_trait};
 use serde_json::{Value, json};
@@ -39,7 +39,11 @@ async fn run_as(kernel: &Kernel, user_id: Uuid, name: &str, input: Value) -> Res
         }
         Err(e) => return Err(e),
     };
-    match command::execute(kernel, &actor, name, input, Options::default()).await {
+    let options = Options {
+        origin: Origin::Subscriber,
+        ..Options::default()
+    };
+    match command::execute(kernel, &actor, name, input, options).await {
         Ok(_) => Ok(()),
         Err(e @ Error::Internal(_)) => Err(e),
         Err(e) => {

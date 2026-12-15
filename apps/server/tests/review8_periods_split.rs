@@ -1,6 +1,6 @@
 //! Review 8: fiscal_period.split_months, monthly setup and as-of open items.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

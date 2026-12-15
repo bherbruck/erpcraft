@@ -6,7 +6,7 @@
 //! accounts in the accounting currency, the tax report equals the tax
 //! accounts, and a settled item leaves nothing behind.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

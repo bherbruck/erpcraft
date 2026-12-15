@@ -172,6 +172,8 @@ mod tests {
                 .collect(),
             scopes: None,
             credential: None,
+            principal: Default::default(),
+            client: None,
         }
     }
 

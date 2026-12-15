@@ -3,7 +3,7 @@
 //! statement by the indirect method, which reconciles to the change in
 //! cash, per month and against the year before.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

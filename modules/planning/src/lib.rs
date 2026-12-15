@@ -224,6 +224,21 @@ impl Module for PlanningModule {
             command(mrp_run::Mrp),
         ]
     }
+
+    /// Each company's purchase orders drafted from planning, every night;
+    /// installed by a person, with the user it runs as.
+    fn schedules(&self) -> Vec<erpcraft_kernel::scheduler::ScheduleSpec> {
+        vec![
+            erpcraft_kernel::scheduler::ScheduleSpec::new(
+                "planning.nightly",
+                "planning.draft_purchase_orders",
+                "0 2 * * *",
+                "Draft the purchase orders planning (reorder points and MRP) calls for, every \
+                 night at 02:00. The orders are drafts for a person to check.",
+            )
+            .per_company(),
+        ]
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]

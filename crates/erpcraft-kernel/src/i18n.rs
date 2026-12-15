@@ -244,7 +244,10 @@ impl Catalogues {
     /// over what there is. Returns how many files were read.
     pub fn add_dir(&mut self, dir: &std::path::Path) -> Result<usize> {
         let unreadable = |e: std::io::Error| {
-            Error::Internal(format!("the catalogues in {} cannot be read: {e}", dir.display()))
+            Error::Internal(format!(
+                "the catalogues in {} cannot be read: {e}",
+                dir.display()
+            ))
         };
         let mut read = 0;
         let mut modules: Vec<_> = std::fs::read_dir(dir)
@@ -592,7 +595,10 @@ mod tests {
         );
         assert_eq!(c.lookup("nl", "stock", "Warehouse"), Some("Magazijn"));
         assert_eq!(c.locales(), ["de", "nl"]);
-        assert!(broken.is_err(), "a catalogue that is not an object is refused");
+        assert!(
+            broken.is_err(),
+            "a catalogue that is not an object is refused"
+        );
     }
 
     #[test]

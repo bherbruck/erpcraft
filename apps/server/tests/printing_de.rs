@@ -3,7 +3,7 @@
 //! and dates and what § 14 UStG asks of an invoice; English otherwise. A
 //! company's own template of a language wins over the built-in one.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

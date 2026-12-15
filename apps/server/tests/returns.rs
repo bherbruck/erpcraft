@@ -4,7 +4,7 @@
 //! stock, open items add up to the payables and receivables accounts, and
 //! goods received not invoiced clears.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

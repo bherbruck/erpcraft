@@ -2,7 +2,7 @@
 //! order consumes the components at moving average and values the product
 //! at exactly what was consumed, in the stock ledger and in the books.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec};

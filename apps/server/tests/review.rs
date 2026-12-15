@@ -1,6 +1,6 @@
 //! Cases found by review: each was a bug once.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

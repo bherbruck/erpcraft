@@ -96,6 +96,25 @@ pub trait Module: Send + Sync + 'static {
     fn catalogues(&self) -> Vec<(&'static str, &'static str)> {
         vec![]
     }
+
+    /// Commands the module offers to run on a calendar: defaults that do
+    /// nothing until installed with a user to run as. See
+    /// [`crate::scheduler`].
+    fn schedules(&self) -> Vec<crate::scheduler::ScheduleSpec> {
+        vec![]
+    }
+
+    /// The channels files arrive on for this module, stored as they came
+    /// with `payload.store`. See [`crate::payload`].
+    fn payload_channels(&self) -> Vec<crate::payload::PayloadChannel> {
+        vec![]
+    }
+
+    /// The queues of what a person must look at that this module opens
+    /// items in. See [`crate::queue`].
+    fn queues(&self) -> Vec<crate::queue::QueueMeta> {
+        vec![]
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -1037,6 +1056,10 @@ pub struct Description {
     /// The ledgers, with the schema of the entries a document shows under
     /// each of its postings (`postings[].entries.<name>`).
     pub ledgers: Vec<LedgerInfo>,
+    /// The channels files arrive on (`payload.store`).
+    pub payload_channels: Vec<crate::payload::PayloadChannel>,
+    /// The queues of what a person must look at (`queue.list`).
+    pub queues: Vec<crate::queue::QueueMeta>,
 }
 
 /// A ledger as an interface sees it.
@@ -1064,6 +1087,10 @@ pub struct Registry {
     jobs: Vec<Arc<dyn crate::jobs::Job>>,
     authenticator: Option<Arc<dyn Authenticator>>,
     catalogues: crate::i18n::Catalogues,
+    /// The modules' default schedules, with the module offering each.
+    schedules: Vec<(&'static str, crate::scheduler::ScheduleSpec)>,
+    payload_channels: BTreeMap<String, crate::payload::PayloadChannel>,
+    queues: BTreeMap<String, crate::queue::QueueMeta>,
 }
 
 pub(crate) fn is_ident(s: &str) -> bool {
@@ -1093,6 +1120,9 @@ impl Registry {
             jobs: vec![],
             authenticator: None,
             catalogues: crate::i18n::Catalogues::default(),
+            schedules: vec![],
+            payload_channels: BTreeMap::new(),
+            queues: BTreeMap::new(),
         };
         let mut seen = BTreeSet::new();
 
@@ -1213,6 +1243,28 @@ impl Registry {
                 }
                 reg.jobs.push(job);
             }
+            for spec in module.schedules() {
+                reg.schedules.push((name, spec));
+            }
+            for mut channel in module.payload_channels() {
+                crate::payload::check_channel(name, &channel).map_err(bad)?;
+                if reg.payload_channels.contains_key(&channel.name) {
+                    return Err(bad(format!(
+                        "payload channel '{}' is declared twice",
+                        channel.name
+                    )));
+                }
+                channel.module = name.into();
+                reg.payload_channels.insert(channel.name.clone(), channel);
+            }
+            for mut queue in module.queues() {
+                crate::queue::check_queue(name, &queue).map_err(bad)?;
+                if reg.queues.contains_key(&queue.name) {
+                    return Err(bad(format!("queue '{}' is declared twice", queue.name)));
+                }
+                queue.module = name.into();
+                reg.queues.insert(queue.name.clone(), queue);
+            }
             for subscriber in module.subscribers() {
                 let subscriber_name = subscriber.name();
                 if !is_ident(subscriber_name) {
@@ -1332,6 +1384,8 @@ impl Registry {
             }
         }
         reg.check_references()?;
+        crate::scheduler::check_specs(&reg)?;
+        crate::payload::fit_store_input(&mut reg);
         // Catalogues from a folder, over the built-in ones: a translator's
         // file tried without building.
         if let Some(dir) = std::env::var_os(crate::i18n::DIR_VARIABLE).filter(|d| !d.is_empty()) {
@@ -1616,6 +1670,34 @@ impl Registry {
         &self.jobs
     }
 
+    /// The modules' default schedules, with the module offering each.
+    pub fn schedules(&self) -> &[(&'static str, crate::scheduler::ScheduleSpec)] {
+        &self.schedules
+    }
+
+    /// The channels files arrive on, by name.
+    pub fn payload_channels(&self) -> impl Iterator<Item = &crate::payload::PayloadChannel> {
+        self.payload_channels.values()
+    }
+
+    pub fn payload_channel(&self, name: &str) -> Option<&crate::payload::PayloadChannel> {
+        self.payload_channels.get(name)
+    }
+
+    /// The queues, by name.
+    pub fn queues(&self) -> impl Iterator<Item = &crate::queue::QueueMeta> {
+        self.queues.values()
+    }
+
+    pub fn queue(&self, name: &str) -> Option<&crate::queue::QueueMeta> {
+        self.queues.get(name)
+    }
+
+    /// A command's description, to adjust once every module is known.
+    pub(crate) fn command_meta_mut(&mut self, name: &str) -> Option<&mut CommandMeta> {
+        self.commands.get_mut(name).map(|entry| &mut entry.meta)
+    }
+
     pub fn blocker_checks(&self) -> &[Arc<dyn crate::blockers::BlockerCheck>] {
         &self.blocker_checks
     }
@@ -1669,6 +1751,18 @@ impl Registry {
                 .cloned()
                 .collect(),
             ledgers: self.ledger_infos(),
+            payload_channels: self
+                .payload_channels
+                .values()
+                .filter(|c| keep(&c.module))
+                .cloned()
+                .collect(),
+            queues: self
+                .queues
+                .values()
+                .filter(|q| keep(&q.module))
+                .cloned()
+                .collect(),
         }
     }
 

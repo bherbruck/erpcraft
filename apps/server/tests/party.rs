@@ -3,7 +3,7 @@
 //! one place, read and written with the rights of the record they belong
 //! to, gone with it, and read by printing and e-invoices.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

@@ -1,7 +1,7 @@
 //! Tax on invoices: worked out per line, posted, owed with the invoice,
 //! and recorded for the tax report.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

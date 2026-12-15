@@ -441,6 +441,7 @@ async fn trial(
             bodies: Default::default(),
             view: crate::command::View::Header,
             approval: slot.clone(),
+            origin: ctx.origin.clone(),
         };
         let first = registry
             .command(&step.name)?

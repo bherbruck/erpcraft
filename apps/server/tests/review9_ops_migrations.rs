@@ -1,7 +1,7 @@
 //! Review 9, operations: what `--check-migrations` and the newer-database
 //! refusal compare.
 
-mod common;
+use crate::common;
 
 use common::TestApp;
 

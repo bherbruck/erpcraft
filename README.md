@@ -26,6 +26,7 @@ curl -s localhost:8600/api/meta -H "Authorization: Bearer $TOKEN"
 
 - `GET /api/meta` describes every entity, document type and command; each command with its label, what it acts on, the document states it applies from, and the schemas of its input and output.
 - `POST /api/commands/{name}` runs any command. Add `?preview=true` to see the outcome without saving, and an `Idempotency-Key` header to make a retry safe.
+- `POST /api/batch` runs up to 500 commands one after the other, each in its own transaction, and answers with what became of each.
 - `/api/entities/{entity}` and `/api/documents/{doc_type}` are REST shortcuts.
 - A document comes with its postings and the ledger entries under each; the preview of a posting shows the entries it would write.
 - An error is `{"error": {"code", "message"}}`, plus `field`, `collection` and `line` when it is about one place, and on a conflict `reason`: `stale`, `state`, `duplicate` or `in_use`.

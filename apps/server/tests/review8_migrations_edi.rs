@@ -1,7 +1,7 @@
 //! Review 8: the EDI upgrades (0003, 0004) on rows written under 0002, as
 //! a real installation has them.
 
-mod common;
+use crate::common;
 
 use common::upgrade::Upgrade;
 

@@ -1,7 +1,7 @@
 //! Approvals: a policy rule that asks a second person before a command
 //! runs, and the command then running as the person who asked.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, id};

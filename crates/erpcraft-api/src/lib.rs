@@ -8,14 +8,17 @@
 //! own routes.
 
 use axum::body::Bytes;
-use axum::extract::{FromRequestParts, Path, Query, State};
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use erpcraft_kernel::command::{self, Options, View};
+use erpcraft_kernel::authz::{Permit, Refusal};
+use erpcraft_kernel::command::{self, Options, Origin, Outcome, View};
 use erpcraft_kernel::{Actor, Error, Kernel};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -45,6 +48,12 @@ pub fn routes(kernel: Kernel) -> Router {
         )
         .route("/api/auth/me", get(me))
         .route("/api/meta", get(meta))
+        .route(
+            "/api/batch",
+            post(run_batch).layer(axum::extract::DefaultBodyLimit::max(
+                command::MAX_BATCH_BYTES,
+            )),
+        )
         .route(
             "/api/commands/{name}",
             post(run_command).layer(axum::extract::DefaultBodyLimit::max(largest)),
@@ -143,6 +152,7 @@ pub async fn index() -> Json<Value> {
             "login": "POST /api/auth/login {email, password}",
             "describe": "GET /api/meta",
             "run_command": "POST /api/commands/{name}",
+            "batch": "POST /api/batch {items: [{command, input}], stop_on_error}",
             "entities": "/api/entities/{entity}",
             "documents": "/api/documents/{doc_type}",
             "mcp": "POST /mcp",
@@ -163,21 +173,26 @@ impl From<Error> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = match &self.0 {
-            Error::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Error::NotFound(_) => StatusCode::NOT_FOUND,
-            // Busy, not wrong: the same request again is expected to work.
-            e @ Error::Conflict(_) if e.is_retry() => StatusCode::SERVICE_UNAVAILABLE,
-            Error::Conflict(_) => StatusCode::CONFLICT,
-            Error::Forbidden(_) => StatusCode::FORBIDDEN,
-            Error::Unauthorized => StatusCode::UNAUTHORIZED,
-            Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        };
+        let status = status_of(&self.0);
         // Internal details go to the log, not to the caller.
         if let Error::Internal(detail) = &self.0 {
             tracing::error!(%detail, "internal error");
         }
         (status, Json(json!({ "error": self.0.to_json() }))).into_response()
+    }
+}
+
+/// The HTTP status an error is answered with.
+pub fn status_of(error: &Error) -> StatusCode {
+    match error {
+        Error::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        Error::NotFound(_) => StatusCode::NOT_FOUND,
+        // Busy, not wrong: the same request again is expected to work.
+        e @ Error::Conflict(_) if e.is_retry() => StatusCode::SERVICE_UNAVAILABLE,
+        Error::Conflict(_) => StatusCode::CONFLICT,
+        Error::Forbidden(_) => StatusCode::FORBIDDEN,
+        Error::Unauthorized => StatusCode::UNAUTHORIZED,
+        Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -187,8 +202,29 @@ pub fn ok(value: Value) -> ApiResult {
     Ok(Json(value).into_response())
 }
 
-fn created(value: Value) -> ApiResult {
-    Ok((StatusCode::CREATED, Json(value)).into_response())
+/// What a create answers: 201 with the record it created; 202 when it
+/// waits for approval and created nothing; 200 with the header
+/// `Erpcraft-Existing: true` when its `$external_key` named a record that
+/// exists, which it returns instead.
+fn created(outcome: Outcome) -> ApiResult {
+    if outcome.pending_approval {
+        Ok((StatusCode::ACCEPTED, Json(outcome.output)).into_response())
+    } else if outcome.existing {
+        Ok(existing(Json(outcome.output).into_response()))
+    } else {
+        Ok((StatusCode::CREATED, Json(outcome.output)).into_response())
+    }
+}
+
+/// The header that says a create returned a record that existed.
+pub const EXISTING_HEADER: &str = "erpcraft-existing";
+
+fn existing(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        EXISTING_HEADER,
+        axum::http::HeaderValue::from_static("true"),
+    );
+    response
 }
 
 // --------------------------------------------------------------- extraction
@@ -203,15 +239,96 @@ pub fn bearer(headers: &HeaderMap) -> Result<&str, Error> {
         .ok_or(Error::Unauthorized)
 }
 
-/// The authenticated caller.
-struct Auth(Actor);
+/// The authenticated caller, let in under its client policy's limits at
+/// the cost of one request. The permit is held while the request runs.
+struct Auth(Actor, Permit);
 
 impl FromRequestParts<Kernel> for Auth {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, kernel: &Kernel) -> Result<Self, Response> {
+        let Signed(actor) = Signed::from_request_parts(parts, kernel)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let permit = admit(kernel, &actor, client_address(kernel, parts), 1).await?;
+        Ok(Auth(actor, permit))
+    }
+}
+
+/// The authenticated caller, not yet let in: for a route that knows its
+/// cost only from its body.
+struct Signed(Actor);
+
+impl FromRequestParts<Kernel> for Signed {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, kernel: &Kernel) -> Result<Self, ApiError> {
         let token = bearer(&parts.headers)?;
-        Ok(Auth(kernel.authenticate(token).await?))
+        Ok(Signed(kernel.authenticate(token).await?))
+    }
+}
+
+/// Where the request came from, as [`client_address`] says.
+struct Address(Option<IpAddr>);
+
+impl FromRequestParts<Kernel> for Address {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        kernel: &Kernel,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Address(client_address(kernel, parts)))
+    }
+}
+
+/// The address a request came from: its peer, or what a trusted proxy
+/// says in `X-Forwarded-For` (`ERPCRAFT_TRUSTED_PROXIES`). `None` when the
+/// server was not given the peer's address.
+pub fn client_address(kernel: &Kernel, parts: &Parts) -> Option<IpAddr> {
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(address)| address.ip());
+    // Several headers are one list, in order.
+    let forwarded: Vec<&str> = parts
+        .headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    let forwarded = (!forwarded.is_empty()).then(|| forwarded.join(","));
+    kernel.client_address(peer, forwarded.as_deref())
+}
+
+/// Let `actor` in at `cost`, or answer 429 with `Retry-After`, or 403 for
+/// an address.
+pub async fn admit(
+    kernel: &Kernel,
+    actor: &Actor,
+    address: Option<IpAddr>,
+    cost: u32,
+) -> Result<Permit, Response> {
+    kernel.admit(actor, address, cost).await.map_err(refused)
+}
+
+/// The answer to a request refused by a client policy's limits.
+pub fn refused(refusal: Refusal) -> Response {
+    let message = refusal.message();
+    match refusal {
+        Refusal::TooMany { retry_after, .. } => {
+            let mut response = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": { "code": "too_many_requests", "message": message } })),
+            )
+                .into_response();
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(retry_after),
+            );
+            response
+        }
+        Refusal::Address { .. } => ApiError(Error::forbidden(message)).into_response(),
     }
 }
 
@@ -297,13 +414,31 @@ async fn run(
         idempotency_key: idempotency_key(headers),
         preview: false,
         view: View::Full,
+        origin: Origin::Api,
     };
     command::execute(kernel, actor, name, input, options).await
 }
 
+/// Like [`run`], and say how the output came about.
+async fn run_with(
+    kernel: &Kernel,
+    actor: &Actor,
+    name: &str,
+    input: Value,
+    headers: &HeaderMap,
+) -> Result<Outcome, Error> {
+    let options = Options {
+        idempotency_key: idempotency_key(headers),
+        preview: false,
+        view: View::Full,
+        origin: Origin::Api,
+    };
+    command::execute_with(kernel, actor, name, input, options).await
+}
+
 // ----------------------------------------------------------------- handlers
 
-async fn me(Auth(actor): Auth) -> ApiResult {
+async fn me(Auth(actor, _permit): Auth) -> ApiResult {
     ok(json!(actor))
 }
 
@@ -316,7 +451,7 @@ struct MetaQuery {
 
 async fn meta(
     State(kernel): State<Kernel>,
-    Auth(actor): Auth,
+    Auth(actor, _permit): Auth,
     Query(query): Query<MetaQuery>,
     headers: HeaderMap,
 ) -> ApiResult {
@@ -348,7 +483,7 @@ struct CommandQuery {
 
 async fn run_command(
     State(kernel): State<Kernel>,
-    Auth(actor): Auth,
+    Auth(actor, _permit): Auth,
     Path(name): Path<String>,
     Query(query): Query<CommandQuery>,
     headers: HeaderMap,
@@ -372,8 +507,12 @@ async fn run_command(
         idempotency_key: idempotency_key(&headers),
         preview: query.preview,
         view: query.view,
+        origin: Origin::Api,
     };
-    let mut output = command::execute(&kernel, &actor, &name, parse_body(&body)?, options).await?;
+    let outcome =
+        command::execute_with(&kernel, &actor, &name, parse_body(&body)?, options).await?;
+    let found = outcome.existing;
+    let mut output = outcome.output;
     if query.view == View::Header
         && let Some(document) = output.as_object_mut()
         && document.contains_key("doc_type")
@@ -387,6 +526,8 @@ async fn run_command(
     } else if erpcraft_kernel::approval::is_pending(&output) {
         // The command did not run: it waits for approval.
         Ok((StatusCode::ACCEPTED, Json(output)).into_response())
+    } else if found {
+        Ok(existing(Json(output).into_response()))
     } else {
         ok(output)
     }
@@ -394,7 +535,7 @@ async fn run_command(
 
 async fn entity_list(
     State(kernel): State<Kernel>,
-    Auth(actor): Auth,
+    Auth(actor, _permit): Auth,
     Path(entity): Path<String>,
     Query(query): Query<Vec<(String, String)>>,
     headers: HeaderMap,
@@ -414,18 +555,27 @@ async fn entity_list(
 
 async fn entity_create(
     State(kernel): State<Kernel>,
-    Auth(actor): Auth,
+    Auth(actor, _permit): Auth,
     Path(entity): Path<String>,
     headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult {
-    let input = json!({ "entity": entity, "data": parse_body(&body)? });
-    created(run(&kernel, &actor, "entity.create", input, &headers).await?)
+    let mut data = parse_body(&body)?;
+    // The key the record is to be known by belongs to the create, not to
+    // the record's fields.
+    let key = data
+        .as_object_mut()
+        .and_then(|fields| fields.remove("$external_key"));
+    let mut input = json!({ "entity": entity, "data": data });
+    if let Some(key) = key {
+        input["$external_key"] = key;
+    }
+    created(run_with(&kernel, &actor, "entity.create", input, &headers).await?)
 }
 
 async fn entity_get(
     State(kernel): State<Kernel>,
-    Auth(actor): Auth,
+    Auth(actor, _permit): Auth,
     Path((entity, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
@@ -441,7 +591,7 @@ async fn entity_get(
 
 async fn entity_update(
     State(kernel): State<Kernel>,
-    Auth(actor): Auth,
+    Auth(actor, _permit): Auth,
     Path((entity, id)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
@@ -460,7 +610,7 @@ struct VersionQuery {
 
 async fn entity_delete(
     State(kernel): State<Kernel>,
-    Auth(actor): Auth,
+    Auth(actor, _permit): Auth,
     Path((entity, id)): Path<(String, String)>,
     Query(query): Query<VersionQuery>,
     headers: HeaderMap,
@@ -471,7 +621,7 @@ async fn entity_delete(
 
 async fn document_list(
     State(kernel): State<Kernel>,
-    Auth(actor): Auth,
+    Auth(actor, _permit): Auth,
     Path(doc_type): Path<String>,
     Query(query): Query<Vec<(String, String)>>,
     headers: HeaderMap,
@@ -499,7 +649,7 @@ async fn document_list(
 
 async fn document_create(
     State(kernel): State<Kernel>,
-    Auth(actor): Auth,
+    Auth(actor, _permit): Auth,
     Path(doc_type): Path<String>,
     headers: HeaderMap,
     body: Bytes,
@@ -507,7 +657,7 @@ async fn document_create(
     let mut input = parse_object(&body)?;
     input.insert("doc_type".into(), json!(doc_type));
     created(
-        run(
+        run_with(
             &kernel,
             &actor,
             "document.create",
@@ -520,7 +670,7 @@ async fn document_create(
 
 async fn document_get(
     State(kernel): State<Kernel>,
-    Auth(actor): Auth,
+    Auth(actor, _permit): Auth,
     Path((doc_type, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
@@ -536,7 +686,7 @@ async fn document_get(
 
 async fn document_update(
     State(kernel): State<Kernel>,
-    Auth(actor): Auth,
+    Auth(actor, _permit): Auth,
     Path((doc_type, id)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
@@ -556,7 +706,7 @@ async fn document_update(
 
 async fn document_delete(
     State(kernel): State<Kernel>,
-    Auth(actor): Auth,
+    Auth(actor, _permit): Auth,
     Path((doc_type, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
@@ -568,4 +718,103 @@ async fn document_delete(
         &headers,
     )
     .await?)
+}
+
+// -------------------------------------------------------------------- batch
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchRequest {
+    items: Vec<command::BatchItem>,
+    #[serde(default)]
+    stop_on_error: bool,
+}
+
+/// Run commands one after the other, each in its own transaction, and
+/// answer 200 with what became of each, in order. The request counts as
+/// one request per item against the caller's rate. With an
+/// `Idempotency-Key` header, an item without a key of its own has the key
+/// `<key>#<index>`, so the same batch sent again runs nothing twice.
+async fn run_batch(
+    State(kernel): State<Kernel>,
+    Signed(actor): Signed,
+    Address(address): Address,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let request: BatchRequest = serde_json::from_slice(&body).map_err(|e| {
+        ApiError(Error::validation(format!("the batch is not readable: {e}"))).into_response()
+    })?;
+    if request.items.len() > command::MAX_BATCH_ITEMS {
+        let error = Error::field(
+            "items",
+            format!(
+                "holds {} items; a batch holds at most {}",
+                request.items.len(),
+                command::MAX_BATCH_ITEMS
+            ),
+        );
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": error.to_json() })),
+        )
+            .into_response());
+    }
+    let cost = u32::try_from(request.items.len())
+        .unwrap_or(u32::MAX)
+        .max(1);
+    let _permit = admit(&kernel, &actor, address, cost).await?;
+    let options = command::BatchOptions {
+        stop_on_error: request.stop_on_error,
+        idempotency_key: idempotency_key(&headers),
+    };
+    let results = command::execute_batch(&kernel, &actor, request.items, options)
+        .await
+        .map_err(|e| ApiError(e).into_response())?;
+    let (mut succeeded, mut failed, mut skipped) = (0, 0, 0);
+    let items: Vec<Value> = results
+        .into_iter()
+        .map(|item| match item.result {
+            None => {
+                skipped += 1;
+                json!({ "index": item.index, "ok": false, "skipped": true })
+            }
+            Some(Ok(outcome)) => {
+                succeeded += 1;
+                let status = if outcome.pending_approval {
+                    StatusCode::ACCEPTED
+                } else {
+                    StatusCode::OK
+                };
+                json!({
+                    "index": item.index,
+                    "ok": true,
+                    "status": status.as_u16(),
+                    "output": outcome.output,
+                    "existing": outcome.existing,
+                    "replayed": outcome.replayed,
+                    "pending_approval": outcome.pending_approval,
+                })
+            }
+            Some(Err(error)) => {
+                failed += 1;
+                if let Error::Internal(detail) = &error {
+                    tracing::error!(%detail, index = item.index, "internal error in a batch");
+                }
+                json!({
+                    "index": item.index,
+                    "ok": false,
+                    "status": status_of(&error).as_u16(),
+                    "error": error.to_json(),
+                })
+            }
+        })
+        .collect();
+    Ok(Json(json!({
+        "items": items,
+        "succeeded": succeeded,
+        "failed": failed,
+        "skipped": skipped,
+    }))
+    .into_response())
 }

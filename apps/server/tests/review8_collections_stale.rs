@@ -1,7 +1,7 @@
 //! Review 8: dunning runs post what was worked out when the draft was saved,
 //! and statements that do not add up.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

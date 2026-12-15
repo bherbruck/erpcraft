@@ -2,7 +2,7 @@
 //! credits and reversals: the general ledger, the open items and the tax
 //! report stay in step. `Fixture::books` checks that at every step.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

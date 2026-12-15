@@ -21,7 +21,9 @@ fn main() {
             let locale = path.file_stem()?.to_str()?.to_owned();
             let valid = !locale.is_empty()
                 && locale != "en"
-                && locale.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+                && locale
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-');
             valid.then_some((locale, path))
         })
         .collect();

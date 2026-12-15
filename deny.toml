@@ -1,0 +1,65 @@
+# cargo-deny: what may be in erpcraft's dependency tree.
+#
+#   cargo deny check licenses bans
+#
+# erpcraft is Apache-2.0. Every dependency must carry a permissive licence
+# that is compatible with it, and all cryptography goes through one backend,
+# aws-lc-rs. See CONTRIBUTING.md.
+
+[graph]
+# The platforms the server is built for. Crates that only build for other
+# targets (wasm, for example) are left out of the checks.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+all-features = false
+
+[licenses]
+# Permissive licences only. An SPDX expression passes when one of its
+# alternatives is fully allowed: "MIT OR Unlicense" passes on MIT.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "CC0-1.0",
+    "Unicode-3.0",
+    # webpki-roots: the Mozilla CA list as data. Permissive, with no
+    # conditions on the code that uses it.
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+# MPL-2.0 is file-level copyleft: it is allowed only for the crates that
+# already need it, and only as unmodified dependencies. Both come in through
+# ammonia (HTML sanitising in erpcraft-printing).
+exceptions = [
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
+]
+
+[licenses.private]
+# Workspace crates are not published; they carry the workspace licence.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+    # One crypto backend: aws-lc-rs (rustls, sqlx, lettre, reqwest,
+    # jsonwebtoken, russh). Use aws-lc-rs features instead of ring ones.
+    { crate = "ring", reason = "aws-lc-rs is the only crypto backend" },
+    # No OpenSSL or platform TLS: TLS is rustls on aws-lc-rs everywhere.
+    { crate = "openssl-sys", reason = "TLS is rustls on aws-lc-rs" },
+    { crate = "openssl", reason = "TLS is rustls on aws-lc-rs" },
+    { crate = "native-tls", reason = "TLS is rustls on aws-lc-rs" },
+]

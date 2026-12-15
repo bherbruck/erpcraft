@@ -1,6 +1,6 @@
 //! The admin UI, served by the same router as the API.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::PathBuf;

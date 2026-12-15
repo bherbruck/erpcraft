@@ -42,9 +42,17 @@ pub struct Ctx<'a> {
     /// What an approval rule needs, or what was approved for this run.
     /// See [`crate::approval`].
     pub(crate) approval: crate::approval::Slot,
+    /// Where the command came from. See [`Origin`].
+    pub(crate) origin: Origin,
 }
 
 impl<'a> Ctx<'a> {
+    /// Where the command being run came from: the API, MCP, an approval
+    /// and so on.
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
     /// A context for work the server does on its own, outside any command
     /// a caller ran: nothing is audited or published for it.
     pub(crate) fn internal(
@@ -64,6 +72,7 @@ impl<'a> Ctx<'a> {
             bodies: Default::default(),
             view: View::Full,
             approval: Default::default(),
+            origin: Origin::default(),
         }
     }
 
@@ -216,7 +225,13 @@ pub struct CommandSpec {
     pub report: Option<&'static str>,
     /// See [`CommandSpec::creates`].
     pub creates: Option<&'static str>,
+    /// See [`CommandSpec::listed_when`].
+    pub listed_when: Option<ListedWhen>,
 }
+
+/// Whether a command is of use to an actor at all, given what the modules
+/// declared: see [`CommandSpec::listed_when`].
+pub type ListedWhen = fn(&crate::Registry, &Actor) -> bool;
 
 impl CommandSpec {
     /// A command that changes state.
@@ -239,6 +254,7 @@ impl CommandSpec {
             primary_when: None,
             report: None,
             creates: None,
+            listed_when: None,
         }
     }
 
@@ -251,6 +267,16 @@ impl CommandSpec {
 
     pub const fn permission(mut self, permission: &'static str) -> Self {
         self.permission = Some(permission);
+        self
+    }
+
+    /// Offer the command (in `meta.describe`'s `access.commands` and as an
+    /// MCP tool) only to an actor for whom `listed` holds, beyond holding
+    /// its permission: for a command that works only on what modules
+    /// declare, such as a queue's items, and is of no use to someone who
+    /// may use none of it. Running it is still checked as always.
+    pub const fn listed_when(mut self, listed: ListedWhen) -> Self {
+        self.listed_when = Some(listed);
         self
     }
 
@@ -479,9 +505,23 @@ pub struct CommandMeta {
     /// settles it.
     #[serde(skip)]
     pub(crate) declared_target: Option<bool>,
+    /// See [`CommandSpec::listed_when`].
+    #[serde(skip)]
+    pub listed_when: Option<ListedWhen>,
 }
 
 impl CommandMeta {
+    /// Whether to offer the command to `actor`: it holds the command's
+    /// permission for some company, its client policy allows the command,
+    /// and the command's [`CommandSpec::listed_when`] holds.
+    pub fn offered_to(&self, registry: &crate::Registry, actor: &Actor) -> bool {
+        self.permission.as_deref().is_none_or(|p| actor.can_any(p))
+            && actor.may_run(&self.name)
+            && self
+                .listed_when
+                .is_none_or(|listed| listed(registry, actor))
+    }
+
     /// The command's name as an MCP tool.
     pub fn tool_name(&self) -> String {
         self.name.replace('.', "_")
@@ -615,6 +655,7 @@ impl<C: Command> DynCommand for Erased<C> {
                 }
             },
             declared_target: spec.target,
+            listed_when: spec.listed_when,
         }
     }
 
@@ -640,6 +681,161 @@ pub struct Options {
     pub preview: bool,
     /// How much of a document a command that returns one returns.
     pub view: View,
+    /// Where the command came from, as the audit log records it.
+    pub origin: Origin,
+}
+
+/// Where a command came from. The audit log keeps it in `origin` as text
+/// (see [`Origin`]'s `Display`): `api`, `mcp`, `batch:<index>`,
+/// `schedule:<id>`, `approval` or `subscriber`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// The HTTP API, and any caller that does not say.
+    #[default]
+    Api,
+    /// A tool called over MCP.
+    Mcp,
+    /// One item of a batch, by its place in the batch (from 0).
+    Batch { index: usize },
+    /// A scheduled run.
+    Schedule { id: Uuid },
+    /// A command that waited for approval, run once it was approved.
+    Approval,
+    /// A subscriber that runs commands when something happened.
+    Subscriber,
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Origin::Api => f.write_str("api"),
+            Origin::Mcp => f.write_str("mcp"),
+            Origin::Batch { index } => write!(f, "batch:{index}"),
+            Origin::Schedule { id } => write!(f, "schedule:{id}"),
+            Origin::Approval => f.write_str("approval"),
+            Origin::Subscriber => f.write_str("subscriber"),
+        }
+    }
+}
+
+/// What [`execute_with`] returns: the command's output, and how it came
+/// about.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub output: Value,
+    /// Nothing was created: the create's `$external_key` names a record
+    /// that exists, and the output is that record (see
+    /// [`crate::external_key`]).
+    pub existing: bool,
+    /// Nothing ran: the output is what an earlier run with the same
+    /// idempotency key returned.
+    pub replayed: bool,
+    /// Nothing ran: the command waits for approval, and the output says so
+    /// (see [`crate::approval::is_pending`]).
+    pub pending_approval: bool,
+}
+
+/// What [`run_handler`] returns.
+pub(crate) struct HandlerOutcome {
+    pub(crate) output: Value,
+    /// The handler did not run: the record the create's `$external_key`
+    /// names exists, and the output is that record.
+    pub(crate) existing: bool,
+}
+
+/// Run a command's handler. Every caller of a handler on behalf of a
+/// command goes through here: the read path and [`run_action`] of
+/// [`execute_with`], and the run of an approved request. A check that must
+/// hold however a command is run belongs here.
+///
+/// `input` is left as resolved: its `$external` references replaced by
+/// ids, as the audit log, the outbox and an approval request keep it. Its
+/// `$external_key` stays in it, so that an approved run binds the key.
+pub(crate) async fn run_handler(
+    ctx: &mut Ctx<'_>,
+    entry: &CommandEntry,
+    input: &mut Value,
+) -> Result<HandlerOutcome> {
+    // 1. Client policy: may this caller run this command at all.
+    ctx.actor.require_command(&entry.meta.name)?;
+
+    // 2. `$external` references in the input, resolved to ids.
+    crate::external_key::resolve_refs(ctx, input).await?;
+
+    // 3. The `service.command` policy point, for a service principal's
+    //    commands that change something.
+    if ctx.actor.principal.is_service() && !entry.meta.read_only {
+        ask_service_command(ctx, entry, input).await?;
+    }
+
+    // 4. `$external_key`: a record already created with this key is
+    //    returned instead of running the handler. The handler never sees
+    //    the key.
+    let mut handler_input = input.clone();
+    let key = crate::external_key::take_create_key(entry, &mut handler_input)?;
+    if let Some(key) = &key
+        && let Some(output) = crate::external_key::existing(ctx, key).await?
+    {
+        ctx.no_change();
+        return Ok(HandlerOutcome {
+            output,
+            existing: true,
+        });
+    }
+
+    // 5. The handler.
+    let output = entry.handler.run_json(ctx, handler_input).await?;
+
+    // 6. The external key bound to what the handler created.
+    if let Some(key) = &key {
+        crate::external_key::bind_created(ctx, key, &output).await?;
+    }
+
+    Ok(HandlerOutcome {
+        output,
+        existing: false,
+    })
+}
+
+/// Ask [`crate::policy::SERVICE_COMMAND`] about a command a service
+/// principal is about to run, for the company the input names (its
+/// `company_id`, or `data.company_id` for the generic entity commands).
+/// Without one, only the rules for all companies apply.
+async fn ask_service_command(ctx: &mut Ctx<'_>, entry: &CommandEntry, input: &Value) -> Result<()> {
+    let meta = &entry.meta;
+    let company = [&input["company_id"], &input["data"]["company_id"]]
+        .into_iter()
+        .find_map(|value| value.as_str().and_then(|id| Uuid::parse_str(id).ok()));
+    // The generic commands act on the entity or document type they name.
+    let resource = [&input["entity"], &input["doc_type"]]
+        .into_iter()
+        .find_map(Value::as_str)
+        .unwrap_or(&meta.resource)
+        .to_owned();
+    let action = meta.name.rsplit('.').next().unwrap_or_default().to_owned();
+    let facts = json!({ "command": meta.name, "resource": resource, "action": action });
+    ctx.decide(
+        crate::policy::SERVICE_COMMAND,
+        company.unwrap_or(Uuid::nil()),
+        facts,
+    )
+    .await?;
+    // An approval is asked in a company; without one there is nobody to
+    // ask.
+    if company.is_none()
+        && ctx
+            .approval
+            .lock()
+            .needed
+            .iter()
+            .any(|n| n.point == crate::policy::SERVICE_COMMAND)
+    {
+        return Err(Error::validation(format!(
+            "{} needs approval for this client, and its input names no company_id to ask it in",
+            meta.name
+        )));
+    }
+    Ok(())
 }
 
 /// How much of a document a command returns.
@@ -655,7 +851,8 @@ pub enum View {
     Header,
 }
 
-/// Run a command by name on behalf of `actor`.
+/// Run a command by name on behalf of `actor`. See [`execute_with`] for
+/// how the output came about.
 pub async fn execute(
     kernel: &Kernel,
     actor: &Actor,
@@ -663,6 +860,20 @@ pub async fn execute(
     input: Value,
     options: Options,
 ) -> Result<Value> {
+    execute_with(kernel, actor, name, input, options)
+        .await
+        .map(|outcome| outcome.output)
+}
+
+/// Run a command by name on behalf of `actor`, and say whether it ran, was
+/// replayed or waits for approval.
+pub async fn execute_with(
+    kernel: &Kernel,
+    actor: &Actor,
+    name: &str,
+    input: Value,
+    options: Options,
+) -> Result<Outcome> {
     let entry = kernel.registry().command(name)?;
     let meta = &entry.meta;
 
@@ -682,11 +893,20 @@ pub async fn execute(
             bodies: Default::default(),
             view: options.view,
             approval: Default::default(),
+            origin: options.origin,
         };
-        return entry.handler.run_json(&mut ctx, input).await;
+        let mut input = input;
+        let ran = run_handler(&mut ctx, entry, &mut input).await?;
+        return Ok(Outcome {
+            output: ran.output,
+            existing: ran.existing,
+            replayed: false,
+            pending_approval: false,
+        });
     }
 
     let preview = options.preview;
+    let origin = options.origin.clone();
     let mut touched = Subjects::new();
     let mut result = run_action(kernel, actor, entry, &input, options.clone(), &mut touched).await;
     // A deadlock or serialization failure undid everything the command
@@ -716,6 +936,7 @@ pub async fn execute(
             error.code(),
             &message,
             &touched,
+            &origin,
         )
         .await
         {
@@ -791,6 +1012,7 @@ fn redacted(key: &str, value: &Value) -> Value {
 
 /// Write the audit record of a failed command. The command's transaction
 /// is gone, so this is a transaction of its own.
+#[allow(clippy::too_many_arguments)]
 async fn record_failure(
     pool: &PgPool,
     user_id: Uuid,
@@ -799,12 +1021,14 @@ async fn record_failure(
     error_code: &str,
     error_message: &str,
     touched: &Subjects,
+    origin: &Origin,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
     let audit_id = new_id();
     sqlx::query(
-        "INSERT INTO audit_log (id, user_id, command, input, outcome, error_code, error_message)
-         VALUES ($1, $2, $3, $4, 'error', $5, $6)",
+        "INSERT INTO audit_log (id, user_id, command, input, outcome, error_code, error_message,
+             origin)
+         VALUES ($1, $2, $3, $4, 'error', $5, $6, $7)",
     )
     .bind(audit_id)
     .bind(user_id)
@@ -812,6 +1036,7 @@ async fn record_failure(
     .bind(input)
     .bind(error_code)
     .bind(error_message)
+    .bind(origin.to_string())
     .execute(&mut *tx)
     .await?;
     record_subjects(&mut tx, audit_id, touched).await?;
@@ -883,7 +1108,7 @@ async fn run_action(
     input: &Value,
     options: Options,
     touched: &mut Subjects,
-) -> Result<Value> {
+) -> Result<Outcome> {
     let meta = &entry.meta;
     let name = meta.name.as_str();
     if options.preview && !meta.previewable {
@@ -919,13 +1144,17 @@ async fn run_action(
         // A concurrent request with the same key blocks here until the
         // first one commits or rolls back.
         let inserted = sqlx::query(
-            "INSERT INTO idempotency_key (user_id, key, command, input_hash) VALUES ($1, $2, $3, $4)
+            "INSERT INTO idempotency_key (user_id, key, command, input_hash, expires_at)
+             VALUES ($1, $2, $3, $4, now() + make_interval(hours => $5))
              ON CONFLICT (user_id, key) DO NOTHING",
         )
         .bind(actor.user_id)
         .bind(key)
         .bind(name)
         .bind(&hash)
+        // Kept as the caller's client policy says, else as the
+        // installation keeps keys (`maintenance::Retention`).
+        .bind(actor.client.as_ref().and_then(|p| p.idempotency_hours))
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -942,15 +1171,21 @@ async fn run_action(
                     "this idempotency key was already used with a different command or input",
                 ));
             }
-            return output.ok_or_else(|| {
+            let output = output.ok_or_else(|| {
                 Error::conflict("the first request with this key has not finished")
+            })?;
+            return Ok(Outcome {
+                output,
+                existing: false,
+                replayed: true,
+                pending_approval: false,
             });
         }
     }
 
     // Tried to the end to learn every point that asks for approval.
     let slot = crate::approval::Slot::collecting();
-    let (output, changed) = {
+    let (output, existing, changed, resolved) = {
         let mut ctx = Ctx {
             conn: &mut tx,
             actor,
@@ -962,8 +1197,13 @@ async fn run_action(
             bodies: Default::default(),
             view: options.view,
             approval: slot.clone(),
+            origin: options.origin.clone(),
         };
-        let outcome = entry.handler.run_json(&mut ctx, input.clone()).await;
+        // As resolved, for the audit, the outbox and an approval request;
+        // the idempotency key above was over the input as sent.
+        let mut resolved = input.clone();
+        let outcome = run_handler(&mut ctx, entry, &mut resolved).await;
+        let input = &resolved;
         *touched = std::mem::take(&mut ctx.touched);
         // Policy rules sent the command to approval: nothing it did
         // stays, and it is kept as a request instead, for every point that
@@ -991,7 +1231,7 @@ async fn run_action(
                     needs[0].point
                 )));
             }
-            return crate::approval::request(
+            let output = crate::approval::request(
                 kernel,
                 actor,
                 name,
@@ -999,26 +1239,44 @@ async fn run_action(
                 key.as_deref(),
                 needs,
                 options.preview,
+                &options.origin,
             )
-            .await;
+            .await?;
+            return Ok(Outcome {
+                output,
+                existing: false,
+                replayed: false,
+                pending_approval: true,
+            });
         }
-        (outcome?, ctx.changed)
+        let ran = outcome?;
+        (ran.output, ran.existing, ctx.changed, resolved)
+    };
+    let input = &resolved;
+    let done = |output| Outcome {
+        output,
+        existing,
+        replayed: false,
+        pending_approval: false,
     };
 
     if options.preview {
         tx.rollback().await?;
-        return Ok(output);
+        return Ok(done(output));
     }
 
     let recorded_input = recorded(meta, input);
     let audit_id = new_id();
-    sqlx::query("INSERT INTO audit_log (id, user_id, command, input) VALUES ($1, $2, $3, $4)")
-        .bind(audit_id)
-        .bind(actor.user_id)
-        .bind(name)
-        .bind(&recorded_input)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO audit_log (id, user_id, command, input, origin) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(audit_id)
+    .bind(actor.user_id)
+    .bind(name)
+    .bind(&recorded_input)
+    .bind(options.origin.to_string())
+    .execute(&mut *tx)
+    .await?;
     record_subjects(&mut tx, audit_id, touched).await?;
 
     if changed {
@@ -1045,12 +1303,158 @@ async fn run_action(
     }
 
     tx.commit().await?;
-    Ok(output)
+    Ok(done(output))
+}
+
+// -------------------------------------------------------------------- batch
+
+/// The most items one batch holds.
+pub const MAX_BATCH_ITEMS: usize = 500;
+/// The largest request a batch is sent in, over HTTP.
+pub const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// One command of a batch.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchItem {
+    /// The command's name, such as `entity.create`.
+    pub command: String,
+    /// The command's input.
+    #[serde(default)]
+    pub input: Value,
+    /// The item's own idempotency key. Without one, an item of a batch
+    /// sent with a key has the key `<batch key>#<index>`.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// How a batch runs.
+#[derive(Debug, Clone, Default)]
+pub struct BatchOptions {
+    /// Run no further item once one fails.
+    pub stop_on_error: bool,
+    /// The batch's idempotency key, from which each item without a key of
+    /// its own gets one.
+    pub idempotency_key: Option<String>,
+}
+
+/// What became of one item of a batch.
+#[derive(Debug)]
+pub struct ItemResult {
+    /// The item's place in the batch, from 0.
+    pub index: usize,
+    /// What it returned, or why it failed. `None`: not run, because an
+    /// earlier item failed and the batch stops on error.
+    pub result: Option<Result<Outcome>>,
+}
+
+/// Run a batch of commands, one after the other, each in a transaction of
+/// its own and recorded as `batch:<index>`: an item sees what the items
+/// before it committed, so it can name what they created by `$external`.
+/// An item that fails does not undo the others. A batch is not a command:
+/// a command owns one transaction, and a batch must not.
+pub async fn execute_batch(
+    kernel: &Kernel,
+    actor: &Actor,
+    items: Vec<BatchItem>,
+    options: BatchOptions,
+) -> Result<Vec<ItemResult>> {
+    if items.len() > MAX_BATCH_ITEMS {
+        return Err(Error::field(
+            "items",
+            format!(
+                "holds {} items; a batch holds at most {MAX_BATCH_ITEMS}",
+                items.len()
+            ),
+        ));
+    }
+    let mut results = Vec::with_capacity(items.len());
+    let mut failed = false;
+    for (index, item) in items.into_iter().enumerate() {
+        if failed && options.stop_on_error {
+            results.push(ItemResult {
+                index,
+                result: None,
+            });
+            continue;
+        }
+        let key = item.idempotency_key.or_else(|| {
+            options
+                .idempotency_key
+                .as_ref()
+                .map(|key| format!("{key}#{index}"))
+        });
+        // An item holds no more than its command takes on its own.
+        let size = serde_json::to_vec(&item.input).map_or(0, |bytes| bytes.len());
+        let limit = kernel
+            .registry()
+            .command(&item.command)
+            .map_or(DEFAULT_MAX_INPUT_BYTES, |entry| entry.meta.max_input_bytes);
+        if size > limit {
+            failed = true;
+            results.push(ItemResult {
+                index,
+                result: Some(Err(Error::field(
+                    "input",
+                    format!("is {size} bytes; {} takes at most {limit}", item.command),
+                ))),
+            });
+            continue;
+        }
+        let outcome = execute_with(
+            kernel,
+            actor,
+            &item.command,
+            item.input,
+            Options {
+                idempotency_key: key,
+                preview: false,
+                view: View::Full,
+                origin: Origin::Batch { index },
+            },
+        )
+        .await;
+        failed |= outcome.is_err();
+        results.push(ItemResult {
+            index,
+            result: Some(outcome),
+        });
+    }
+    Ok(results)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A handler is run, on behalf of a command, only by `run_handler`: the
+    /// executor and the run of an approved request call nothing else.
+    #[test]
+    fn every_run_of_a_command_goes_through_run_handler() {
+        // Spelled in two halves so that this test does not count itself.
+        let call = concat!(".run_", "json(");
+        assert_eq!(include_str!("command.rs").matches(call).count(), 1);
+        assert_eq!(include_str!("approval.rs").matches(call).count(), 0);
+        assert_eq!(
+            include_str!("approval.rs")
+                .matches("crate::command::run_handler(")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn origins_read_as_the_audit_log_keeps_them() {
+        assert_eq!(Origin::default().to_string(), "api");
+        assert_eq!(Origin::Mcp.to_string(), "mcp");
+        assert_eq!(Origin::Batch { index: 3 }.to_string(), "batch:3");
+        assert_eq!(
+            Origin::Schedule { id: Uuid::nil() }.to_string(),
+            "schedule:00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(Origin::Approval.to_string(), "approval");
+        assert_eq!(Origin::Subscriber.to_string(), "subscriber");
+    }
 
     #[test]
     fn inputs_hash_alike_whatever_the_order_of_their_keys() {

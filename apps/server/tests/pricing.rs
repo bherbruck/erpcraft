@@ -4,7 +4,7 @@
 //! and, without a list, the last price paid. A changed price goes to the
 //! company's policy when the order is approved.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

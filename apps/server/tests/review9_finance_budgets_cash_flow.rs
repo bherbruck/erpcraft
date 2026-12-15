@@ -1,7 +1,7 @@
 //! Review 9: budgets and the cash flow statement.
 #![allow(dead_code)]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

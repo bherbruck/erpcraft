@@ -105,6 +105,41 @@ impl Module for KernelModule {
                 name: "job",
                 sql: include_str!("../migrations/0014_job.sql"),
             },
+            Migration {
+                version: 15,
+                name: "audit_origin",
+                sql: include_str!("../migrations/0015_audit_origin.sql"),
+            },
+            Migration {
+                version: 16,
+                name: "service_principal",
+                sql: include_str!("../migrations/0016_service_principal.sql"),
+            },
+            Migration {
+                version: 17,
+                name: "idempotency_expiry",
+                sql: include_str!("../migrations/0017_idempotency_expiry.sql"),
+            },
+            Migration {
+                version: 18,
+                name: "external_key",
+                sql: include_str!("../migrations/0018_external_key.sql"),
+            },
+            Migration {
+                version: 19,
+                name: "payload_queue",
+                sql: include_str!("../migrations/0019_payload_queue.sql"),
+            },
+            Migration {
+                version: 20,
+                name: "schedule",
+                sql: include_str!("../migrations/0020_schedule.sql"),
+            },
+            Migration {
+                version: 21,
+                name: "schedule_scopes",
+                sql: include_str!("../migrations/0021_schedule_scopes.sql"),
+            },
         ]
     }
 
@@ -210,6 +245,23 @@ impl Module for KernelModule {
                 .search(&["point", "message"])
                 .written_together(&["point", "condition"])
                 .validator(policy::validate_rule),
+            // The systems whose ids records can be known by: see
+            // `external_key`.
+            EntityMeta::new("external_system", "External system")
+                .field(
+                    FieldMeta::new("code", "Code", FieldType::Text)
+                        .required()
+                        .immutable(),
+                )
+                .field(FieldMeta::new("name", "Name", FieldType::Text).required())
+                .field(
+                    FieldMeta::new("active", "Active", FieldType::Bool)
+                        .help("Keys are bound only in an active system."),
+                )
+                .field(created())
+                .order_by(&["code"])
+                .search(&["code", "name"])
+                .read_needs_global(),
         ]
     }
 
@@ -235,7 +287,12 @@ impl Module for KernelModule {
         commands.extend(audit::commands());
         commands.extend(outbox::commands());
         commands.extend(crate::users::commands());
+        commands.extend(crate::principals::commands());
+        commands.extend(crate::external_key::commands());
         commands.extend(crate::approval::commands());
+        commands.extend(crate::scheduler::commands());
+        commands.extend(crate::payload::commands());
+        commands.extend(crate::queue::commands());
         commands
     }
 }
@@ -367,7 +424,7 @@ impl Command for Describe {
                 }
             }
         }
-        let access = Access::of(ctx.actor, &description);
+        let access = Access::of(ctx.kernel.registry(), ctx.actor, &description);
         let mut out = serde_json::to_value(Described {
             description,
             access,

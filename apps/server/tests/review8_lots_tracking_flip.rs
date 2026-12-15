@@ -2,7 +2,7 @@
 //! tracked brings lot levels back for an untracked item; once the item is
 //! tracked again, lots on hand no longer agree with the item's stock.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

@@ -37,6 +37,7 @@ mod flow;
 mod identity;
 mod oidc;
 mod sso;
+mod tokens;
 
 pub use sso::{ALLOW_INSECURE, PUBLIC_URL, SsoConfig};
 
@@ -46,7 +47,7 @@ pub(crate) const LOGIN_TOKEN_DAYS: i32 = 30;
 /// The longest a token made with `auth.create_token` lasts: a year. It
 /// was ten; a token that outlives its user's rights by years is a risk
 /// nobody watches.
-const MAX_DERIVED_TOKEN_DAYS: i32 = 365;
+pub(crate) const MAX_DERIVED_TOKEN_DAYS: i32 = 365;
 const MIN_PASSWORD_LEN: usize = 10;
 
 pub struct AuthModule;
@@ -77,6 +78,11 @@ impl Module for AuthModule {
                 name: "sso_identity",
                 sql: include_str!("../migrations/0003_sso_identity.sql"),
             },
+            Migration {
+                version: 4,
+                name: "service_tokens",
+                sql: include_str!("../migrations/0004_service_tokens.sql"),
+            },
         ]
     }
 
@@ -91,6 +97,10 @@ impl Module for AuthModule {
         vec![
             command(UserCreate),
             command(TokenCreate),
+            command(tokens::Issue),
+            command(tokens::Rotate),
+            command(tokens::Tokens),
+            command(tokens::Revoke),
             command(sso::Create {
                 config: config.clone(),
             }),
@@ -155,8 +165,18 @@ fn dummy_hash() -> &'static str {
     HASH.get_or_init(|| hash_password("erpcraft-dummy-password").unwrap_or_default())
 }
 
-/// Give a user a password, replacing any previous one.
+/// Give a user a password, replacing any previous one. A service
+/// principal has none: it signs in only with tokens.
 pub async fn set_password(conn: &mut PgConnection, user_id: Uuid, password: &str) -> Result<()> {
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM app_user WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if kind.as_deref() == Some("service") {
+        return Err(Error::validation(
+            "a service principal has no password: it signs in only with tokens",
+        ));
+    }
     if password.chars().count() < MIN_PASSWORD_LEN {
         return Err(Error::validation(format!(
             "the password must have at least {MIN_PASSWORD_LEN} characters"
@@ -257,7 +277,7 @@ pub async fn login(kernel: &Kernel, email: &str, password: &str) -> Result<Sessi
     let row: Option<(Uuid, String)> = sqlx::query_as(
         "SELECT u.id, p.password_hash FROM app_user u
          JOIN user_password p ON p.user_id = u.id
-         WHERE u.email = $1 AND u.active",
+         WHERE u.email = $1 AND u.active AND u.kind = 'person'",
     )
     .bind(&email)
     .fetch_optional(kernel.pool())
@@ -315,12 +335,26 @@ struct TokenAuthenticator;
 
 #[async_trait]
 impl Authenticator for TokenAuthenticator {
+    async fn refused(&self, kernel: &Kernel, actor: &Actor, reason: &str) {
+        events::record(
+            kernel.pool(),
+            events::AuthEvent {
+                kind: "client_refused",
+                email: Some(&actor.email),
+                user_id: Some(actor.user_id),
+                refused: Some(reason),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
     async fn authenticate(&self, kernel: &Kernel, token: &str) -> Result<Actor> {
         // With the token, whether the provider it came through, if any, is
         // trusted for administrators now. A provider renamed or deleted
         // since is not.
-        let row: Option<(Uuid, Option<Vec<String>>, Option<String>, bool)> = sqlx::query_as(
-            "SELECT t.user_id, t.scopes, t.signed_in_with,
+        let row: Option<(Uuid, Uuid, Option<Vec<String>>, Option<String>, bool)> = sqlx::query_as(
+            "SELECT t.id, t.user_id, t.scopes, t.signed_in_with,
                     COALESCE(p.trusted_for_admins, false)
              FROM api_token t
              LEFT JOIN sso_provider p ON t.signed_in_with = 'sso:' || p.slug
@@ -329,10 +363,19 @@ impl Authenticator for TokenAuthenticator {
         .bind(hash_token(token))
         .fetch_optional(kernel.pool())
         .await?;
-        let Some((user_id, scopes, signed_in_with, trusted)) = row else {
+        let Some((token_id, user_id, scopes, signed_in_with, trusted)) = row else {
             return Err(Error::Unauthorized);
         };
         let mut actor = authz::load_actor(kernel.pool(), user_id, scopes).await?;
+        // When the token was last used, to within the hour: a write at most
+        // once an hour per token, not on every request.
+        sqlx::query(
+            "UPDATE api_token SET last_used_at = now()
+             WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < now() - interval '1 hour')",
+        )
+        .bind(token_id)
+        .execute(kernel.pool())
+        .await?;
         // An administrator acts as one only on a credential that could
         // have signed an administrator in: a password, or a provider
         // trusted for administrators. A token from an untrusted provider,
@@ -342,7 +385,12 @@ impl Authenticator for TokenAuthenticator {
         if actor.is_admin && untrusted_for_admins(signed_in_with.as_deref(), trusted) {
             return Err(Error::Unauthorized);
         }
-        actor.credential = signed_in_with;
+        // A service principal's token says so, whatever it was issued as.
+        actor.credential = if actor.principal.is_service() {
+            Some(tokens::SERVICE_CREDENTIAL.to_owned())
+        } else {
+            signed_in_with
+        };
         Ok(actor)
     }
 }
@@ -450,7 +498,8 @@ impl Command for TokenCreate {
         CommandSpec::action(
             "auth.create_token",
             "Create an access token for yourself, optionally limited to some permissions. \
-             The token is shown once.",
+             The token is shown once. A service principal's tokens are issued by its owner \
+             (service_principal.issue_token).",
         )
         .sensitive()
     }
@@ -458,6 +507,11 @@ impl Command for TokenCreate {
     async fn run(&self, ctx: &mut Ctx<'_>, input: TokenCreateInput) -> Result<Session> {
         if ctx.actor.scopes.is_some() {
             return Err(Error::forbidden("a limited token cannot create tokens"));
+        }
+        if ctx.actor.principal.is_service() {
+            return Err(Error::forbidden(
+                "a service principal does not create its own tokens: its owner issues them",
+            ));
         }
         let days = input.expires_in_days.unwrap_or(90);
         if !(1..=MAX_DERIVED_TOKEN_DAYS).contains(&days) {

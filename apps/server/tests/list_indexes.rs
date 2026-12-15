@@ -2,7 +2,7 @@
 //! expression: with sequential scans off, the planner uses each of them.
 //! Tables in a test are tiny, so this checks the match, not the speed.
 
-mod common;
+use crate::common;
 
 use common::TestApp;
 

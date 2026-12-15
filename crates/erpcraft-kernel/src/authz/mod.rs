@@ -8,12 +8,18 @@
 //! - `actor`: the actor, its rules, and every permission check.
 //! - `access`: what an actor could do, described for an interface.
 //! - `directory`: the users, and loading an actor from their roles.
+//! - `client`: persons and service principals, and client policies.
 
 mod access;
 mod actor;
+mod client;
 mod delegate;
 mod directory;
 
 pub use access::{Access, EntityAccess, FieldReach};
 pub use actor::{Actor, Effect, FieldAccess, Grant, PermissionRule, Reach, RowScope, Target};
+pub use client::{
+    ClientPolicy, Gate, Permit, Principal, PrincipalKind, Refusal, TRUSTED_PROXIES,
+    check_command_pattern, command_matches, parse_trusted_proxies,
+};
 pub use directory::{Authenticator, User, create_user, load_actor};

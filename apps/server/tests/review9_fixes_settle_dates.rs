@@ -5,7 +5,7 @@
 //! anyway" -- which nothing enforces -- and the proposals that feed
 //! payments (payment runs, bank lines) still offer items the post refuses.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

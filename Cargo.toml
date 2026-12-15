@@ -66,10 +66,16 @@ ttf-parser = "0.25"
 html5ever = "0.40"
 markup5ever_rcdom = "0.40"
 # Used only by erpcraft-mail, to send documents through a company's SMTP server.
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "hostname", "tokio1-rustls", "ring", "webpki-roots"] }
+# On aws-lc-rs, the one crypto backend (ring is banned in deny.toml).
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "hostname", "tokio1-rustls", "aws-lc-rs", "webpki-roots"] }
 # Used only by erpcraft-rules. Nothing else may depend on the rule engine.
 cel = { version = "0.16", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+# Used only by erpcraft-kernel, for the scheduler: IANA time zones for when a
+# schedule runs. The zone database is compiled in.
+chrono-tz = { version = "0.10", default-features = false, features = ["std"] }
+# Used only by erpcraft-kernel, for the scheduler: parsing cron patterns.
+croner = { version = "5", default-features = false, features = ["std", "chrono"] }
 # Used only by erpcraft-printing, for print templates. No loader feature:
 # a template cannot read a file. `fuel` bounds how long one may run.
 # Used only by erpcraft-banking, for ISO 20022 camt.053 statements. It
@@ -83,9 +89,17 @@ flate2 = "1"
 minijinja = { version = "3.1", default-features = false, features = ["builtins", "fuel", "serde"] }
 hmac = "0.12"
 http-body-util = "0.1"
+# Used by erpcraft-kernel and erpcraft-api, for the client policy gate: does
+# an address fall in an allowed CIDR range.
+ipnet = { version = "2", default-features = false, features = ["std"] }
 # The aws-lc-rs backend is the one the TLS stack already brings in.
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# Not used directly: named so every TLS client (reqwest, sqlx, lettre) gets
+# aws-lc-rs's provider with `prefer-post-quantum`, which puts the hybrid
+# X25519MLKEM768 key exchange first (X25519 and the NIST curves stay as
+# fallbacks). Depended on by erpcraft-core so every crate's build unifies it.
+rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 # SFTP for EDI (modules/edi, phase 5): pure Rust, on aws-lc-rs as the TLS
 # stack is, with a server side the tests run in-process.
 russh = { version = "0.65", default-features = false, features = ["aws-lc-rs", "rsa"] }
@@ -110,7 +124,7 @@ subtle = "2"
 sqlx = { version = "0.8", default-features = false, features = [
     "derive",
     "runtime-tokio",
-    "tls-rustls-ring-webpki",
+    "tls-rustls-aws-lc-rs",
     "postgres",
     "uuid",
     "chrono",

@@ -1,7 +1,7 @@
 //! document.blockers for postings: a closed period, an approval a policy
 //! asks for and one that is pending, and what is refused otherwise.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

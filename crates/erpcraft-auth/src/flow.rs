@@ -672,7 +672,7 @@ async fn bind(
     let bound: Option<Candidate> = sqlx::query_as(
         "SELECT u.id, u.active, u.is_admin, true AS bound
          FROM sso_identity i JOIN app_user u ON u.id = i.user_id
-         WHERE i.provider_id = $1 AND i.subject = $2",
+         WHERE i.provider_id = $1 AND i.subject = $2 AND u.kind = 'person'",
     )
     .bind(provider.id)
     .bind(&identity.subject)
@@ -688,7 +688,7 @@ async fn bind(
     let user: Option<Candidate> = sqlx::query_as(
         "SELECT u.id, u.active, u.is_admin,
                 EXISTS (SELECT 1 FROM sso_identity i WHERE i.user_id = u.id) AS bound
-         FROM app_user u WHERE u.email = $1 FOR UPDATE",
+         FROM app_user u WHERE u.email = $1 AND u.kind = 'person' FOR UPDATE",
     )
     .bind(email)
     .fetch_optional(&mut *tx)

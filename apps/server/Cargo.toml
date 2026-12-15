@@ -1,4 +1,6 @@
 [package]
+# Tests are listed at the end: most are modules of tests/it.rs, one binary.
+autotests = false
 name = "erpcraft-server"
 description = "The erpcraft server: HTTP API and MCP endpoint"
 version.workspace = true
@@ -75,3 +77,54 @@ reqwest.workspace = true
 jsonwebtoken.workspace = true
 sha2.workspace = true
 url.workspace = true
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+[[test]]
+name = "bench"
+path = "tests/bench.rs"
+
+[[test]]
+name = "webhooks"
+path = "tests/webhooks.rs"
+
+[[test]]
+name = "sso"
+path = "tests/sso.rs"
+
+[[test]]
+name = "collections"
+path = "tests/collections.rs"
+
+[[test]]
+name = "edi"
+path = "tests/edi.rs"
+
+[[test]]
+name = "edi_sftp_private"
+path = "tests/edi_sftp_private.rs"
+
+[[test]]
+name = "einvoice"
+path = "tests/einvoice.rs"
+
+[[test]]
+name = "mcp"
+path = "tests/mcp.rs"
+
+[[test]]
+name = "payment_runs"
+path = "tests/payment_runs.rs"
+
+[[test]]
+name = "registry_checks"
+path = "tests/registry_checks.rs"
+
+[[test]]
+name = "review_fixes"
+path = "tests/review_fixes.rs"
+
+[[test]]
+name = "scenario_month"
+path = "tests/scenario_month.rs"

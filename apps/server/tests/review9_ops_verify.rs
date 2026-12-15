@@ -1,6 +1,6 @@
 //! Review 9, operations: `erpcraft verify` giving a false green.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

@@ -12,7 +12,8 @@
 //! as the person who asked, with the recorded input, and the point allows
 //! for exactly the facts that were approved. If the facts differ by then
 //! (the order was edited) the approval does not apply: the request is
-//! stale. Nobody approves their own request, administrators included.
+//! stale. Nobody approves their own request, administrators included, and
+//! no service principal approves or rejects any.
 //!
 //! What an approval is bound to:
 //!
@@ -59,7 +60,7 @@ use uuid::Uuid;
 
 use crate::Kernel;
 use crate::authz::{Actor, load_actor};
-use crate::command::{Command, CommandSpec, Ctx, DynCommand, command};
+use crate::command::{Command, CommandSpec, Ctx, DynCommand, Origin, command};
 use crate::entity::Page;
 
 /// Who may approve, as a rule says.
@@ -255,6 +256,7 @@ pub fn is_pending(output: &Value) -> bool {
 /// after it rolled the command back. A request still pending for the same
 /// command, input and person (or the same idempotency key) is returned
 /// instead of a second one.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn request(
     kernel: &Kernel,
     actor: &Actor,
@@ -263,6 +265,7 @@ pub(crate) async fn request(
     idempotency_key: Option<&str>,
     needs: Vec<Needed>,
     preview: bool,
+    origin: &Origin,
 ) -> Result<Value> {
     // The first point that asked is what the request shows and whose rule
     // names the approvers; as many must approve as the most demanding of
@@ -374,8 +377,9 @@ pub(crate) async fn request(
     .await?;
     let audit_id = new_id();
     sqlx::query(
-        "INSERT INTO audit_log (id, user_id, command, input, outcome, error_code, error_message)
-         VALUES ($1, $2, $3, $4, 'error', 'pending_approval', $5)",
+        "INSERT INTO audit_log (id, user_id, command, input, outcome, error_code, error_message,
+             origin)
+         VALUES ($1, $2, $3, $4, 'error', 'pending_approval', $5, $6)",
     )
     .bind(audit_id)
     .bind(actor.user_id)
@@ -385,6 +389,7 @@ pub(crate) async fn request(
         input,
     ))
     .bind(format!("sent for approval ({})", draft.point))
+    .bind(origin.to_string())
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -704,6 +709,13 @@ impl Command for Get {
 /// and the actor may decide it and has not yet.
 async fn decidable(ctx: &mut Ctx<'_>, id: Uuid) -> Result<(ApprovalRequest, Option<Uuid>)> {
     ctx.touch("approval_request", id);
+    // A program does not stand in for a person's judgement: a client that
+    // could approve could approve what its siblings asked.
+    if ctx.actor.principal.is_service() {
+        return Err(Error::forbidden(
+            "a service principal does not approve or reject requests",
+        ));
+    }
     let request = load(&mut *ctx.conn, id, true).await?;
     if request.requested_by == ctx.actor.user_id {
         return Err(Error::forbidden(
@@ -727,6 +739,23 @@ async fn decidable(ctx: &mut Ctx<'_>, id: Uuid) -> Result<(ApprovalRequest, Opti
     }
     let on_behalf_of = on_behalf_of.flatten();
     let authority = on_behalf_of.unwrap_or(ctx.actor.user_id);
+    // A service principal's request is its owner's in all but name: the
+    // owner decides it no more than their own, themselves or through
+    // someone standing in for them.
+    let owner: Option<Uuid> =
+        sqlx::query_scalar("SELECT owner_id FROM app_user WHERE id = $1 AND kind = 'service'")
+            .bind(request.requested_by)
+            .fetch_optional(&mut *ctx.conn)
+            .await?
+            .flatten();
+    if authority == request.requested_by
+        || owner.is_some_and(|owner| owner == ctx.actor.user_id || owner == authority)
+    {
+        return Err(Error::forbidden(
+            "nobody approves or rejects their own request, or one of a service principal \
+             they own",
+        ));
+    }
     if request
         .decisions
         .iter()
@@ -898,10 +927,13 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
                     let mut run =
                         Ctx::internal(&mut *ctx.conn, requester, kernel, entry.meta.name.as_str());
                     run.approval = slot.clone();
-                    let outcome = entry
-                        .handler
-                        .run_json(&mut run, request.input.clone())
-                        .await;
+                    run.origin = Origin::Approval;
+                    // Through the same path as any command, so that what
+                    // is checked there is checked for an approved run too.
+                    let mut input = request.input.clone();
+                    let outcome = crate::command::run_handler(&mut run, entry, &mut input)
+                        .await
+                        .map(|ran| ran.output);
                     let touched = run.take_touched();
                     (outcome, touched)
                 }
@@ -925,12 +957,14 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
             // shows both who asked and who approved.
             let audit_id = new_id();
             sqlx::query(
-                "INSERT INTO audit_log (id, user_id, command, input) VALUES ($1, $2, $3, $4)",
+                "INSERT INTO audit_log (id, user_id, command, input, origin)
+                 VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(audit_id)
             .bind(request.requested_by)
             .bind(&request.command)
             .bind(crate::command::recorded(&entry.meta, &request.input))
+            .bind(Origin::Approval.to_string())
             .execute(&mut *ctx.conn)
             .await?;
             let mut subjects = touched.clone();

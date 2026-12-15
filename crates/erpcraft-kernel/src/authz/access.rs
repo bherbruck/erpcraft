@@ -19,7 +19,8 @@ pub struct Access {
     /// Per document type, the actions on it the actor could take, such as
     /// `read`, `create` or `post`.
     pub doc_types: BTreeMap<String, Vec<String>>,
-    /// The commands the actor could run.
+    /// The commands the actor could run: those its rights reach and its
+    /// client policy allows.
     pub commands: Vec<String>,
 }
 
@@ -81,7 +82,7 @@ fn entity_access(actor: &Actor, entity: &EntityMeta) -> EntityAccess {
 
 impl Access {
     /// The access `actor` has to what `description` lists.
-    pub fn of(actor: &Actor, description: &Description) -> Access {
+    pub fn of(registry: &crate::Registry, actor: &Actor, description: &Description) -> Access {
         // The actions of a document type are those its commands require,
         // plus the ones every document has.
         let mut doc_types = BTreeMap::new();
@@ -117,7 +118,7 @@ impl Access {
             commands: description
                 .commands
                 .iter()
-                .filter(|c| c.permission.as_deref().is_none_or(|p| actor.can_any(p)))
+                .filter(|c| c.offered_to(registry, actor))
                 .map(|c| c.name.clone())
                 .collect(),
         }

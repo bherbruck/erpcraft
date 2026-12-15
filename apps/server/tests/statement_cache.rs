@@ -3,7 +3,7 @@
 //! or the second one to run on a connection fails with "bind message
 //! supplies N parameters, but prepared statement requires M".
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{PASSWORD, TestApp};

@@ -3,7 +3,7 @@
 //! is the reorder rule's choice; a price nobody agreed to is never invented;
 //! what a caller may not read is not shown.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec};

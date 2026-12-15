@@ -1,7 +1,7 @@
 //! What an operator runs: migration status and the refusal of a database
 //! a newer binary migrated, and the check that the books agree.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

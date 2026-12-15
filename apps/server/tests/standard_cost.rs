@@ -4,7 +4,7 @@
 //! a landed cost that is a variance, a new standard revaluing stock; and
 //! every ledger agreeing at the end.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

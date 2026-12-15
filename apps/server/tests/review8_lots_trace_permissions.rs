@@ -3,7 +3,7 @@
 //! names and the documents' numbers, to someone who may read none of
 //! them. stock.reservations hides the order from such a caller.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

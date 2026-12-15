@@ -1,7 +1,7 @@
 //! Review 8: tax by destination. Helpers copied from tax_destination.rs.
 #![allow(dead_code)]
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

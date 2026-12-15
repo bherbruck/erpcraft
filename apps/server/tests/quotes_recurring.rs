@@ -2,7 +2,7 @@
 //! lost with a reason; and recurring invoices made on a schedule, drafted
 //! or posted as the company's policy allows.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

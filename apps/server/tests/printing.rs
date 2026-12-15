@@ -1,7 +1,7 @@
 //! Printable documents: the built-in templates, templates of one's own,
 //! and what a template can and cannot do.
 
-mod common;
+use crate::common;
 
 use std::time::Instant;
 

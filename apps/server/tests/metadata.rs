@@ -2,7 +2,7 @@
 //! number means, what a field starts as, how a record is shown and
 //! retired, what a document comes to, and one search over everything.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

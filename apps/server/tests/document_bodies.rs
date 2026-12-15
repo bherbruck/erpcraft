@@ -2,7 +2,7 @@
 //! what the system sets is ignored, and a line sent back with its id keeps
 //! it, so that an interface can load a draft, change it and save it.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

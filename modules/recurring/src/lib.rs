@@ -195,6 +195,20 @@ impl Module for RecurringModule {
     fn commands(&self) -> Vec<Arc<dyn DynCommand>> {
         vec![command(Run)]
     }
+
+    /// Each company's run, every morning; installed by a person, with the
+    /// user it runs as.
+    fn schedules(&self) -> Vec<erpcraft_kernel::scheduler::ScheduleSpec> {
+        vec![
+            erpcraft_kernel::scheduler::ScheduleSpec::new(
+                "recurring_invoice.daily",
+                "recurring_invoice.run",
+                "0 6 * * *",
+                "Make the recurring invoices that are due, every morning at 06:00.",
+            )
+            .per_company(),
+        ]
+    }
 }
 
 /// The date of a template's invoice number `n` (from 0).

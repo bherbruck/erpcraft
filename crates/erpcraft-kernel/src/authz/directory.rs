@@ -1,5 +1,7 @@
 //! The users the kernel knows, and how a credential becomes an actor.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use erpcraft_core::{Error, Result, new_id};
@@ -10,6 +12,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::actor::{Actor, Effect, Grant, PermissionRule};
+use super::client::{ClientPolicy, Principal, PrincipalKind};
 use crate::Kernel;
 
 /// Turns a credential into an actor. Exactly one module supplies it; see
@@ -19,6 +22,11 @@ pub trait Authenticator: Send + Sync + 'static {
     /// Returns [`Error::Unauthorized`] for a credential that is unknown,
     /// expired or revoked.
     async fn authenticate(&self, kernel: &Kernel, token: &str) -> Result<Actor>;
+
+    /// Record that `actor` was refused for where it called from, for an
+    /// administrator to see. Called at most once a minute per user. Does
+    /// nothing unless the module keeps such a record.
+    async fn refused(&self, _kernel: &Kernel, _actor: &Actor, _reason: &str) {}
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
@@ -44,6 +52,11 @@ pub async fn create_user(
     if email.len() < 3 || !email.contains('@') {
         return Err(Error::validation("a valid email address is required"));
     }
+    if email.ends_with(&format!("@{}", crate::principals::SERVICE_EMAIL_DOMAIN)) {
+        return Err(Error::validation(
+            "this domain is kept for service principals, which sign in only with tokens",
+        ));
+    }
     let user = sqlx::query_as(
         "INSERT INTO app_user (id, email, name, is_admin) VALUES ($1, $2, $3, $4)
          RETURNING id, email, name, is_admin, active, created_at",
@@ -57,32 +70,60 @@ pub async fn create_user(
     Ok(user)
 }
 
-/// Build the actor for an active user from their current roles. `scopes`
-/// is the cap of the credential they presented, if it has one.
+/// The user and their roles, as [`load_actor`] reads them.
+#[derive(sqlx::FromRow)]
+struct Loaded {
+    email: String,
+    name: String,
+    is_admin: bool,
+    attributes: Value,
+    assignments: Value,
+    kind: String,
+    code: Option<String>,
+    owner_id: Option<Uuid>,
+    policy: Option<sqlx::types::Json<ClientPolicy>>,
+}
+
+/// Build the actor for an active user from their current roles and client
+/// policy. `scopes` is the cap of the credential they presented, if it has
+/// one. A service principal whose owner is inactive is not active either.
 pub async fn load_actor(
     pool: &PgPool,
     user_id: Uuid,
     scopes: Option<Vec<String>>,
 ) -> Result<Actor> {
-    // The user and their roles in one round trip: this runs for every
-    // request.
-    let user: Option<(String, String, bool, Value, Value)> = sqlx::query_as(
+    // The user, their roles and their client policy in one round trip:
+    // this runs for every request.
+    let user: Option<Loaded> = sqlx::query_as(
         "SELECT u.email, u.name, u.is_admin, u.attributes,
                 COALESCE(jsonb_agg(jsonb_build_array(ra.company_id, r.permissions))
-                             FILTER (WHERE r.id IS NOT NULL), '[]')
+                             FILTER (WHERE r.id IS NOT NULL), '[]') AS assignments,
+                u.kind, u.code, u.owner_id,
+                (SELECT jsonb_build_object(
+                            'allowed_commands', p.allowed_commands,
+                            'key_systems', p.key_systems,
+                            'requests_per_minute', p.requests_per_minute, 'burst', p.burst,
+                            'max_concurrent', p.max_concurrent,
+                            'allowed_cidrs', p.allowed_cidrs::text[],
+                            'max_page_size', p.max_page_size,
+                            'idempotency_hours', p.idempotency_hours)
+                 FROM client_policy p WHERE p.user_id = u.id) AS policy
          FROM app_user u
          LEFT JOIN role_assignment ra ON ra.user_id = u.id
          LEFT JOIN role r ON r.id = ra.role_id
          WHERE u.id = $1 AND u.active
+           AND (u.owner_id IS NULL
+                OR EXISTS (SELECT 1 FROM app_user o WHERE o.id = u.owner_id AND o.active))
          GROUP BY u.id",
     )
     .bind(user_id)
     .fetch_optional(pool)
     .await?;
-    let Some((email, name, is_admin, attributes, assignments)) = user else {
+    let Some(user) = user else {
         return Err(Error::Unauthorized);
     };
-    let assignments: Vec<(Option<Uuid>, Value)> = assignments
+    let assignments: Vec<(Option<Uuid>, Value)> = user
+        .assignments
         .as_array()
         .into_iter()
         .flatten()
@@ -105,13 +146,19 @@ pub async fn load_actor(
         .collect();
     Ok(Actor {
         user_id,
-        email,
-        name,
-        is_admin,
-        attributes,
+        email: user.email,
+        name: user.name,
+        is_admin: user.is_admin,
+        attributes: user.attributes,
         grants,
         scopes,
         credential: None,
+        principal: Principal {
+            kind: PrincipalKind::parse(&user.kind),
+            code: user.code,
+            owner_id: user.owner_id,
+        },
+        client: user.policy.map(|policy| Arc::new(policy.0)),
     })
 }
 

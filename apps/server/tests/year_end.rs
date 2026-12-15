@@ -1,7 +1,7 @@
 //! Year-end close: income and expenses of a fiscal year move to retained
 //! earnings, and the reports keep showing each year on its own.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

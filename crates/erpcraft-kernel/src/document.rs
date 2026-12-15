@@ -390,6 +390,8 @@ pub async fn refresh_missing_summaries_batch(
         grants: vec![],
         scopes: None,
         credential: None,
+        principal: Default::default(),
+        client: None,
     };
     let mut tx = kernel.pool().begin().await?;
     let mut ctx = Ctx::internal(&mut tx, &actor, kernel, "document.refresh_summaries");
@@ -887,6 +889,16 @@ pub async fn links_of(ctx: &mut Ctx<'_>, id: Uuid) -> Result<Vec<LinkedDocument>
 /// message that names the document behind a row (its type, number, memo)
 /// names it only when its id is in the answer.
 pub async fn readable(ctx: &mut Ctx<'_>, ids: &[Uuid]) -> Result<BTreeSet<Uuid>> {
+    reachable(ctx, "read", ids).await
+}
+
+/// Which of these documents the actor may `action` (`read`, `update`),
+/// checked against the header as [`readable`] checks reading.
+pub(crate) async fn reachable(
+    ctx: &mut Ctx<'_>,
+    action: &str,
+    ids: &[Uuid],
+) -> Result<BTreeSet<Uuid>> {
     let docs: Vec<Document> = sqlx::query_as("SELECT * FROM document WHERE id = ANY($1)")
         .bind(ids)
         .fetch_all(&mut *ctx.conn)
@@ -895,7 +907,7 @@ pub async fn readable(ctx: &mut Ctx<'_>, ids: &[Uuid]) -> Result<BTreeSet<Uuid>>
         .into_iter()
         .filter(|doc| {
             ctx.actor.can_on(
-                &format!("{}:read", doc.doc_type),
+                &format!("{}:{action}", doc.doc_type),
                 Target::Company(doc.company_id),
                 &rule_record(doc),
             )
@@ -1248,7 +1260,7 @@ pub async fn list(
     );
     let mut arguments = arguments(&binds)?;
     arguments
-        .add(query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT))
+        .add(ctx.actor.page_limit(query.limit, DEFAULT_LIMIT, MAX_LIMIT))
         .and_then(|()| arguments.add(query.offset.unwrap_or(0).max(0)))
         .map_err(Error::internal)?;
     let mut items = sqlx::query_as_with::<_, Document, _>(&sql, checked(&sql, arguments)?)
@@ -1278,7 +1290,8 @@ pub async fn delete(ctx: &mut Ctx<'_>, doc_type: &str, id: Uuid) -> Result<()> {
         .bind(doc.id)
         .execute(&mut *ctx.conn)
         .await?;
-    Ok(())
+    // A deleted draft frees its external keys.
+    crate::external_key::forget(ctx, doc_type, doc.id).await
 }
 
 /// Give a locked-for-update document its number, if it has none yet.

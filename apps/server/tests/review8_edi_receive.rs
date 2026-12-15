@@ -1,7 +1,7 @@
 //! Review 8: EDI receive across companies (setup copied from edi.rs).
 #![allow(dead_code, unused_imports)]
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec, id};

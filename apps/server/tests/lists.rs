@@ -1,6 +1,6 @@
 //! Lists: search, sort, paging and totals, and refusing stale edits.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

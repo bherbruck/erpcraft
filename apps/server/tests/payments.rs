@@ -1,6 +1,6 @@
 //! Open items and payments: invoices become debts, payments settle them.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec, id};

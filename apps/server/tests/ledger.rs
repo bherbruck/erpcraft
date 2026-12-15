@@ -1,6 +1,6 @@
 //! The ledger slice, end to end, against a real Postgres.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

@@ -1,6 +1,6 @@
 //! Outbox delivery to subscribers, and cleanup.
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -259,6 +259,7 @@ async fn expired_keys_and_old_events_are_cleaned_up() {
     let retention = Retention {
         idempotency_hours: 24,
         published_event_hours: 24,
+        ..Retention::default()
     };
     let cleaned = maintenance::clean(&t.kernel, retention).await.unwrap();
     assert_eq!((cleaned.idempotency_keys, cleaned.events), (1, 1));

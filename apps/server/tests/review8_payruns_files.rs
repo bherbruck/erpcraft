@@ -1,6 +1,6 @@
 //! Review 8: bank files of payment runs.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

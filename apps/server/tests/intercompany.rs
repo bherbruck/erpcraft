@@ -2,7 +2,7 @@
 //! database is drafted on the buyer's side as the buyer's user, and the
 //! balances of both sides are compared.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

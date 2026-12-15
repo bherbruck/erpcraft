@@ -1,6 +1,6 @@
 //! Review 10: remittance advice in (REMADV), its matching and drafting.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use base64::Engine;

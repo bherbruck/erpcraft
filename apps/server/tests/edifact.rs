@@ -6,7 +6,7 @@
 //! from a toolmaker that is not one either, with identifiers that are not
 //! real GLNs. The ORDERS is written here in this module's own words.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use base64::Engine;

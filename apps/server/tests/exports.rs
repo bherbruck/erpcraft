@@ -1,6 +1,6 @@
 //! Accountant exports: DATEV, information returns, the general ledger.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use base64::Engine;

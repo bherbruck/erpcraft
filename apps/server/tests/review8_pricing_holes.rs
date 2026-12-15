@@ -1,7 +1,7 @@
 //! Review 8: price lists, the override policy and who may read and write
 //! them.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

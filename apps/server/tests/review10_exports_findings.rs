@@ -2,7 +2,7 @@
 //! export_log). Each test states what should hold; a failing test is a
 //! finding.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

@@ -3,7 +3,7 @@
 //! several parts paid in one payment; what someone who may not read open
 //! items is told; and payments that race for the same part.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

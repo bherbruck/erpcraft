@@ -2,7 +2,7 @@
 //! counted (blind or not), recounted where too far off, the differences
 //! adjusted; ABC classes and a schedule that proposes what to count.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec, id};

@@ -1,6 +1,6 @@
 //! Review 10: the 820 sent to a vendor from a posted payment run.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

@@ -241,6 +241,13 @@ pub struct Actor {
     /// carries its origin on. `None` where nothing is known.
     #[serde(skip)]
     pub credential: Option<String>,
+    /// A person, or a service principal with its code and owner.
+    pub principal: super::client::Principal,
+    /// What the actor may do beyond its rights, as a client: which
+    /// commands at all, how large a page, how much and from where. `None`:
+    /// no client policy.
+    #[serde(skip)]
+    pub client: Option<Arc<super::client::ClientPolicy>>,
 }
 
 /// `pattern` is `resource:action` where either side may be `*`, or a bare `*`.
@@ -266,8 +273,9 @@ impl Actor {
         }
     }
 
-    /// The user as rules see it: the attributes, plus `id`, `email` and
-    /// `name`, which attributes cannot override.
+    /// The user as rules see it: the attributes, plus `id`, `email`,
+    /// `name`, `kind` (`person` or `service`) and `code` (a service
+    /// principal's, else null), which attributes cannot override.
     pub fn rule_user(&self) -> Value {
         let mut user = match &self.attributes {
             Value::Object(map) => map.clone(),
@@ -276,7 +284,45 @@ impl Actor {
         user.insert("id".into(), json!(self.user_id));
         user.insert("email".into(), json!(self.email));
         user.insert("name".into(), json!(self.name));
+        user.insert("kind".into(), json!(self.principal.kind.as_str()));
+        user.insert("code".into(), json!(self.principal.code));
         Value::Object(user)
+    }
+
+    /// Who acts, as policy conditions see it under the name `actor`:
+    /// `kind`, `code`, `owner_id`, and `credential` (how the credential in
+    /// use was obtained: `password`, `sso:` and a provider, `service`).
+    pub fn rule_actor(&self) -> Value {
+        json!({
+            "kind": self.principal.kind.as_str(),
+            "code": self.principal.code,
+            "owner_id": self.principal.owner_id,
+            "credential": self.credential,
+        })
+    }
+
+    /// May the actor run `command` at all, as its client policy says?
+    /// Rights are checked besides; this is a cap, like scopes.
+    pub fn may_run(&self, command: &str) -> bool {
+        self.client
+            .as_ref()
+            .is_none_or(|policy| policy.allows_command(command))
+    }
+
+    /// Refuse a command the actor's client policy does not allow.
+    pub fn require_command(&self, command: &str) -> Result<()> {
+        super::client::require_command(self.client.as_ref(), command)
+    }
+
+    /// How many records one page of a list returns: what was asked, else
+    /// `default`, at least 1 and at most `max` or the client policy's
+    /// `max_page_size`, whichever is less.
+    pub fn page_limit(&self, asked: Option<i64>, default: i64, max: i64) -> i64 {
+        let max = match self.client.as_ref().and_then(|p| p.max_page_size) {
+            Some(size) => max.min(i64::from(size)),
+            None => max,
+        };
+        asked.unwrap_or(default).clamp(1, max.max(1))
     }
 
     fn rules<'a>(
@@ -601,6 +647,8 @@ mod tests {
             is_admin: false,
             attributes: json!({"warehouses": ["W1"]}),
             credential: None,
+            principal: Default::default(),
+            client: None,
             grants: grants
                 .into_iter()
                 .map(|(company_id, items)| Grant {
@@ -643,6 +691,39 @@ mod tests {
         assert!(matches("*:read", "account:read"));
         assert!(!matches("account:read", "account:update"));
         assert!(!matches("account", "account:read"));
+    }
+
+    #[test]
+    fn a_client_policy_caps_commands_and_pages() {
+        use super::super::client::{ClientPolicy, Principal, PrincipalKind};
+        let mut a = actor(vec![]);
+        assert!(a.may_run("item.create"));
+        assert_eq!(a.page_limit(Some(900), 50, 500), 500);
+        a.client = Some(Arc::new(ClientPolicy {
+            allowed_commands: Some(vec!["item.*".into(), "*.list".into()]),
+            max_page_size: Some(20),
+            ..Default::default()
+        }));
+        assert!(a.require_command("item.create").is_ok());
+        assert!(a.require_command("order.list").is_ok());
+        assert!(a.require_command("meta.describe").is_ok());
+        assert!(a.require_command("order.post").is_err());
+        assert_eq!(a.page_limit(None, 50, 500), 20);
+        assert_eq!(a.page_limit(Some(5), 50, 500), 5);
+        assert_eq!(a.page_limit(Some(0), 50, 500), 1);
+
+        // Attributes do not make a service principal a person.
+        a.attributes = json!({"kind": "person", "code": "x", "sites": ["S1"]});
+        a.principal = Principal {
+            kind: PrincipalKind::Service,
+            code: Some("shop".into()),
+            owner_id: Some(Uuid::from_u128(7)),
+        };
+        let user = a.rule_user();
+        assert_eq!(user["kind"], "service");
+        assert_eq!(user["code"], "shop");
+        assert_eq!(user["sites"], json!(["S1"]));
+        assert_eq!(a.rule_actor()["owner_id"], json!(Uuid::from_u128(7)));
     }
 
     #[test]

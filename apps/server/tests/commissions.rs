@@ -1,6 +1,6 @@
 //! Salespeople on customers and documents, commission plans and runs.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

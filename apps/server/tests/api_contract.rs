@@ -3,7 +3,7 @@
 //! themselves; schemas of what commands return; and the ledger entries a
 //! posting writes, in the document and in a preview.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec, id};

@@ -1,6 +1,6 @@
 //! The audit log: what is recorded, and who may read it.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

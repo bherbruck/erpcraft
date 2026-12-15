@@ -12,6 +12,7 @@
 //! - Names the server lists are text to record, never paths: a name with a
 //!   slash, a backslash or `..` is skipped.
 
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,6 +20,7 @@ use std::time::Duration;
 use erpcraft_kernel::{Error, Result};
 use russh::client::{self, Handle};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::{Preferred, kex};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,6 +31,28 @@ pub const ALLOW_PRIVATE: &str = "ERPCRAFT_EDI_ALLOW_PRIVATE";
 
 /// How long a connection, a login or one file may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The key exchanges offered, most preferred first, pinned here rather
+/// than left to the library's default so that an upgrade cannot quietly
+/// change them: the hybrid post-quantum exchange (ML-KEM-768 with X25519)
+/// first, so that what is recorded today cannot be decrypted by a quantum
+/// computer later, then X25519, then the classic Diffie-Hellman groups for
+/// hosts that offer nothing newer. The last two are not exchanges: they
+/// ask for extension negotiation and for OpenSSH's strict key exchange,
+/// which closes the prefix-truncation attack (Terrapin).
+const KEX_ORDER: &[kex::Name] = &[
+    kex::MLKEM768X25519_SHA256,
+    kex::CURVE25519,
+    kex::CURVE25519_PRE_RFC_8731,
+    kex::DH_GEX_SHA256,
+    kex::DH_G18_SHA512,
+    kex::DH_G17_SHA512,
+    kex::DH_G16_SHA512,
+    kex::DH_G15_SHA512,
+    kex::DH_G14_SHA256,
+    kex::EXTENSION_SUPPORT_AS_CLIENT,
+    kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+];
 
 /// Where to connect, and as whom.
 #[derive(Clone)]
@@ -110,6 +134,10 @@ impl Mailbox {
             .map_err(|e| failed("connecting", endpoint, e))?;
         let config = Arc::new(client::Config {
             inactivity_timeout: Some(TIMEOUT),
+            preferred: Preferred {
+                kex: Cow::Borrowed(KEX_ORDER),
+                ..Preferred::default()
+            },
             ..Default::default()
         });
         let seen = Arc::new(Mutex::new(None));
@@ -378,5 +406,33 @@ mod tests {
         }
         assert!(safe_name("ORDERS 0001.edi"));
         assert!(same_fingerprint("SHA256:abc=", "SHA256:abc"));
+    }
+
+    /// The post-quantum exchange is offered first, X25519 next, and every
+    /// exchange offered is one the library still implements: an upgrade
+    /// that drops one fails here, not quietly at a partner's host.
+    #[test]
+    fn key_exchanges_are_pinned_post_quantum_first() {
+        let names: Vec<&str> = KEX_ORDER.iter().map(|name| name.as_ref()).collect();
+        assert_eq!(names[0], "mlkem768x25519-sha256");
+        assert_eq!(names[1], "curve25519-sha256");
+        for name in KEX_ORDER {
+            let extension =
+                name.as_ref().starts_with("ext-info") || name.as_ref().starts_with("kex-strict");
+            assert!(
+                extension || kex::ALL_KEX_ALGORITHMS.contains(&name),
+                "{} is no longer implemented",
+                name.as_ref()
+            );
+        }
+        assert!(names.contains(&"kex-strict-c-v00@openssh.com"));
+        // Nothing broken is offered.
+        for weak in [
+            "diffie-hellman-group1-sha1",
+            "diffie-hellman-group14-sha1",
+            "none",
+        ] {
+            assert!(!names.contains(&weak), "{weak}");
+        }
     }
 }

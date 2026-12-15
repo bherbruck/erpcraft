@@ -1,7 +1,7 @@
 //! References an interface can follow, and the commands that draft the
 //! next document from the one it follows from.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

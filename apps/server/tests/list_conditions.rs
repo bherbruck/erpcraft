@@ -2,7 +2,7 @@
 //! dates relative to today in the reader's time zone, and a document's
 //! summary fields.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

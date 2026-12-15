@@ -1,6 +1,6 @@
 //! Fine-grained permissions: field rules, row rules, explicit denies.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

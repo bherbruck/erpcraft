@@ -17,7 +17,7 @@ mod consolidation;
 
 use chrono::NaiveDate;
 use erpcraft_kernel::authz::load_actor;
-use erpcraft_kernel::command::{Options, execute};
+use erpcraft_kernel::command::{Options, Origin, execute};
 use erpcraft_kernel::document::{self, Document, DocumentView, NewDocument};
 use erpcraft_kernel::outbox::{Event, Subscriber};
 use erpcraft_kernel::{
@@ -690,6 +690,7 @@ impl Subscriber for Mirroring {
                     json!({ "source_id": source_id }),
                     Options {
                         idempotency_key: Some(format!("intercompany:{source_id}")),
+                        origin: Origin::Subscriber,
                         ..Options::default()
                     },
                 )

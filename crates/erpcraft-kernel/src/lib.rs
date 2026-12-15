@@ -18,6 +18,7 @@ pub mod command;
 pub mod company;
 pub mod document;
 pub mod entity;
+pub mod external_key;
 pub mod i18n;
 /// Expressions over facts, evaluated in memory, for modules that let a
 /// company write one (such as an EDI guide's extra segments). The rule
@@ -30,9 +31,13 @@ pub mod jobs;
 pub mod maintenance;
 pub mod numbering;
 pub mod outbox;
+pub mod payload;
 pub mod placeholders;
 pub mod policy;
+pub mod principals;
+pub mod queue;
 pub mod registry;
+pub mod scheduler;
 mod schema;
 pub mod users;
 
@@ -46,7 +51,9 @@ pub use erpcraft_db::{Migration, PgConnection, PgPool};
 pub use schemars::{self, JsonSchema};
 
 pub use authz::{Actor, Authenticator};
-pub use command::{Command, CommandSpec, Ctx, DynCommand, Options, PrimaryWhenSpec, command};
+pub use command::{
+    Command, CommandSpec, Ctx, DynCommand, Options, Origin, Outcome, PrimaryWhenSpec, command,
+};
 pub use document::{Document, DocumentHandler, DocumentView, Ledger, Posting};
 pub use outbox::{Event, Subscriber};
 pub use policy::{Decision, FactType, PolicyPoint};
@@ -61,6 +68,8 @@ pub struct Kernel {
     registry: Arc<Registry>,
     /// What was read from the database about the entities' tables.
     tables: Arc<schema::TableCache>,
+    /// The rate, concurrency and address limits of client policies.
+    gate: Arc<authz::Gate>,
 }
 
 impl Kernel {
@@ -69,6 +78,7 @@ impl Kernel {
         KernelBuilder {
             pool,
             modules: vec![Box::new(builtin::KernelModule)],
+            trusted_proxies: None,
         }
     }
 
@@ -107,11 +117,52 @@ impl Kernel {
     pub(crate) fn tables(&self) -> &schema::TableCache {
         &self.tables
     }
+
+    /// The address a request came from, given the address of its peer
+    /// (`None` when not known) and its `X-Forwarded-For` header: see
+    /// [`authz::Gate::client_address`].
+    pub fn client_address(
+        &self,
+        peer: Option<std::net::IpAddr>,
+        forwarded_for: Option<&str>,
+    ) -> Option<std::net::IpAddr> {
+        self.gate.client_address(peer, forwarded_for)
+    }
+
+    /// Let a request of `actor` in under its client policy's limits: its
+    /// address (`None` when not known, which a policy that names networks
+    /// refuses), its rate at the cost of `cost` requests, and its requests
+    /// in flight. Hold the permit until the request is answered. A refusal
+    /// for an address is recorded through the authenticator, at most once
+    /// a minute per user. The limits hold per server process.
+    pub async fn admit(
+        &self,
+        actor: &Actor,
+        address: Option<std::net::IpAddr>,
+        cost: u32,
+    ) -> std::result::Result<authz::Permit, authz::Refusal> {
+        let admitted = self.gate.admit(actor, address, cost);
+        if let Err(refusal @ authz::Refusal::Address { note: true }) = &admitted {
+            tracing::warn!(user = %actor.user_id, ?address, "a client was refused for its address");
+            if let Some(authenticator) = self.registry.authenticator() {
+                let reason = match address {
+                    Some(address) => format!("{address}: {}", refusal.message()),
+                    None => format!("address not known: {}", refusal.message()),
+                };
+                authenticator.refused(self, actor, &reason).await;
+            }
+        } else if let Err(refusal @ authz::Refusal::TooMany { .. }) = &admitted {
+            tracing::info!(user = %actor.user_id, reason = %refusal.message(), "a client was refused");
+        }
+        admitted
+    }
 }
 
 pub struct KernelBuilder {
     pool: PgPool,
     modules: Vec<Box<dyn Module>>,
+    /// `None`: as `ERPCRAFT_TRUSTED_PROXIES` says.
+    trusted_proxies: Option<Vec<ipnet::IpNet>>,
 }
 
 impl KernelBuilder {
@@ -121,11 +172,26 @@ impl KernelBuilder {
         self
     }
 
+    /// The proxies whose `X-Forwarded-For` header is believed, in place of
+    /// what `ERPCRAFT_TRUSTED_PROXIES` says.
+    pub fn trusted_proxies(mut self, networks: Vec<ipnet::IpNet>) -> Self {
+        self.trusted_proxies = Some(networks);
+        self
+    }
+
     pub fn build(self) -> Result<Kernel> {
+        let trusted = match self.trusted_proxies {
+            Some(networks) => networks,
+            None => match std::env::var(authz::TRUSTED_PROXIES) {
+                Ok(text) => authz::parse_trusted_proxies(&text)?,
+                Err(_) => Vec::new(),
+            },
+        };
         Ok(Kernel {
             pool: self.pool,
             registry: Arc::new(Registry::build(self.modules)?),
             tables: Arc::default(),
+            gate: Arc::new(authz::Gate::new(trusted)),
         })
     }
 }

@@ -1,7 +1,7 @@
 //! Review 9: error messages in German, through the real catalogues of
 //! every module. Each test fails on the code as it is.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

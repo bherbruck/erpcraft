@@ -3,7 +3,7 @@
 //! that a bad row among good ones is caught and named, and that entries
 //! and the close of their period still wait for each other.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

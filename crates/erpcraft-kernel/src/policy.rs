@@ -43,8 +43,11 @@ use uuid::Uuid;
 use crate::command::Ctx;
 use crate::registry::{DecimalMeta, DecimalRole, Registry, ValueSource};
 
-/// The names a policy condition can use.
-const NAMES: [&str; 2] = ["facts", "user"];
+/// The names a policy condition can use: the point's facts, the user as
+/// permission rules see them ([`Actor::rule_user`](crate::Actor::rule_user)),
+/// and who acts as a client ([`Actor::rule_actor`](crate::Actor::rule_actor):
+/// `kind`, `code`, `owner_id`, `credential`).
+const NAMES: [&str; 3] = ["facts", "user", "actor"];
 
 /// What kind of value a fact is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -329,7 +332,8 @@ impl PolicyPoint {
     pub(crate) fn check(&self) -> std::result::Result<(), String> {
         if let Some(condition) = &self.default.condition {
             let expression = self.condition(condition).map_err(|e| e.to_string())?;
-            if !expression.fields_of("user").is_empty() {
+            if !expression.fields_of("user").is_empty() || !expression.fields_of("actor").is_empty()
+            {
                 return Err(format!(
                     "the default of policy point '{}' must depend on facts only, not on the user",
                     self.name
@@ -382,6 +386,7 @@ pub struct Policy<'r> {
     rules: Vec<LoadedRule>,
     default: Option<Result<Expression>>,
     user: Value,
+    actor: Value,
     company_id: Uuid,
     /// Where an approval rule leaves what it needs, and where an approved
     /// run finds what was approved. Shared with the command's context.
@@ -401,7 +406,7 @@ impl Policy<'_> {
     pub fn ruling(&self, facts: Value) -> Result<Ruling> {
         let point = self.point;
         let (facts, shown) = self.facts(facts)?;
-        let variables = json!({ "facts": facts, "user": self.user });
+        let variables = json!({ "facts": facts, "user": self.user, "actor": self.actor });
 
         for rule in &self.rules {
             let holds = match &rule.condition {
@@ -686,6 +691,7 @@ impl<'a> Ctx<'a> {
                 .as_deref()
                 .map(|source| point.condition(source)),
             user: self.actor.rule_user(),
+            actor: self.actor.rule_actor(),
             company_id,
             approval: self.approval.clone(),
         })
@@ -706,8 +712,33 @@ impl<'a> Ctx<'a> {
 /// [`reverse_posting`](crate::document::reverse_posting).
 pub const POSTING_DATE: &str = "posting.date";
 
+/// The policy point asked before a service principal runs any command that
+/// changes something, whatever the command. The kernel declares it, and
+/// the command executor asks it (see `command::run_handler`).
+pub const SERVICE_COMMAND: &str = "service.command";
+
 pub(crate) fn kernel_points() -> Vec<PolicyPoint> {
     vec![
+        PolicyPoint::new(
+            SERVICE_COMMAND,
+            "Asked before a service principal (a program signing in with a token) runs any \
+             command that changes something, in every module. Unless configured otherwise it \
+             is allowed. A rule can refuse what a client should not do, or send it for a \
+             person's approval, for example when `actor.code == 'shop' && facts.action == \
+             'post'`. Asked for the company in the input's company_id (or data.company_id); \
+             without one, only rules for all companies apply, and such a command cannot be \
+             sent for approval.",
+        )
+        .text("command", "The command, such as sales_order.create")
+        .text(
+            "resource",
+            "What the command acts on, such as sales_order or warehouse",
+        )
+        .text(
+            "action",
+            "The last part of the command's name, such as create, update or post",
+        )
+        .refusal("this client may not run this command"),
         PolicyPoint::new(
             POSTING_DATE,
             "Asked for every posting a document makes, in every module, and for every reversal:              may the posting carry this date? Unless configured otherwise any date is accepted              (a closed fiscal period still refuses it, whatever the policy says). A company that              wants to catch typing mistakes refuses dates far from today, for example when              `facts.days_from_today > 7 || facts.days_from_today < -60`, perhaps letting              reversals or one document type through. Today is the date in UTC.",

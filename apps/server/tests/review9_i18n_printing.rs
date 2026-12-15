@@ -1,6 +1,6 @@
 //! Review 9: German printed invoices. Each test fails on the code as it is.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

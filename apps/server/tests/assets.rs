@@ -1,7 +1,7 @@
 //! Fixed assets: capitalised from the ledger, depreciated month by month,
 //! disposed of, and a register that ties to the ledger.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

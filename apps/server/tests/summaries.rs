@@ -1,7 +1,7 @@
 //! What a document's summary copies from the records it links to is shown
 //! only to whoever may read those records.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

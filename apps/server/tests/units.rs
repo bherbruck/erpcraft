@@ -1,7 +1,7 @@
 //! Units of measure: an item kept in one unit, bought and sold in others,
 //! converted exactly into the stock unit for the stock ledger.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

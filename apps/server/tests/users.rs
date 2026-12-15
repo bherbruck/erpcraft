@@ -1,7 +1,7 @@
 //! Administering users: listing them with their roles, changing them,
 //! switching them off, and never losing the last administrator.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{PASSWORD, TestApp};

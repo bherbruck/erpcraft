@@ -3,7 +3,7 @@
 //! differs from the order price, an inactive vendor or customer, a closed
 //! order, and the date of a posting.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec, id};
@@ -920,6 +920,7 @@ async fn policy_points_are_described_for_interfaces_and_agents() {
             SALES_ORDER_CLOSED,
             "sales_order.reopen_on_return",
             "sales_quote.expired",
+            "service.command",
             "stock.count_movement",
             "stock.lot_issue",
             "stock.negative",

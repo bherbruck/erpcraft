@@ -1,7 +1,7 @@
 //! Bank statements: imported from the three formats, matched to what the
 //! books hold, reconciled to the cent, and locked.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, dec, id};

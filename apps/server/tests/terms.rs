@@ -4,7 +4,7 @@
 //! taken back; aging puts what is open in buckets that add up to the
 //! payables and receivables accounts, now and as of a past day.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

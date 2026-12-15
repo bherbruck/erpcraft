@@ -1,6 +1,6 @@
 //! Plain records: what the generic entity layer refuses, and how it says so.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::TestApp;

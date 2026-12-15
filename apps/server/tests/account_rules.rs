@@ -1,7 +1,7 @@
 //! Account rules: one place that says which account stock is carried on,
 //! asked by every module that moves stock.
 
-mod common;
+use crate::common;
 
 use std::collections::BTreeMap;
 

@@ -1,7 +1,7 @@
 //! Review 10: document.blockers shows stock figures and other orders
 //! only to who may read them.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

@@ -1,6 +1,6 @@
 //! Financial reports: balance sheet, income statement and account ledger.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec, id};

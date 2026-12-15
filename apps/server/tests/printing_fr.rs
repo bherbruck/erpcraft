@@ -5,7 +5,7 @@
 //! law asks (SIREN, the VAT identifiers of both parties, the late-payment
 //! penalties and the 40 € recovery indemnity).
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{TestApp, id};

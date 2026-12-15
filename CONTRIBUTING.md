@@ -40,3 +40,20 @@ cargo test -p erpcraft-server --test translations --test error_translations -- -
 
 To see the UI in a language: `ERPCRAFT_E2E_LANGUAGE=<code> bun run e2e sign-in lists documents`
 drives it in that language, reading the UI's words from its catalogue.
+
+## Dependencies
+
+erpcraft is Apache-2.0, so every dependency must carry a permissive licence. All cryptography goes
+through one backend, aws-lc-rs: `ring`, OpenSSL and `native-tls` are banned. `deny.toml` holds both
+rules; check them with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) before adding or
+upgrading a crate:
+
+```sh
+cargo install --locked cargo-deny   # once
+cargo deny check licenses bans
+cargo tree -i ring                  # must print nothing
+```
+
+When a crate offers a choice of crypto backend, pick its `aws-lc-rs` feature. A new licence goes into
+`allow` only if it is permissive. A weak-copyleft licence such as MPL-2.0 goes in as a per-crate
+exception instead, so it can't spread.

@@ -2,7 +2,7 @@
 //! in transit, received at the destination in parts, and reversed, with
 //! the general ledger equal to the stock ledger on every account.
 
-mod common;
+use crate::common;
 
 use axum::http::StatusCode;
 use common::{Company, TestApp, dec, id};
