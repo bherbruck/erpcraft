@@ -10,9 +10,10 @@ use serde_json::{Value, json};
 
 use crate::{Answer, Request, RpcError, Speaking, discover, listed, page};
 
-/// Tools on one page of `tools/list`. The whole list is a few pages; an
-/// agent that does not want it all asks `erpcraft_tools` for one module.
-const PAGE_SIZE: usize = 50;
+/// Tools on one page of `tools/list`. The whole list is a few pages, and
+/// what a person with an everyday role may run fits on one; an agent that
+/// does not want it all asks `erpcraft_tools` for one module.
+pub const PAGE_SIZE: usize = 100;
 
 /// `tools/list`: the two tools for finding one's way first, then every
 /// command the caller could run, by name. The order never changes while

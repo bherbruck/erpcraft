@@ -262,7 +262,7 @@ pub(crate) async fn may_hand_on(
     role_id: Uuid,
     company_id: Option<Uuid>,
 ) -> Result<()> {
-    if ctx.actor.is_admin {
+    if ctx.actor.is_full_admin() {
         return Ok(());
     }
     if user_id == ctx.actor.user_id {
@@ -290,7 +290,7 @@ pub(crate) async fn may_hand_on(
 /// `record.warehouse in user.warehouses` let a user reach, so setting them
 /// is handing on rights.
 pub(crate) async fn may_administer(ctx: &mut Ctx<'_>, user_id: Uuid) -> Result<()> {
-    if ctx.actor.is_admin {
+    if ctx.actor.is_full_admin() {
         return Ok(());
     }
     if user_id == ctx.actor.user_id {
@@ -338,7 +338,7 @@ pub(crate) fn check_role_write(
     before: Option<&Value>,
     data: &Map<String, Value>,
 ) -> Result<()> {
-    if actor.is_admin {
+    if actor.is_full_admin() {
         return Ok(());
     }
     if let Some(permissions) = before.and_then(|b| b.get("permissions")) {
@@ -443,7 +443,7 @@ impl Command for Update {
         if let Some(is_admin) = input.is_admin
             && is_admin != was_admin
         {
-            if !ctx.actor.is_admin {
+            if !ctx.actor.is_full_admin() {
                 return Err(Error::forbidden(
                     "only an administrator can grant or take away administrator rights",
                 ));
@@ -515,7 +515,7 @@ impl Command for SetActive {
         ctx.actor.require_global(UPDATE)?;
         ctx.touch("user", input.id);
         let (is_admin, active) = lock(ctx, input.id).await?;
-        if is_admin && !ctx.actor.is_admin {
+        if is_admin && !ctx.actor.is_full_admin() {
             return Err(Error::forbidden(
                 "only an administrator can switch an administrator on or off",
             ));

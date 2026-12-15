@@ -117,7 +117,7 @@ pub(crate) async fn readable_documents(
     ctx: &mut Ctx<'_>,
     ids: BTreeSet<Uuid>,
 ) -> Result<BTreeSet<Uuid>> {
-    if ctx.actor.is_admin || ids.is_empty() {
+    if ctx.actor.is_full_admin() || ids.is_empty() {
         return Ok(ids);
     }
     let ids: Vec<Uuid> = ids.into_iter().collect();

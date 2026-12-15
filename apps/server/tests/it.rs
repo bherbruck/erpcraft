@@ -224,6 +224,18 @@ mod users;
 mod write_offs;
 #[path = "year_end.rs"]
 mod year_end;
+#[path = "wires.rs"]
+mod wires;
+#[path = "attachments.rs"]
+mod attachments;
+#[path = "acting_person.rs"]
+mod acting_person;
+#[path = "live_updates.rs"]
+mod live_updates;
+#[path = "custom_fields.rs"]
+mod custom_fields;
+#[path = "saved_views.rs"]
+mod saved_views;
 
 /// Every file in tests/ is either a module here or a `[[test]]` of its own,
 /// so a new test file cannot be left out without anyone noticing.

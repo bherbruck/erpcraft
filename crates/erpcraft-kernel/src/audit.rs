@@ -28,6 +28,10 @@ pub struct AuditEntry {
     pub at: DateTime<Utc>,
     pub user_id: Uuid,
     pub user_name: String,
+    /// The person a shared device acted for, when it named one: `user_id`
+    /// is then the device.
+    pub acting_user_id: Option<Uuid>,
+    pub acting_user_name: Option<String>,
     pub command: String,
     /// `ok` or `error`.
     pub outcome: String,
@@ -40,8 +44,9 @@ pub struct AuditEntry {
     pub input: Option<Value>,
 }
 
-const COLUMNS: &str = "a.id, a.at, a.user_id, u.name AS user_name, a.command, a.outcome, \
-                       a.error_code";
+const COLUMNS: &str = "a.id, a.at, a.user_id, u.name AS user_name, a.acting_user_id, \
+                       (SELECT p.name FROM app_user p WHERE p.id = a.acting_user_id) \
+                       AS acting_user_name, a.command, a.outcome, a.error_code";
 
 fn page(limit: Option<i64>, offset: Option<i64>) -> (i64, i64) {
     (

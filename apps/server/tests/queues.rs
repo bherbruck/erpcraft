@@ -315,15 +315,14 @@ async fn queue_commands_are_offered_only_to_who_can_read_a_queue() {
             .map(|c| c.as_str().unwrap().to_owned())
             .collect()
     };
-    // No module declares a queue or a channel: nobody is offered them.
+    // No module declares a channel: nobody is offered the payload
+    // commands. The kernel's one queue (failed wires) is read with
+    // wire:read, which the administrator holds.
     let plain = TestApp::start().await;
     let (_, meta) = plain.get(&plain.admin, "/api/meta").await;
     let commands = offered(&meta);
-    assert!(
-        commands
-            .iter()
-            .all(|c| !c.starts_with("queue.") && !c.starts_with("payload."))
-    );
+    assert!(commands.iter().all(|c| !c.starts_with("payload.")));
+    assert!(commands.iter().any(|c| c == "queue.list"));
     assert!(commands.iter().any(|c| c == "entity.create"));
     plain.stop().await;
 

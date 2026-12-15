@@ -197,6 +197,32 @@ impl FieldAccess {
     pub fn unrestricted(&self) -> bool {
         self.all && self.denied.is_empty()
     }
+
+    /// Whether the custom field `name` is allowed. A rule names every
+    /// custom field of a record as `custom`, and one of them as
+    /// `custom.<name>`.
+    pub fn allows_custom(&self, name: &str) -> bool {
+        let path = format!("custom.{name}");
+        (self.all || self.only.contains("custom") || self.only.contains(&path))
+            && !self.denied.contains("custom")
+            && !self.denied.contains(&path)
+    }
+
+    /// The fields both allow: for a device acting for a person, who may
+    /// use a field only if each of them may.
+    pub fn intersect(self, other: FieldAccess) -> FieldAccess {
+        let only = match (self.all, other.all) {
+            (true, true) => BTreeSet::new(),
+            (true, false) => other.only,
+            (false, true) => self.only,
+            (false, false) => self.only.intersection(&other.only).cloned().collect(),
+        };
+        FieldAccess {
+            all: self.all && other.all,
+            only,
+            denied: self.denied.union(&other.denied).cloned().collect(),
+        }
+    }
 }
 
 /// How far an actor's use of one field goes, across all records.
@@ -248,6 +274,12 @@ pub struct Actor {
     /// no client policy.
     #[serde(skip)]
     pub client: Option<Arc<super::client::ClientPolicy>>,
+    /// The person a shared device acts for, when the device (a service
+    /// principal) named one (see [`crate::acting`]). Every check then
+    /// asks both, so the actor may do only what the device and the person
+    /// may each do. The audit log names both. `None`: the actor acts on
+    /// its own account.
+    pub acting: Option<Box<Actor>>,
 }
 
 /// `pattern` is `resource:action` where either side may be `*`, or a bare `*`.
@@ -298,7 +330,31 @@ impl Actor {
             "code": self.principal.code,
             "owner_id": self.principal.owner_id,
             "credential": self.credential,
+            "acting_person_id": self.acting.as_ref().map(|person| person.user_id),
         })
+    }
+
+    /// The person the actor acts for, if it is a device that named one.
+    pub fn acting_user_id(&self) -> Option<Uuid> {
+        self.acting.as_ref().map(|person| person.user_id)
+    }
+
+    /// Whether the actor acts as an administrator: it is one, and so is
+    /// the person it acts for, if any. Use this, not the `is_admin` field,
+    /// wherever being an administrator skips a check: a device that is an
+    /// administrator does not make the person at it one, nor the other way
+    /// round.
+    pub fn is_full_admin(&self) -> bool {
+        self.is_admin
+            && self
+                .acting
+                .as_ref()
+                .is_none_or(|person| person.is_full_admin())
+    }
+
+    /// Everyone the actor speaks for: itself and the person it acts for.
+    pub fn parties(&self) -> impl Iterator<Item = Uuid> + '_ {
+        std::iter::once(self.user_id).chain(self.acting_user_id())
     }
 
     /// May the actor run `command` at all, as its client policy says?
@@ -307,11 +363,16 @@ impl Actor {
         self.client
             .as_ref()
             .is_none_or(|policy| policy.allows_command(command))
+            && self.acting.as_ref().is_none_or(|person| person.may_run(command))
     }
 
     /// Refuse a command the actor's client policy does not allow.
     pub fn require_command(&self, command: &str) -> Result<()> {
-        super::client::require_command(self.client.as_ref(), command)
+        super::client::require_command(self.client.as_ref(), command)?;
+        match &self.acting {
+            Some(person) => person.require_command(command),
+            None => Ok(()),
+        }
     }
 
     /// How many records one page of a list returns: what was asked, else
@@ -322,7 +383,11 @@ impl Actor {
             Some(size) => max.min(i64::from(size)),
             None => max,
         };
-        asked.unwrap_or(default).clamp(1, max.max(1))
+        let limit = asked.unwrap_or(default).clamp(1, max.max(1));
+        match &self.acting {
+            Some(person) => limit.min(person.page_limit(asked, default, max)),
+            None => limit,
+        }
     }
 
     fn rules<'a>(
@@ -341,7 +406,17 @@ impl Actor {
             .filter(move |(_, rule)| matches(&rule.permission, permission))
     }
 
+    /// The device's answer and, when it acts for a person, the person's:
+    /// both must allow.
     fn decide(&self, permission: &str, target: Target, record: Option<&Value>) -> bool {
+        self.decide_alone(permission, target, record)
+            && self
+                .acting
+                .as_ref()
+                .is_none_or(|person| person.decide(permission, target, record))
+    }
+
+    fn decide_alone(&self, permission: &str, target: Target, record: Option<&Value>) -> bool {
         if !self.in_scope(permission) {
             return false;
         }
@@ -391,6 +466,10 @@ impl Actor {
                 || self
                     .rules(permission, Target::Any)
                     .any(|(_, rule)| rule.effect == Effect::Allow && !rule.broken))
+            && self
+                .acting
+                .as_ref()
+                .is_none_or(|person| person.can_any(permission))
     }
 
     pub fn require(&self, permission: &str, company_id: Uuid) -> Result<()> {
@@ -427,6 +506,14 @@ impl Actor {
 
     /// The fields of `record` the actor may use for `permission`.
     pub fn fields(&self, permission: &str, target: Target, record: &Value) -> FieldAccess {
+        let own = self.fields_alone(permission, target, record);
+        match &self.acting {
+            Some(person) => own.intersect(person.fields(permission, target, record)),
+            None => own,
+        }
+    }
+
+    fn fields_alone(&self, permission: &str, target: Target, record: &Value) -> FieldAccess {
         if self.is_admin {
             return FieldAccess::everything();
         }
@@ -456,16 +543,20 @@ impl Actor {
     /// Does any rule limit fields for `permission`? When none does, there
     /// is nothing to work out per record.
     pub fn limits_fields(&self, permission: &str) -> bool {
-        !self.is_admin
+        (!self.is_admin
             && self
                 .rules(permission, Target::Any)
-                .any(|(_, rule)| rule.fields.is_some())
+                .any(|(_, rule)| rule.fields.is_some()))
+            || self
+                .acting
+                .as_ref()
+                .is_some_and(|person| person.limits_fields(permission))
     }
 
     /// Might `field` be withheld from the actor on some record? Such a
     /// field must not be usable to filter or sort, or its values leak.
     pub fn may_withhold(&self, permission: &str, field: &str) -> bool {
-        !self.is_admin
+        (!self.is_admin
             && field != "id"
             && self.rules(permission, Target::Any).any(|(_, rule)| {
                 match (rule.effect, &rule.fields) {
@@ -473,13 +564,66 @@ impl Actor {
                     (Effect::Allow, Some(fields)) => !fields.iter().any(|f| f == field),
                     _ => false,
                 }
-            })
+            }))
+            || self
+                .acting
+                .as_ref()
+                .is_some_and(|person| person.may_withhold(permission, field))
+    }
+
+    /// [`Actor::may_withhold`] for the custom field `name`, which rules
+    /// name as `custom` (every custom field) or `custom.<name>`.
+    pub fn may_withhold_custom(&self, permission: &str, name: &str) -> bool {
+        let path = format!("custom.{name}");
+        let named = |fields: &Vec<String>| fields.iter().any(|f| f == "custom" || *f == path);
+        (!self.is_admin
+            && self.rules(permission, Target::Any).any(|(_, rule)| {
+                match (rule.effect, &rule.fields) {
+                    (Effect::Deny, Some(fields)) => named(fields),
+                    (Effect::Allow, Some(fields)) => !named(fields),
+                    _ => false,
+                }
+            }))
+            || self
+                .acting
+                .as_ref()
+                .is_some_and(|person| person.may_withhold_custom(permission, name))
+    }
+
+    /// [`Actor::field_reach`] for the custom field `name`, which rules
+    /// name as `custom` (every custom field) or `custom.<name>`.
+    pub fn custom_field_reach(&self, permission: &str, name: &str) -> Reach {
+        let own = self.reach_of(permission, "custom", &format!("custom.{name}"));
+        match (&self.acting, own) {
+            (None, own) | (Some(_), own @ Reach::Never) => own,
+            (Some(person), own) => match person.custom_field_reach(permission, name) {
+                Reach::All => own,
+                narrower => narrower,
+            },
+        }
     }
 
     /// How far the actor's use of `field` goes for `permission`. Meant for
     /// deciding what to show; it errs towards [`Reach::Partial`], and the
     /// precise answer is the one [`Actor::fields`] gives for a record.
     pub fn field_reach(&self, permission: &str, field: &str) -> Reach {
+        let own = self.field_reach_alone(permission, field);
+        match (&self.acting, own) {
+            (None, own) | (Some(_), own @ Reach::Never) => own,
+            (Some(person), own) => match person.field_reach(permission, field) {
+                Reach::All => own,
+                narrower => narrower,
+            },
+        }
+    }
+
+    fn field_reach_alone(&self, permission: &str, field: &str) -> Reach {
+        self.reach_of(permission, field, field)
+    }
+
+    /// How far the actor's use of a field goes that rules name as `field`
+    /// or as `alias`.
+    fn reach_of(&self, permission: &str, field: &str, alias: &str) -> Reach {
         if !self.can_any(permission) {
             return Reach::Never;
         }
@@ -491,7 +635,7 @@ impl Actor {
             let named = rule
                 .fields
                 .as_ref()
-                .is_some_and(|fields| fields.iter().any(|f| f == field));
+                .is_some_and(|fields| fields.iter().any(|f| f == field || f == alias));
             match (rule.effect, &rule.fields) {
                 (Effect::Allow, _) if rule.broken => {}
                 (Effect::Allow, None) => granted = true,
@@ -521,6 +665,26 @@ impl Actor {
     /// With `global_only`, only grants for all companies count: use it when
     /// changing records that all companies share.
     pub fn row_filter(
+        &self,
+        permission: &str,
+        scope: &RowScope<'_>,
+        global_only: bool,
+        binds: &mut Vec<Bind>,
+    ) -> Result<Option<String>> {
+        let own = self.row_filter_alone(permission, scope, global_only, binds)?;
+        let Some(person) = &self.acting else {
+            return Ok(own);
+        };
+        // The rows both reach.
+        Ok(
+            match (own, person.row_filter(permission, scope, global_only, binds)?) {
+                (None, other) | (other, None) => other,
+                (Some(own), Some(other)) => Some(format!("({own}) AND ({other})")),
+            },
+        )
+    }
+
+    fn row_filter_alone(
         &self,
         permission: &str,
         scope: &RowScope<'_>,
@@ -649,6 +813,7 @@ mod tests {
             credential: None,
             principal: Default::default(),
             client: None,
+            acting: None,
             grants: grants
                 .into_iter()
                 .map(|(company_id, items)| Grant {
@@ -841,6 +1006,90 @@ mod tests {
         assert!(
             !user.may_withhold("item:read", "name") && user.may_withhold("item:update", "name")
         );
+    }
+
+    #[test]
+    fn a_device_and_its_person_hold_only_what_both_hold() {
+        // The device: the stock of its own warehouse, every field.
+        let mut device = actor(vec![(
+            None,
+            vec![
+                json!({"allow": "stock:read", "where": "record.warehouse in user.warehouses"}),
+                json!("item:read"),
+                json!("item:update"),
+            ],
+        )]);
+        // The person: stock of company A, items without their cost, no
+        // updates.
+        let person = actor(vec![(
+            Some(A),
+            vec![
+                json!("stock:read"),
+                json!("item:read"),
+                json!({"deny": "item:read", "fields": ["cost"]}),
+            ],
+        )]);
+        device.acting = Some(Box::new(person));
+        let w1 = json!({"warehouse": "W1"});
+        let w2 = json!({"warehouse": "W2"});
+        assert!(device.can_on("stock:read", Target::Company(A), &w1));
+        assert!(!device.can_on("stock:read", Target::Company(A), &w2), "not the device's");
+        assert!(!device.can_on("stock:read", Target::Company(B), &w1), "not the person's");
+        assert!(!device.can_any("item:update"), "the person may not update");
+        let read = device.fields("item:read", Target::Company(A), &json!({}));
+        assert!(read.allows("name") && !read.allows("cost"));
+        assert!(device.may_withhold("item:read", "cost"));
+        assert_eq!(device.field_reach("item:read", "cost"), Reach::Partial);
+        assert_eq!(device.acting_user_id(), Some(Uuid::from_u128(99)));
+        assert_eq!(device.rule_actor()["acting_person_id"], json!(Uuid::from_u128(99)));
+
+        // Rows: the device's condition and the person's company, both.
+        let (sql, binds) = filter(&device, "stock:read").unwrap();
+        assert_eq!(
+            sql.unwrap(),
+            "((((t.warehouse = ANY($1::text[]))))) AND (((t.company_id = $2::uuid)))"
+        );
+        assert_eq!(binds.len(), 2);
+        assert!(filter(&device, "item:update").is_err());
+    }
+
+    #[test]
+    fn an_administrator_acts_as_one_only_with_an_administrator() {
+        let mut device = actor(vec![]);
+        device.is_admin = true;
+        assert!(device.is_full_admin());
+        let mut person = actor(vec![]);
+        person.user_id = Uuid::from_u128(99);
+        device.acting = Some(Box::new(person.clone()));
+        assert!(!device.is_full_admin(), "the person is not one");
+        assert_eq!(
+            device.parties().collect::<Vec<_>>(),
+            [device.user_id, Uuid::from_u128(99)]
+        );
+        person.is_admin = true;
+        device.is_admin = false;
+        device.acting = Some(Box::new(person));
+        assert!(!device.is_full_admin(), "the device is not one");
+    }
+
+    #[test]
+    fn field_access_intersects() {
+        let all = FieldAccess::everything();
+        let some = FieldAccess {
+            all: false,
+            only: ["a".to_owned(), "b".to_owned()].into(),
+            denied: ["b".to_owned()].into(),
+        };
+        let other = FieldAccess {
+            all: false,
+            only: ["a".to_owned(), "c".to_owned()].into(),
+            denied: BTreeSet::new(),
+        };
+        let both = some.clone().intersect(all.clone());
+        assert!(both.allows("a") && !both.allows("b") && !both.allows("c"));
+        let both = some.intersect(other);
+        assert!(both.allows("a") && !both.allows("c") && both.allows("id"));
+        assert!(all.clone().intersect(all).unrestricted());
     }
 
     #[test]

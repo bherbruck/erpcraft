@@ -115,6 +115,28 @@ pub trait Module: Send + Sync + 'static {
     fn queues(&self) -> Vec<crate::queue::QueueMeta> {
         vec![]
     }
+
+    /// Which zone the module is in: the ledger zone unless it says
+    /// otherwise. Only a silo-zone module can be turned off for a company,
+    /// and a silo-zone module knows no other module. See [`crate::zone`].
+    fn zone(&self) -> crate::zone::Zone {
+        crate::zone::Zone::Ledger
+    }
+
+    /// Modules this one uses when they are installed and does without when
+    /// they are not: asked with [`Registry::has_module`] or
+    /// [`Registry::has_command`]. One that is installed must be registered
+    /// before this one.
+    fn optional_dependencies(&self) -> Vec<&'static str> {
+        vec![]
+    }
+
+    /// The events the module publishes itself with [`Ctx::publish`]
+    /// (`crate::Ctx::publish`), listed in `meta.describe`. See
+    /// [`crate::events`].
+    fn events(&self) -> Vec<crate::events::EventSpec> {
+        vec![]
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -1039,6 +1061,10 @@ pub struct ModuleInfo {
     /// What the module is called in a menu: "General ledger".
     pub label: String,
     pub depends_on: Vec<String>,
+    /// See [`Module::zone`].
+    pub zone: crate::zone::Zone,
+    /// See [`Module::optional_dependencies`].
+    pub optional_depends_on: Vec<String>,
 }
 
 /// Everything an interface needs to render or call the system.
@@ -1060,6 +1086,18 @@ pub struct Description {
     pub payload_channels: Vec<crate::payload::PayloadChannel>,
     /// The queues of what a person must look at (`queue.list`).
     pub queues: Vec<crate::queue::QueueMeta>,
+    /// The events the outbox carries, which wires and subscribers react
+    /// to: one per command that changes something, and those modules
+    /// publish themselves. See [`crate::events`].
+    pub events: Vec<crate::events::EventMeta>,
+    /// The schema of a command event's payload.
+    pub event_envelope: serde_json::Value,
+    /// What may change in a published event, and what may not.
+    pub event_promise: String,
+    /// The fields a company added to entities and document types without
+    /// a build, that the caller could read: read and written under
+    /// `custom`, listed as `custom.<name>`. See [`crate::custom_field`].
+    pub custom_fields: Vec<crate::custom_field::CustomField>,
 }
 
 /// A ledger as an interface sees it.
@@ -1091,6 +1129,10 @@ pub struct Registry {
     schedules: Vec<(&'static str, crate::scheduler::ScheduleSpec)>,
     payload_channels: BTreeMap<String, crate::payload::PayloadChannel>,
     queues: BTreeMap<String, crate::queue::QueueMeta>,
+    /// The module of each subscriber, by the subscriber's name.
+    subscriber_modules: BTreeMap<&'static str, &'static str>,
+    /// The events modules publish themselves, with the module of each.
+    events: Vec<(&'static str, crate::events::EventSpec)>,
 }
 
 pub(crate) fn is_ident(s: &str) -> bool {
@@ -1123,6 +1165,8 @@ impl Registry {
             schedules: vec![],
             payload_channels: BTreeMap::new(),
             queues: BTreeMap::new(),
+            subscriber_modules: BTreeMap::new(),
+            events: vec![],
         };
         let mut seen = BTreeSet::new();
 
@@ -1147,7 +1191,20 @@ impl Registry {
                 name: name.into(),
                 label: module.label(),
                 depends_on: module.depends_on().iter().map(|d| d.to_string()).collect(),
+                zone: module.zone(),
+                optional_depends_on: module
+                    .optional_dependencies()
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect(),
             });
+            for spec in module.events() {
+                crate::events::check_spec(name, &spec).map_err(bad)?;
+                if reg.events.iter().any(|(_, e)| e.name == spec.name) {
+                    return Err(bad(format!("event '{}' is declared twice", spec.name)));
+                }
+                reg.events.push((name, spec));
+            }
             reg.migrations.push(MigrationSet {
                 module: name.into(),
                 migrations: module.migrations(),
@@ -1277,6 +1334,7 @@ impl Registry {
                         "subscriber '{subscriber_name}' is registered twice"
                     )));
                 }
+                reg.subscriber_modules.insert(subscriber_name, name);
                 reg.subscribers.push(subscriber);
             }
             if let Some(authenticator) = module.authenticator() {
@@ -1385,6 +1443,7 @@ impl Registry {
         }
         reg.check_references()?;
         crate::scheduler::check_specs(&reg)?;
+        reg.check_optional_dependencies()?;
         crate::payload::fit_store_input(&mut reg);
         // Catalogues from a folder, over the built-in ones: a translator's
         // file tried without building.
@@ -1763,6 +1822,15 @@ impl Registry {
                 .filter(|q| keep(&q.module))
                 .cloned()
                 .collect(),
+            events: self
+                .event_list()
+                .into_iter()
+                .filter(|e| keep(&e.module))
+                .collect(),
+            event_envelope: crate::events::envelope_schema(),
+            event_promise: crate::events::PROMISE.to_owned(),
+            // Read from the database; `meta.describe` fills them in.
+            custom_fields: Vec::new(),
         }
     }
 
@@ -2021,6 +2089,111 @@ fn check_doc_type(meta: &DocTypeMeta) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// ------------------------------------------------- zones and optional modules
+
+impl Registry {
+    /// Whether a module of this name is installed.
+    pub fn has_module(&self, name: &str) -> bool {
+        self.modules.iter().any(|m| m.name == name)
+    }
+
+    /// Whether a command of this name is installed: what a module asks
+    /// before it offers what needs a module it can do without.
+    pub fn has_command(&self, name: &str) -> bool {
+        self.commands.contains_key(name)
+    }
+
+    /// The installed modules, in the order they were registered.
+    pub fn modules(&self) -> &[ModuleInfo] {
+        &self.modules
+    }
+
+    pub fn module(&self, name: &str) -> Option<&ModuleInfo> {
+        self.modules.iter().find(|m| m.name == name)
+    }
+
+    /// The zone of a module; `None` when it is not installed.
+    pub fn zone_of(&self, module: &str) -> Option<crate::zone::Zone> {
+        self.module(module).map(|m| m.zone)
+    }
+
+    /// The module that registered a subscriber.
+    pub fn subscriber_module(&self, subscriber: &str) -> Option<&'static str> {
+        self.subscriber_modules.get(subscriber).copied()
+    }
+
+    /// Every published event: one per command that changes something, then
+    /// those modules publish themselves.
+    pub fn event_list(&self) -> Vec<crate::events::EventMeta> {
+        use crate::events::{EventKind, EventMeta, Stability};
+        let mut events: Vec<EventMeta> = self
+            .commands
+            .values()
+            .filter(|c| !c.meta.read_only)
+            .map(|c| EventMeta {
+                name: c.meta.name.clone(),
+                module: c.meta.module.clone(),
+                kind: EventKind::Command,
+                description: format!(
+                    "{} changed something, and the change committed.",
+                    c.meta.name
+                ),
+                emitted_by: vec![c.meta.name.clone()],
+                carries_input: !c.meta.sensitive,
+                payload_schema: None,
+                stability: Stability::Stable,
+            })
+            .collect();
+        events.extend(self.events.iter().map(|(module, spec)| EventMeta {
+            name: spec.name.to_owned(),
+            module: (*module).to_owned(),
+            kind: EventKind::Module,
+            description: spec.description.to_owned(),
+            emitted_by: spec.emitted_by.iter().map(|c| c.to_string()).collect(),
+            carries_input: true,
+            payload_schema: Some(spec.payload_schema.clone()),
+            stability: spec.stability,
+        }));
+        events
+    }
+
+    /// Whether `topic` is an event something can publish: a command that
+    /// changes something, an event a module declares, or one named after
+    /// an installed module (`module.event`) that it publishes undeclared.
+    pub fn is_event(&self, topic: &str) -> bool {
+        if self.commands.get(topic).is_some_and(|c| !c.meta.read_only) {
+            return true;
+        }
+        if self.events.iter().any(|(_, e)| e.name == topic) {
+            return true;
+        }
+        topic.contains('.')
+            && topic.split('.').all(is_ident)
+            && topic
+                .split('.')
+                .next()
+                .is_some_and(|module| self.has_module(module))
+    }
+
+    /// An optional dependency that is installed must be registered before
+    /// the module that uses it, as a required one must.
+    fn check_optional_dependencies(&self) -> Result<()> {
+        for (index, module) in self.modules.iter().enumerate() {
+            for dep in &module.optional_depends_on {
+                if let Some(at) = self.modules.iter().position(|m| &m.name == dep)
+                    && at > index
+                {
+                    return Err(bad(format!(
+                        "module '{}' can use '{dep}', which must then be registered before it",
+                        module.name
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

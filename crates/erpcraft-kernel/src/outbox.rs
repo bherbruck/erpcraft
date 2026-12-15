@@ -148,15 +148,35 @@ async fn deliver(kernel: &Kernel, event: &Event) -> std::result::Result<(), Stri
             .fetch_all(kernel.pool())
             .await
             .map_err(|e| e.to_string())?;
+    let company = crate::events::company_of(&event.payload);
     for subscriber in subscribers {
         let name = subscriber.name();
         if done.iter().any(|d| d == name) {
             continue;
         }
-        subscriber
-            .handle(kernel, event)
+        // A silo-zone module turned off for the event's company passes
+        // the event by, for good: it is not handed over when turned on.
+        let off = match (company, kernel.registry().subscriber_module(name)) {
+            (Some(company), Some(module))
+                if kernel.registry().zone_of(module) == Some(crate::zone::Zone::Silo) =>
+            {
+                let mut conn = kernel.pool().acquire().await.map_err(|e| e.to_string())?;
+                crate::zone::is_off(kernel.registry(), &mut conn, module, company)
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+            _ => false,
+        };
+        if !off {
+            // What the subscriber runs carries the event's cause on, so a
+            // chain of wires is not broken by a subscriber between them.
+            crate::command::with_cause(
+                Some(crate::events::inherited_cause(event.id, &event.payload)),
+                subscriber.handle(kernel, event),
+            )
             .await
             .map_err(|e| format!("{name}: {e}"))?;
+        }
         sqlx::query(
             "INSERT INTO outbox_delivery (event_id, subscriber) VALUES ($1, $2)
              ON CONFLICT DO NOTHING",

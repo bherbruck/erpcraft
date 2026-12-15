@@ -20,6 +20,10 @@ pub struct Retention {
     /// The record of schedules' runs (what each run did is in the audit
     /// log, which is kept).
     pub schedule_run_hours: i32,
+    /// The log of wires' runs that are done (what each run did is in the
+    /// audit log). A run that failed and waits for a person, or that will
+    /// be tried again, is kept however old.
+    pub wire_run_hours: i32,
 }
 
 impl Default for Retention {
@@ -29,6 +33,7 @@ impl Default for Retention {
             idempotency_hours: 24,
             published_event_hours: 24 * 30,
             schedule_run_hours: 24 * 90,
+            wire_run_hours: 24 * 90,
         }
     }
 }
@@ -38,10 +43,11 @@ pub struct Cleaned {
     pub idempotency_keys: u64,
     pub events: u64,
     pub schedule_runs: u64,
+    pub wire_runs: u64,
 }
 
 /// Delete expired idempotency keys, old delivered events and old records
-/// of schedules' runs.
+/// of schedules' and wires' runs.
 pub async fn clean(kernel: &Kernel, retention: Retention) -> Result<Cleaned> {
     // A key whose caller's client policy says how long it is kept carries
     // its own expiry; any other is kept as long as `retention` says.
@@ -69,9 +75,19 @@ pub async fn clean(kernel: &Kernel, retention: Retention) -> Result<Cleaned> {
     .execute(kernel.pool())
     .await?
     .rows_affected();
+    let wire_runs = sqlx::query(
+        "DELETE FROM wire_run
+         WHERE status IN ('ok', 'approval', 'refused', 'skipped')
+           AND started_at < now() - make_interval(hours => $1)",
+    )
+    .bind(retention.wire_run_hours)
+    .execute(kernel.pool())
+    .await?
+    .rows_affected();
     Ok(Cleaned {
         idempotency_keys,
         events,
         schedule_runs,
+        wire_runs,
     })
 }

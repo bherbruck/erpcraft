@@ -66,6 +66,8 @@ use erpcraft_kernel::{Actor, Error, Kernel, command};
 use serde_json::{Value, json};
 
 pub use prompts::prompt_commands;
+/// Tools on one page of `tools/list`.
+pub use tools::PAGE_SIZE as TOOLS_PAGE_SIZE;
 
 /// The revision this server is built to.
 pub const CURRENT_VERSION: &str = "2026-07-28";
@@ -414,6 +416,17 @@ async fn handle(
     let actor = match token {
         Some(token) => server.kernel.authenticate(token).await,
         None => Err(Error::Unauthorized),
+    };
+    // A shared device naming the person at it, as over HTTP. A device
+    // that may not name one is refused as unauthenticated.
+    let actor = match (actor, header(&headers, erpcraft_kernel::acting::HEADER)) {
+        (Ok(device), Some(person)) => {
+            match erpcraft_kernel::acting::act_for(&server.kernel, device, person).await {
+                Err(Error::Forbidden(_)) => Err(Error::Unauthorized),
+                other => other,
+            }
+        }
+        (actor, _) => actor,
     };
     let actor = match actor {
         Ok(actor) => actor,

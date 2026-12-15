@@ -150,6 +150,9 @@ pub struct ApprovalRequest {
     pub input: Value,
     /// Who asked.
     pub requested_by: Uuid,
+    /// The person at the shared device that asked, when the device named
+    /// one.
+    pub acting_user_id: Option<Uuid>,
     #[sqlx(default)]
     /// Their name.
     pub requested_by_name: Option<String>,
@@ -196,7 +199,7 @@ pub struct DecisionView {
     pub decided_at: DateTime<Utc>,
 }
 
-const COLUMNS: &str = "r.id, r.company_id, r.command, r.input, r.requested_by,
+const COLUMNS: &str = "r.id, r.company_id, r.command, r.input, r.requested_by, r.acting_user_id,
     u.name AS requested_by_name, r.requested_at, r.point, r.rule_id, r.shown_facts, r.message,
     r.approver_role_id, r.approver_permission, r.approvals_needed, r.expires_at,
     CASE WHEN r.status = 'pending' AND r.expires_at <= now() THEN 'expired' ELSE r.status END
@@ -294,6 +297,7 @@ pub(crate) async fn request(
         command: command.into(),
         input: input.clone(),
         requested_by: actor.user_id,
+        acting_user_id: actor.acting_user_id(),
         requested_by_name: Some(actor.name.clone()),
         requested_at: Utc::now(),
         point: needed.point.clone(),
@@ -316,7 +320,8 @@ pub(crate) async fn request(
     let mut tx = kernel.pool().begin().await?;
     let existing: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM approval_request
-         WHERE requested_by = $1 AND command = $2 AND status = 'pending' AND expires_at > now()
+         WHERE requested_by = $1 AND acting_user_id IS NOT DISTINCT FROM $5 AND command = $2
+           AND status = 'pending' AND expires_at > now()
            AND (input = $3 OR (idempotency_key IS NOT NULL AND idempotency_key = $4))
          ORDER BY requested_at DESC LIMIT 1",
     )
@@ -324,6 +329,7 @@ pub(crate) async fn request(
     .bind(command)
     .bind(input)
     .bind(idempotency_key)
+    .bind(actor.acting_user_id())
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(id) = existing {
@@ -350,9 +356,9 @@ pub(crate) async fn request(
         "INSERT INTO approval_request (id, company_id, command, input, requested_by,
              idempotency_key, point, rule_id, facts, shown_facts, message, approver_role_id,
              approver_permission, approvals_needed, expires_at, needs, target_id,
-             target_version, scopes)
+             target_version, scopes, acting_user_id, acting_scopes, cause)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                 $18, $19)",
+                 $18, $19, $20, $21, $22)",
     )
     .bind(id)
     .bind(draft.company_id)
@@ -373,13 +379,24 @@ pub(crate) async fn request(
     .bind(target.map(|(id, _)| id))
     .bind(target.map(|(_, version)| version))
     .bind(actor.scopes.as_ref().map(|scopes| json!(scopes)))
+    .bind(actor.acting_user_id())
+    .bind(
+        actor
+            .acting
+            .as_ref()
+            .and_then(|person| person.scopes.as_ref())
+            .map(|scopes| json!(scopes)),
+    )
+    // What set the command off, when a wire did: the approved run carries
+    // it on, so a chain of wires stays bounded across an approval.
+    .bind(crate::command::cause_of(origin))
     .execute(&mut *tx)
     .await?;
     let audit_id = new_id();
     sqlx::query(
         "INSERT INTO audit_log (id, user_id, command, input, outcome, error_code, error_message,
-             origin)
-         VALUES ($1, $2, $3, $4, 'error', 'pending_approval', $5, $6)",
+             origin, acting_user_id)
+         VALUES ($1, $2, $3, $4, 'error', 'pending_approval', $5, $6, $7)",
     )
     .bind(audit_id)
     .bind(actor.user_id)
@@ -390,6 +407,7 @@ pub(crate) async fn request(
     ))
     .bind(format!("sent for approval ({})", draft.point))
     .bind(origin.to_string())
+    .bind(actor.acting_user_id())
     .execute(&mut *tx)
     .await?;
     sqlx::query(
@@ -421,6 +439,7 @@ async fn outbox(
             "point": request.point,
             "message": request.message,
             "requested_by": request.requested_by,
+            "acting_user_id": request.acting_user_id,
             "status": request.status,
             "by": by.map(|a| a.user_id),
             "approvers": {
@@ -442,16 +461,33 @@ async fn qualifies(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<bool>
     Ok(standing(ctx, request).await?.is_some())
 }
 
-/// Whether `actor` may decide the request in their own right.
+/// Whether `actor` asked for the request: the device or the person at
+/// it is the one who asked or the person who stood at the device that
+/// asked, either way round.
+fn asked(actor: &Actor, request: &ApprovalRequest) -> bool {
+    actor
+        .parties()
+        .any(|party| party == request.requested_by || Some(party) == request.acting_user_id)
+}
+
+/// Whether `actor` may decide the request in their own right. A device
+/// acting for a person qualifies only if both do: the person holds the
+/// approver role or permission as well, with a credential not limited to
+/// some permissions.
 async fn in_own_right(
     conn: &mut crate::PgConnection,
     actor: &Actor,
     request: &ApprovalRequest,
 ) -> Result<bool> {
-    if actor.user_id == request.requested_by {
+    if asked(actor, request) {
         return Ok(false);
     }
-    if actor.is_admin {
+    if let Some(person) = &actor.acting
+        && !Box::pin(in_own_right(&mut *conn, person, request)).await?
+    {
+        return Ok(false);
+    }
+    if actor.is_full_admin() {
         return Ok(true);
     }
     if let Some(permission) = &request.approver_permission
@@ -481,24 +517,30 @@ async fn in_own_right(
 /// The requester never decides their own request, in person or by proxy,
 /// and a delegation is followed one step only.
 async fn standing(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<Option<Option<Uuid>>> {
-    if ctx.actor.user_id == request.requested_by {
+    if asked(ctx.actor, request) {
         return Ok(None);
     }
     if in_own_right(&mut *ctx.conn, ctx.actor, request).await? {
         return Ok(Some(None));
     }
-    if ctx.actor.scopes.is_some() {
+    // A delegation is a person's, given to a person: a device does not
+    // take it up, whoever stands at it.
+    if ctx.actor.scopes.is_some() || ctx.actor.acting.is_some() {
         return Ok(None);
     }
     let delegators: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT d.user_id FROM approval_delegation d
          JOIN app_user u ON u.id = d.user_id AND u.active
          WHERE d.delegate_id = $1 AND $3 BETWEEN d.starts_on AND d.ends_on
-           AND d.ended_at IS NULL AND d.user_id <> $2
+           AND d.ended_at IS NULL AND d.user_id <> ALL($2)
          ORDER BY d.user_id",
     )
     .bind(ctx.actor.user_id)
-    .bind(request.requested_by)
+    .bind(
+        std::iter::once(request.requested_by)
+            .chain(request.acting_user_id)
+            .collect::<Vec<Uuid>>(),
+    )
     // Days are UTC days, as a delegation's first and last days are given.
     .bind(Utc::now().date_naive())
     .fetch_all(&mut *ctx.conn)
@@ -623,9 +665,10 @@ impl Command for List {
         let limit = input.limit.unwrap_or(50).clamp(1, 200);
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT r.id FROM approval_request r
-             WHERE ($1 <> 'mine' OR r.requested_by = $2)
+             WHERE ($1 <> 'mine' OR r.requested_by = $2 OR r.acting_user_id = $2)
                AND ($1 <> 'to_approve' OR (r.status = 'pending' AND r.expires_at > now()
-                    AND r.requested_by <> $2
+                    AND r.requested_by <> ALL($3)
+                    AND (r.acting_user_id IS NULL OR r.acting_user_id <> ALL($3))
                     AND NOT EXISTS (SELECT 1 FROM approval_decision d
                                     WHERE d.request_id = r.id AND d.user_id = $2)))
              ORDER BY r.requested_at DESC LIMIT 1000",
@@ -636,6 +679,7 @@ impl Command for List {
             Scope::All => "all",
         })
         .bind(ctx.actor.user_id)
+        .bind(ctx.actor.parties().collect::<Vec<Uuid>>())
         .fetch_all(&mut *ctx.conn)
         .await?;
         let mut items = vec![];
@@ -670,6 +714,7 @@ struct RequestRef {
 /// or they read all requests.
 async fn visible(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<bool> {
     Ok(request.requested_by == ctx.actor.user_id
+        || request.acting_user_id == Some(ctx.actor.user_id)
         || ctx.actor.can_global("approval:read")
         || request
             .decisions
@@ -717,7 +762,9 @@ async fn decidable(ctx: &mut Ctx<'_>, id: Uuid) -> Result<(ApprovalRequest, Opti
         ));
     }
     let request = load(&mut *ctx.conn, id, true).await?;
-    if request.requested_by == ctx.actor.user_id {
+    // Neither the device nor the person at it decides what either asked
+    // for, at the device or signed in on their own.
+    if asked(ctx.actor, &request) {
         return Err(Error::forbidden(
             "nobody approves or rejects their own request",
         ));
@@ -749,6 +796,7 @@ async fn decidable(ctx: &mut Ctx<'_>, id: Uuid) -> Result<(ApprovalRequest, Opti
             .await?
             .flatten();
     if authority == request.requested_by
+        || Some(authority) == request.acting_user_id
         || owner.is_some_and(|owner| owner == ctx.actor.user_id || owner == authority)
     {
         return Err(Error::forbidden(
@@ -844,20 +892,35 @@ impl Command for Approve {
     }
 }
 
+/// Scopes kept on a request, as a credential had them. A list that cannot
+/// be read refuses the run rather than running it unlimited.
+fn stored_scopes(scopes: Option<Value>) -> Result<Option<Vec<String>>> {
+    match scopes {
+        None | Some(Value::Null) => Ok(None),
+        Some(scopes) => serde_json::from_value(scopes).map(Some).map_err(|_| {
+            Error::forbidden(
+                "the scopes of the credential the request was made with are unreadable",
+            )
+        }),
+    }
+}
+
 /// Run the approved command as its requester, inside the approval's
 /// transaction behind a savepoint: a run that is refused leaves the
 /// decisions, and the request says why it did not run.
 async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()> {
     #[allow(clippy::type_complexity)]
-    let (facts, needs, target_id, target_version, scopes): (
+    let (facts, needs, target_id, target_version, scopes, acting_scopes, cause): (
         Value,
         Option<Value>,
         Option<Uuid>,
         Option<i32>,
         Option<Value>,
+        Option<Value>,
+        Option<Value>,
     ) = sqlx::query_as(
-        "SELECT facts, needs, target_id, target_version, scopes FROM approval_request
-         WHERE id = $1",
+        "SELECT facts, needs, target_id, target_version, scopes, acting_scopes, cause
+         FROM approval_request WHERE id = $1",
     )
     .bind(request.id)
     .fetch_one(&mut *ctx.conn)
@@ -899,9 +962,40 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
     }
     let kernel = ctx.kernel;
     let entry = kernel.registry().command(&request.command)?;
-    // As the requester, and capped by the credential they asked with.
-    let scopes: Option<Vec<String>> = scopes.and_then(|s| serde_json::from_value(s).ok());
-    let requester = load_actor(kernel.pool(), request.requested_by, scopes).await;
+    // As the requester, and capped by the credential they asked with: a
+    // device that named a person is that device acting for that person
+    // again, capped by both credentials, so the run holds only what both
+    // hold, as the request did.
+    let mut requester = match stored_scopes(scopes) {
+        Ok(scopes) => load_actor(kernel.pool(), request.requested_by, scopes).await,
+        Err(error) => Err(error),
+    };
+    if let (Some(person), Ok(device)) = (request.acting_user_id, &mut requester) {
+        let loaded = match stored_scopes(acting_scopes) {
+            Ok(scopes) => load_actor(kernel.pool(), person, scopes).await,
+            Err(error) => Err(error),
+        };
+        requester = match loaded {
+            Ok(person) if device.principal.is_service() && !person.principal.is_service() => {
+                device.acting = Some(Box::new(person));
+                Ok(device.clone())
+            }
+            Ok(_) => Err(Error::forbidden(
+                "the device no longer acts for the person who asked",
+            )),
+            Err(error) => Err(error),
+        };
+    }
+    // What the approving command published before this run is its own,
+    // not the run's: set it aside while the run's audit record is written,
+    // so that the record takes only the run's events.
+    let waiting: Option<String> =
+        sqlx::query_scalar("SELECT current_setting('erpcraft.unlinked_events', true)")
+            .fetch_one(&mut *ctx.conn)
+            .await?;
+    sqlx::query("SELECT set_config('erpcraft.unlinked_events', '', true)")
+        .execute(&mut *ctx.conn)
+        .await?;
     sqlx::query("SAVEPOINT approval_run")
         .execute(&mut *ctx.conn)
         .await?;
@@ -910,6 +1004,9 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
         asks,
     });
     let (outcome, touched) = match &requester {
+        Err(Error::Forbidden(reason)) => {
+            (Err(Error::Forbidden(reason.clone())), Default::default())
+        }
         Err(_) => (
             Err(Error::forbidden(
                 "the person who asked can no longer sign in",
@@ -957,14 +1054,15 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
             // shows both who asked and who approved.
             let audit_id = new_id();
             sqlx::query(
-                "INSERT INTO audit_log (id, user_id, command, input, origin)
-                 VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO audit_log (id, user_id, command, input, origin, acting_user_id)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
             )
             .bind(audit_id)
             .bind(request.requested_by)
             .bind(&request.command)
             .bind(crate::command::recorded(&entry.meta, &request.input))
             .bind(Origin::Approval.to_string())
+            .bind(request.acting_user_id)
             .execute(&mut *ctx.conn)
             .await?;
             let mut subjects = touched.clone();
@@ -973,7 +1071,7 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
             for (resource, id) in &touched {
                 ctx.touch(resource, *id);
             }
-            let payload = match crate::command::recorded(&entry.meta, &request.input) {
+            let mut payload = match crate::command::recorded(&entry.meta, &request.input) {
                 None => json!({ "command": request.command, "user_id": request.requested_by,
                         "approval_request_id": request.id, "approved_by": decided_by }),
                 Some(input) => json!({ "command": request.command, "user_id": request.requested_by,
@@ -981,6 +1079,12 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
                         "output": crate::command::outbox_output(&entry.meta, &output),
                         "approval_request_id": request.id, "approved_by": decided_by }),
             };
+            if let Some(person) = request.acting_user_id {
+                payload["acting_user_id"] = json!(person);
+            }
+            if let Some(cause) = cause.filter(|c| !c.is_null()) {
+                payload["cause"] = cause;
+            }
             sqlx::query("INSERT INTO outbox_event (id, topic, payload) VALUES ($1, $2, $3)")
                 .bind(new_id())
                 .bind(&request.command)
@@ -1012,6 +1116,16 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
             .await?;
         }
     }
+    // Back to the approving command, for its own audit record.
+    sqlx::query(
+        "SELECT set_config('erpcraft.unlinked_events',
+             concat_ws(',', nullif($1, ''),
+                       nullif(current_setting('erpcraft.unlinked_events', true), '')),
+             true)",
+    )
+    .bind(waiting)
+    .execute(&mut *ctx.conn)
+    .await?;
     Ok(())
 }
 

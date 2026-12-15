@@ -106,7 +106,8 @@ pub async fn load_actor(
                             'max_concurrent', p.max_concurrent,
                             'allowed_cidrs', p.allowed_cidrs::text[],
                             'max_page_size', p.max_page_size,
-                            'idempotency_hours', p.idempotency_hours)
+                            'idempotency_hours', p.idempotency_hours,
+                            'require_acting_person', p.require_acting_person)
                  FROM client_policy p WHERE p.user_id = u.id) AS policy
          FROM app_user u
          LEFT JOIN role_assignment ra ON ra.user_id = u.id
@@ -159,6 +160,7 @@ pub async fn load_actor(
             owner_id: user.owner_id,
         },
         client: user.policy.map(|policy| Arc::new(policy.0)),
+        acting: None,
     })
 }
 

@@ -20,8 +20,9 @@ use serde_json::{Value, json};
 use sqlx::Arguments;
 use uuid::Uuid;
 
-use crate::authz::{RowScope, Target};
+use crate::authz::{FieldAccess, RowScope, Target};
 use crate::command::Ctx;
+use crate::custom_field::{self, Defs, KEY as CUSTOM};
 use crate::entity::{
     DEFAULT_LIMIT, MAX_LIMIT, Page, SortKey, arguments, caller_condition, like_pattern, sort_key,
 };
@@ -51,6 +52,13 @@ pub struct Document {
     /// `summary` of the type in `meta.describe`. A figure that is not
     /// known yet, such as a value that posting sets, is null.
     pub summary: Value,
+    /// The custom fields of the header (`custom_fields` in
+    /// `meta.describe`), as the reader may read them. Absent where the
+    /// type has none. Not read with the row: [`redact_summaries`] fills it
+    /// in for a reader.
+    #[sqlx(skip)]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub custom: Value,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
@@ -392,6 +400,7 @@ pub async fn refresh_missing_summaries_batch(
         credential: None,
         principal: Default::default(),
         client: None,
+        acting: None,
     };
     let mut tx = kernel.pool().begin().await?;
     let mut ctx = Ctx::internal(&mut tx, &actor, kernel, "document.refresh_summaries");
@@ -616,7 +625,15 @@ fn clean_memo(memo: Option<String>) -> Option<String> {
 ///
 /// First each type corrects what changes with the date alone; see
 /// [`DocumentHandler::as_read`].
+///
+/// Then the custom fields of each header are filled in as the reader may
+/// read them; see [`crate::custom_field`].
 pub async fn redact_summaries(ctx: &mut Ctx<'_>, docs: &mut [&mut Document]) -> Result<()> {
+    redact_linked_summaries(ctx, docs).await?;
+    present_custom(ctx, docs).await
+}
+
+async fn redact_linked_summaries(ctx: &mut Ctx<'_>, docs: &mut [&mut Document]) -> Result<()> {
     let kernel = ctx.kernel;
     for doc in docs.iter_mut() {
         if let Ok(entry) = kernel.registry().doc_type(&doc.doc_type) {
@@ -625,7 +642,7 @@ pub async fn redact_summaries(ctx: &mut Ctx<'_>, docs: &mut [&mut Document]) -> 
             doc.summary = summary;
         }
     }
-    if ctx.actor.is_admin || docs.is_empty() {
+    if ctx.actor.is_full_admin() || docs.is_empty() {
         return Ok(());
     }
     let Ok(entry) = kernel.registry().doc_type(&docs[0].doc_type) else {
@@ -679,6 +696,392 @@ pub async fn redact_summaries(ctx: &mut Ctx<'_>, docs: &mut [&mut Document]) -> 
     Ok(())
 }
 
+/// The fields of a document's header the reader may use for `action`, by
+/// the rules of their roles.
+fn header_access(ctx: &Ctx<'_>, doc: &Document, action: &str) -> FieldAccess {
+    let permission = format!("{}:{action}", doc.doc_type);
+    if ctx.actor.limits_fields(&permission) {
+        ctx.actor.fields(
+            &permission,
+            Target::Company(doc.company_id),
+            &rule_record(doc),
+        )
+    } else {
+        FieldAccess::everything()
+    }
+}
+
+/// Fill in the custom fields of each header as the reader may read them.
+async fn present_custom(ctx: &mut Ctx<'_>, docs: &mut [&mut Document]) -> Result<()> {
+    if docs.is_empty() {
+        return Ok(());
+    }
+    let defs = custom_field::defs(ctx.kernel, &mut *ctx.conn).await?;
+    let types: BTreeSet<String> = docs.iter().map(|d| d.doc_type.clone()).collect();
+    for doc_type in types {
+        let fields = defs.shown(&doc_type, None);
+        if fields.is_empty() {
+            continue;
+        }
+        let ids: Vec<Uuid> = docs
+            .iter()
+            .filter(|d| d.doc_type == doc_type)
+            .map(|d| d.id)
+            .collect();
+        let stored: Vec<(Uuid, Value)> =
+            sqlx::query_as("SELECT id, custom FROM document WHERE id = ANY($1)")
+                .bind(&ids)
+                .fetch_all(&mut *ctx.conn)
+                .await?;
+        let mut stored: BTreeMap<Uuid, Value> = stored.into_iter().collect();
+        {
+            let mut maps: Vec<&mut serde_json::Map<String, Value>> =
+                stored.values_mut().filter_map(Value::as_object_mut).collect();
+            custom_field::hide_unreadable_links(ctx, &fields, &mut maps).await?;
+        }
+        for doc in docs.iter_mut().filter(|d| d.doc_type == doc_type) {
+            let access = header_access(ctx, doc, "read");
+            let record = rule_record(doc);
+            let reading = custom_field::Reading {
+                actor: ctx.actor,
+                access: &access,
+                target: Target::Company(doc.company_id),
+                record: &record,
+            };
+            let custom =
+                custom_field::present(&reading, &fields, stored.get(&doc.id), &record, None);
+            doc.custom = Value::Object(custom);
+        }
+    }
+    Ok(())
+}
+
+/// A line as rules see it: its decimals as numbers.
+fn line_record(fields: &[FieldMeta], line: &Value) -> Value {
+    let mut record = line.clone();
+    if let Value::Object(map) = &mut record {
+        map.remove(CUSTOM);
+        for field in fields.iter().filter(|f| matches!(f.ty, FieldType::Decimal)) {
+            if let Some(number) = map
+                .get(&field.name)
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<f64>().ok())
+            {
+                map.insert(field.name.clone(), json!(number));
+            }
+        }
+    }
+    record
+}
+
+/// Put the custom fields of a body's lines into it, as the reader may read
+/// them, from what the document keeps by line id.
+async fn present_line_custom(
+    ctx: &mut Ctx<'_>,
+    meta: &DocTypeMeta,
+    header: &Document,
+    body: &mut Value,
+) -> Result<()> {
+    let defs = custom_field::defs(ctx.kernel, &mut *ctx.conn).await?;
+    let collections: Vec<(&crate::registry::CollectionMeta, Vec<std::sync::Arc<custom_field::FieldDef>>)> = meta
+        .collections
+        .iter()
+        .map(|c| (c, defs.shown(&meta.name, Some(&c.name))))
+        .filter(|(_, fields)| !fields.is_empty())
+        .collect();
+    if collections.is_empty() {
+        return Ok(());
+    }
+    let mut stored: Value = sqlx::query_scalar("SELECT line_custom FROM document WHERE id = $1")
+        .bind(header.id)
+        .fetch_optional(&mut *ctx.conn)
+        .await?
+        .unwrap_or(Value::Null);
+    let access = header_access(ctx, header, "read");
+    let record = rule_record(header);
+    // What a line's computed field reads as `document`: the header with
+    // its custom fields as this reader sees them.
+    let mut document = record.clone();
+    if let (Value::Object(map), false) = (&mut document, header.custom.is_null()) {
+        map.insert(CUSTOM.into(), header.custom.clone());
+    }
+    for (collection, fields) in collections {
+        {
+            let mut maps: Vec<&mut serde_json::Map<String, Value>> = stored
+                .get_mut(&collection.name)
+                .and_then(Value::as_object_mut)
+                .map(|lines| lines.values_mut().filter_map(Value::as_object_mut).collect())
+                .unwrap_or_default();
+            custom_field::hide_unreadable_links(ctx, &fields, &mut maps).await?;
+        }
+        let Some(lines) = body.get_mut(&collection.name).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let reading = custom_field::Reading {
+            actor: ctx.actor,
+            access: &access,
+            target: Target::Company(header.company_id),
+            record: &record,
+        };
+        for line in lines.iter_mut() {
+            let id = line.get("id").and_then(Value::as_str).map(str::to_owned);
+            let values = id.and_then(|id| stored.get(&collection.name).and_then(|c| c.get(&id)));
+            let base = line_record(&collection.fields, line);
+            let custom = custom_field::present(&reading, &fields, values, &base, Some(&document));
+            if let Value::Object(line) = line {
+                line.insert(CUSTOM.into(), Value::Object(custom));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Take the custom fields out of the lines of a body, which its handler
+/// knows nothing of: by collection, each line's id as sent and its custom
+/// values. Only the collections the body holds.
+type SentLines = BTreeMap<String, Vec<(Option<Uuid>, Option<Value>)>>;
+
+fn split_line_custom(meta: &DocTypeMeta, body: &mut Value) -> SentLines {
+    let mut sent = SentLines::new();
+    let Value::Object(body) = body else {
+        return sent;
+    };
+    for collection in &meta.collections {
+        let Some(Value::Array(rows)) = body.get_mut(&collection.name) else {
+            continue;
+        };
+        let lines = rows
+            .iter_mut()
+            .map(|row| match row {
+                Value::Object(row) => (
+                    row.get("id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| Uuid::parse_str(id).ok()),
+                    row.remove(CUSTOM),
+                ),
+                _ => (None, None),
+            })
+            .collect();
+        sent.insert(collection.name.clone(), lines);
+    }
+    sent
+}
+
+/// Work out what the document keeps of its lines' custom fields after its
+/// body was saved: the values sent over those each line had, by the id
+/// the line has now, and the defaults on a new line. `None` when nothing
+/// changes.
+#[allow(clippy::too_many_arguments)]
+async fn line_custom(
+    ctx: &mut Ctx<'_>,
+    defs: &Defs,
+    meta: &DocTypeMeta,
+    doc: &Document,
+    sent: SentLines,
+    current: &Value,
+    action: &str,
+    required: bool,
+) -> Result<Option<Value>> {
+    let has_fields = |collection: &str| !defs.shown(&meta.name, Some(collection)).is_empty();
+    let relevant: Vec<String> = sent
+        .keys()
+        .filter(|c| has_fields(c) || current.get(c.as_str()).is_some())
+        .cloned()
+        .collect();
+    if relevant.is_empty() {
+        return Ok(None);
+    }
+    let body = match ctx.bodies.get(&(doc.id, doc.version)) {
+        Some(body) => body.clone(),
+        None => {
+            let entry = ctx.kernel.registry().doc_type(&doc.doc_type)?;
+            let body = entry.handler.load_body(&mut *ctx.conn, doc).await?;
+            ctx.bodies.insert((doc.id, doc.version), body.clone());
+            body
+        }
+    };
+    let access = header_access(ctx, doc, action);
+    let header = rule_record(doc);
+    // What a line's validation reads as `document`: the header as the
+    // writer may read it.
+    let header_seen = validation_view(ctx, doc).await?;
+    let mut kept = match current {
+        Value::Object(map) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    for collection_name in relevant {
+        let lines = &sent[&collection_name];
+        let collection = meta
+            .collections
+            .iter()
+            .find(|c| c.name == collection_name)
+            .ok_or_else(|| Error::internal("a collection went missing"))?;
+        let stored: Vec<&Value> = body[&collection_name]
+            .as_array()
+            .map(|rows| rows.iter().collect())
+            .unwrap_or_default();
+        let stored_ids: Vec<Option<Uuid>> = stored
+            .iter()
+            .map(|row| row.get("id").and_then(Value::as_str).and_then(|id| Uuid::parse_str(id).ok()))
+            .collect();
+        let before = current
+            .get(&collection_name)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        // Which stored line each sent one became: the one with its id, or
+        // else the one in its place when the handler kept every line.
+        let any_custom = lines.iter().any(|(_, custom)| custom.is_some());
+        let mut by_line: BTreeMap<usize, (usize, Option<Value>)> = BTreeMap::new();
+        for (at, (id, custom)) in lines.iter().enumerate() {
+            let place = id
+                .and_then(|id| stored_ids.iter().position(|s| *s == Some(id)))
+                .or_else(|| (lines.len() == stored.len()).then_some(at));
+            match place {
+                Some(place) => {
+                    by_line.insert(place, (at + 1, custom.clone()));
+                }
+                None if custom.is_some() => {
+                    return Err(Error::line(
+                        &collection_name,
+                        at + 1,
+                        Some(CUSTOM),
+                        "the line's custom fields cannot be kept: the document did not keep \
+                         the line as it was sent",
+                    ));
+                }
+                None => {}
+            }
+        }
+        if !any_custom && !has_fields(&collection_name) {
+            // Only values of hidden fields: keep those of lines still there.
+            let still: serde_json::Map<String, Value> = before
+                .into_iter()
+                .filter(|(id, _)| stored_ids.iter().any(|s| s.map(|s| s.to_string()).as_deref() == Some(id)))
+                .collect();
+            kept.insert(collection_name.clone(), Value::Object(still));
+            continue;
+        }
+        let fields = defs.shown(&meta.name, Some(&collection_name));
+        let mut now = serde_json::Map::new();
+        for (place, row) in stored.iter().enumerate() {
+            let Some(id) = stored_ids[place] else {
+                continue;
+            };
+            let key = id.to_string();
+            let had = before.get(&key);
+            let (line_no, custom) = by_line.remove(&place).unwrap_or((place + 1, None));
+            let base = line_record(&collection.fields, row);
+            let prepared = custom_field::prepare(
+                ctx,
+                defs,
+                &custom_field::Writing {
+                    resource: &meta.name,
+                    line: Some((&collection_name, line_no)),
+                    access: &access,
+                    target: Target::Company(doc.company_id),
+                    record: &header,
+                    creating: had.is_none(),
+                    required,
+                },
+                had,
+                custom,
+                |custom| {
+                    let mut record = base.clone();
+                    if let Value::Object(map) = &mut record {
+                        map.insert(CUSTOM.into(), custom.clone());
+                    }
+                    json!({ "record": record, "document": header_seen })
+                },
+            )
+            .await?;
+            match (prepared, had) {
+                (Some(values), _) => {
+                    now.insert(key, Value::Object(values));
+                }
+                (None, Some(had)) => {
+                    now.insert(key, had.clone());
+                }
+                (None, None) => {}
+            }
+        }
+        let _ = fields;
+        kept.insert(collection_name, Value::Object(now));
+    }
+    Ok(Some(Value::Object(kept)))
+}
+
+/// A header as a custom field's validation reads it: as the writer may
+/// read it, with what its summary copied from records they may not read
+/// blanked and only the custom fields they may read, so that whether a
+/// rule holds tells them nothing withheld from them.
+async fn validation_view(ctx: &mut Ctx<'_>, doc: &Document) -> Result<Value> {
+    let mut seen = doc.clone();
+    redact_summaries(ctx, &mut [&mut seen]).await?;
+    Ok(rule_record(&seen))
+}
+
+/// Check the custom fields sent for a header and work out what to keep.
+async fn header_custom(
+    ctx: &mut Ctx<'_>,
+    defs: &Defs,
+    doc: &Document,
+    current: Option<&Value>,
+    sent: Option<Value>,
+    action: &str,
+    required: bool,
+) -> Result<Option<Value>> {
+    let access = header_access(ctx, doc, action);
+    let record = rule_record(doc);
+    let seen = validation_view(ctx, doc).await?;
+    let prepared = custom_field::prepare(
+        ctx,
+        defs,
+        &custom_field::Writing {
+            resource: &doc.doc_type,
+            line: None,
+            access: &access,
+            target: Target::Company(doc.company_id),
+            record: &record,
+            creating: current.is_none(),
+            required,
+        },
+        current,
+        sent,
+        |custom| {
+            let mut record = seen.clone();
+            if let Value::Object(map) = &mut record {
+                map.insert(CUSTOM.into(), custom.clone());
+            }
+            json!({ "record": record, "document": null })
+        },
+    )
+    .await?;
+    Ok(prepared.map(Value::Object))
+}
+
+/// Keep what [`header_custom`] and [`line_custom`] worked out.
+async fn store_custom(
+    ctx: &mut Ctx<'_>,
+    id: Uuid,
+    header: Option<Value>,
+    lines: Option<Value>,
+) -> Result<()> {
+    if header.is_none() && lines.is_none() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE document SET custom = COALESCE($2, custom), line_custom = COALESCE($3, line_custom)
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(header)
+    .bind(lines)
+    .execute(&mut *ctx.conn)
+    .await?;
+    Ok(())
+}
+
 /// Whether the reader may filter or sort a list by `field` of the
 /// summary: not by a copy of a linked record's field unless they read
 /// every such record and that field, or the list would tell them what
@@ -726,10 +1129,11 @@ pub async fn view(ctx: &mut Ctx<'_>, mut header: Document) -> Result<DocumentVie
             links: vec![],
         });
     }
-    let body = match ctx.bodies.remove(&(header.id, header.version)) {
+    let mut body = match ctx.bodies.remove(&(header.id, header.version)) {
         Some(body) => body,
         None => entry.handler.load_body(&mut *ctx.conn, &header).await?,
     };
+    present_line_custom(ctx, &entry.meta, &header, &mut body).await?;
     let kernel = ctx.kernel;
     let ledgers = kernel.registry().ledgers();
     let postings_found = postings_for(&mut *ctx.conn, header.id).await?;
@@ -917,8 +1321,22 @@ pub(crate) async fn reachable(
 }
 
 pub async fn create(ctx: &mut Ctx<'_>, new: NewDocument) -> Result<DocumentView> {
+    create_with(ctx, new, None, false).await
+}
+
+/// [`create`], with the custom fields of the header (`custom`). With
+/// `required`, a person entered the document: the required custom fields
+/// of its header and lines must be given. Otherwise they get their
+/// defaults only.
+pub async fn create_with(
+    ctx: &mut Ctx<'_>,
+    mut new: NewDocument,
+    custom: Option<Value>,
+    required: bool,
+) -> Result<DocumentView> {
     let kernel = ctx.kernel;
     let entry = kernel.registry().doc_type(&new.doc_type)?;
+    let sent_lines = split_line_custom(&entry.meta, &mut new.body);
     let state = entry
         .meta
         .state(&entry.meta.initial_state)
@@ -957,12 +1375,26 @@ pub async fn create(ctx: &mut Ctx<'_>, new: NewDocument) -> Result<DocumentView>
     .fetch_one(&mut *ctx.conn)
     .await?;
     ctx.touch(&doc.doc_type, doc.id);
+    let defs = custom_field::defs(kernel, &mut *ctx.conn).await?;
+    let header = header_custom(ctx, &defs, &doc, None, custom, "create", required).await?;
     entry
         .handler
         .save_body(ctx, &doc, &writable_body(&entry.meta, &new.body))
         .await?;
     let mut doc = doc;
     refresh_summary(ctx, &mut doc).await?;
+    let lines = line_custom(
+        ctx,
+        &defs,
+        &entry.meta,
+        &doc,
+        sent_lines,
+        &Value::Null,
+        "create",
+        required,
+    )
+    .await?;
+    store_custom(ctx, doc.id, header, lines).await?;
     view(ctx, doc).await
 }
 
@@ -989,8 +1421,24 @@ pub async fn lock(ctx: &mut Ctx<'_>, doc_type: &str, id: Uuid, action: &str) -> 
 }
 
 pub async fn update(ctx: &mut Ctx<'_>, change: DocumentChange) -> Result<DocumentView> {
+    update_with(ctx, change, None, false).await
+}
+
+/// [`update`], with custom fields of the header to change (`custom`, only
+/// those sent change). With `required`, a person is editing: a new line
+/// must have the required custom fields of its collection.
+pub async fn update_with(
+    ctx: &mut Ctx<'_>,
+    mut change: DocumentChange,
+    custom: Option<Value>,
+    required: bool,
+) -> Result<DocumentView> {
     let kernel = ctx.kernel;
     let entry = kernel.registry().doc_type(&change.doc_type)?;
+    let sent_lines = match &mut change.body {
+        Some(body) => split_line_custom(&entry.meta, body),
+        None => SentLines::new(),
+    };
     let doc = lock(ctx, &change.doc_type, change.id, "update").await?;
     if doc.locked {
         return Err(Error::state(format!(
@@ -1019,6 +1467,19 @@ pub async fn update(ctx: &mut Ctx<'_>, change: DocumentChange) -> Result<Documen
     .fetch_one(&mut *ctx.conn)
     .await?;
     let mut doc = doc;
+    let defs = custom_field::defs(kernel, &mut *ctx.conn).await?;
+    let (current, current_lines): (Value, Value) =
+        sqlx::query_as("SELECT custom, line_custom FROM document WHERE id = $1")
+            .bind(doc.id)
+            .fetch_one(&mut *ctx.conn)
+            .await?;
+    let header = match custom {
+        Some(custom) => {
+            header_custom(ctx, &defs, &doc, Some(&current), Some(custom), "update", required)
+                .await?
+        }
+        None => None,
+    };
     if let Some(body) = &change.body {
         entry
             .handler
@@ -1026,6 +1487,18 @@ pub async fn update(ctx: &mut Ctx<'_>, change: DocumentChange) -> Result<Documen
             .await?;
     }
     refresh_summary(ctx, &mut doc).await?;
+    let lines = line_custom(
+        ctx,
+        &defs,
+        &entry.meta,
+        &doc,
+        sent_lines,
+        &current_lines,
+        "update",
+        required,
+    )
+    .await?;
+    store_custom(ctx, doc.id, header, lines).await?;
     view(ctx, doc).await
 }
 
@@ -1074,6 +1547,8 @@ pub struct DocumentQuery {
     pub params: Value,
     /// The reader's time zone (IANA), for `today()` and days against timestamps.
     pub time_zone: Option<String>,
+    /// Custom field of the header and the exact value it must have.
+    pub custom: Vec<(String, String)>,
 }
 
 /// The header fields a list of documents can be sorted by. A list can
@@ -1111,8 +1586,20 @@ pub async fn list(
         company_column: Some("company_id"),
     };
 
+    let defs = custom_field::defs(ctx.kernel, &mut *ctx.conn).await?;
+    let read_permission = format!("{doc_type}:read");
     let mut binds = vec![Bind::Text(Some(doc_type.to_owned()))];
     let mut conditions = String::from("t.doc_type = $1::text");
+    for (name, value) in &query.custom {
+        let def = custom_field::queryable(ctx.actor, &defs, doc_type, &read_permission, name)?;
+        let sql = custom_field::filter_sql(ctx, def, value, "t", &mut binds).await?;
+        let _ = write!(conditions, " AND {sql}");
+    }
+    // The index of a custom field covers the rows of its type only, and a
+    // generic plan cannot prove a bound type is that one: name it too.
+    if crate::registry::is_ident(doc_type) {
+        let _ = write!(conditions, " AND t.doc_type = '{doc_type}'");
+    }
     if let Some(company) = query.company_id {
         binds.push(Bind::Text(Some(company.to_string())));
         let _ = write!(conditions, " AND t.company_id = ${}::uuid", binds.len());
@@ -1152,6 +1639,14 @@ pub async fn list(
                 columns.insert(format!("summary.{}", field.name), ty);
             }
         }
+        // And the custom fields of the header the reader may filter by.
+        columns.extend(custom_field::condition_columns(
+            ctx.kernel.registry(),
+            ctx.actor,
+            &defs,
+            doc_type,
+            &read_permission,
+        ));
         crate::entity::check_time_zone(&mut *ctx.conn, query.time_zone.as_deref()).await?;
         let inputs = crate::entity::ConditionInputs {
             params: &query.params,
@@ -1184,6 +1679,14 @@ pub async fn list(
         } else {
             nulls
         };
+        if let Some(custom) = name.strip_prefix("custom.") {
+            let def = custom_field::queryable(ctx.actor, &defs, doc_type, &read_permission, custom)?;
+            order.push(format!(
+                "{} {direction}{nulls}",
+                custom_field::sort_sql(def, "t", &mut sort_binds, binds.len())
+            ));
+            continue;
+        }
         if let Some(field) = name.strip_prefix("summary.") {
             let mut field = summary_field(field)?;
             may_query_summary(ctx, meta, field)?;
@@ -1212,7 +1715,7 @@ pub async fn list(
         }
         if !SORTABLE.contains(&name) {
             return Err(Error::validation(format!(
-                "cannot sort by '{name}'; use one of: {}, or summary.<field>",
+                "cannot sort by '{name}'; use one of: {}, summary.<field> or custom.<field>",
                 SORTABLE.join(", ")
             )));
         }

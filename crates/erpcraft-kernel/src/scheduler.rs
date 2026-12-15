@@ -389,10 +389,14 @@ async fn run_one(kernel: &Kernel, due: &Due) -> Ran {
     // Capped by the scopes of the credential that set the schedule up, as
     // an approved request is by its requester's: a token scoped to
     // schedules does not schedule what it could not run itself.
-    let scopes: Option<Vec<String>> = due
-        .scopes
-        .clone()
-        .and_then(|scopes| serde_json::from_value(scopes).ok());
+    let scopes = match stored_scopes(&due.scopes) {
+        Ok(scopes) => scopes,
+        Err(error) => {
+            ran.outcome = "skipped";
+            ran.error = Some(error.to_string());
+            return ran;
+        }
+    };
     let actor = match authz::load_actor(kernel.pool(), run_as, scopes).await {
         Ok(actor) => actor,
         Err(Error::Unauthorized) => {
@@ -531,6 +535,7 @@ async fn view(ctx: &mut Ctx<'_>, id: Uuid) -> Result<Schedule> {
 /// service principal they own, or anyone for an administrator. Anything
 /// else would let one person act with another's rights.
 pub async fn may_run_as(ctx: &mut Ctx<'_>, run_as: Uuid) -> Result<()> {
+    no_acting(ctx)?;
     let user: Option<(Option<Uuid>, bool)> =
         sqlx::query_as("SELECT owner_id, active FROM app_user WHERE id = $1")
             .bind(run_as)
@@ -539,7 +544,8 @@ pub async fn may_run_as(ctx: &mut Ctx<'_>, run_as: Uuid) -> Result<()> {
     let Some((owner, _)) = user else {
         return Err(Error::field("run_as", "must be a user"));
     };
-    if ctx.actor.is_admin || run_as == ctx.actor.user_id || owner == Some(ctx.actor.user_id) {
+    if ctx.actor.is_full_admin() || run_as == ctx.actor.user_id || owner == Some(ctx.actor.user_id)
+    {
         return Ok(());
     }
     Err(Error::forbidden(
@@ -547,6 +553,35 @@ pub async fn may_run_as(ctx: &mut Ctx<'_>, run_as: Uuid) -> Result<()> {
          names someone else",
     )
     .with_field("run_as"))
+}
+
+/// Refuse to set up, change or set off a schedule or a wire for a device
+/// that acts for a person. Such a run would act as one user alone, later
+/// and with no one at the device: it would escape the intersection of the
+/// device's rights and the person's that bounds everything else the
+/// device does.
+pub fn no_acting(ctx: &Ctx<'_>) -> Result<()> {
+    if ctx.actor.acting.is_some() {
+        return Err(Error::forbidden(
+            "a device acting for a person does not set up, change or run schedules or wires: \
+             sign in as the person, or as the device alone",
+        ));
+    }
+    Ok(())
+}
+
+/// The scopes a schedule or a wire keeps, as they cap its runs. A stored
+/// value that is not a list of scopes fails closed: it is an error, never
+/// a run without a cap.
+pub fn stored_scopes(scopes: &Option<Value>) -> Result<Option<Vec<String>>> {
+    match scopes {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|_| {
+                Error::state("the scopes it keeps cannot be read; set it up again to run it")
+            }),
+    }
 }
 
 /// What a schedule will be, checked before it is written.
@@ -716,6 +751,7 @@ impl Command for Create {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: CreateInput) -> Result<Schedule> {
         ctx.actor.require_global(MANAGE)?;
+        no_acting(ctx)?;
         let draft = Draft {
             code: input.code,
             description: input.description,
@@ -810,6 +846,7 @@ impl Command for Update {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: UpdateInput) -> Result<Schedule> {
         ctx.actor.require_global(MANAGE)?;
+        no_acting(ctx)?;
         ctx.touch("scheduled_command", input.id);
         let old = stored(ctx, input.id).await?;
         // Changing what runs, when or as whom acts with the user's rights;
@@ -958,6 +995,7 @@ impl Command for RunNow {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: IdInput) -> Result<Schedule> {
         ctx.actor.require_global(MANAGE)?;
+        no_acting(ctx)?;
         ctx.touch("scheduled_command", input.id);
         let old = stored(ctx, input.id).await?;
         if !old.active {
@@ -1266,6 +1304,7 @@ impl Command for InstallDefault {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: InstallInput) -> Result<Schedule> {
         ctx.actor.require_global(MANAGE)?;
+        no_acting(ctx)?;
         let (module, spec) = ctx
             .kernel
             .registry()
@@ -1384,6 +1423,18 @@ mod tests {
         assert!(parse_cron("every day").is_err());
         assert!(parse_zone("Europe/Berlin").is_ok());
         assert!(parse_zone("Mars/Olympus").is_err());
+    }
+
+    #[test]
+    fn stored_scopes_that_cannot_be_read_fail_closed() {
+        assert_eq!(stored_scopes(&None).unwrap(), None);
+        assert_eq!(stored_scopes(&Some(Value::Null)).unwrap(), None);
+        assert_eq!(
+            stored_scopes(&Some(json!(["a:read"]))).unwrap(),
+            Some(vec!["a:read".to_owned()])
+        );
+        assert!(stored_scopes(&Some(json!("everything"))).is_err());
+        assert!(stored_scopes(&Some(json!([1]))).is_err());
     }
 
     #[test]

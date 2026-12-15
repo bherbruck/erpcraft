@@ -51,7 +51,7 @@ async fn target(ctx: &mut Ctx<'_>, user_id: Uuid) -> Result<String> {
             "must be a person: a service principal signs in only with tokens",
         ));
     }
-    if is_admin && !ctx.actor.is_admin {
+    if is_admin && !ctx.actor.is_full_admin() {
         return Err(Error::forbidden(
             "only an administrator can change how an administrator signs in",
         ));

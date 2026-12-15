@@ -21,8 +21,9 @@ use sqlx::Arguments;
 use sqlx::postgres::PgArguments;
 use uuid::Uuid;
 
-use crate::authz::{Actor, RowScope, Target};
+use crate::authz::{Actor, FieldAccess, RowScope, Target};
 use crate::command::Ctx;
+use crate::custom_field::{self, FieldDef, KEY as CUSTOM};
 use crate::placeholders::checked;
 use crate::registry::{EntityMeta, FieldType};
 use crate::schema::{self, TableInfo};
@@ -261,25 +262,61 @@ fn target_of(meta: &EntityMeta, row: &Value, writing: bool) -> Target {
     }
 }
 
-/// Remove the fields the actor may not read from a record about to leave.
-fn present(actor: &Actor, meta: &EntityMeta, row: Value) -> Value {
+/// Remove the fields the actor may not read from a record about to leave,
+/// and show its custom fields (`fields`, those not hidden) as the actor
+/// may read them; without any, the record carries no `custom`.
+fn present(
+    actor: &Actor,
+    meta: &EntityMeta,
+    fields: &[std::sync::Arc<FieldDef>],
+    row: Value,
+) -> Value {
     let permission = format!("{}:read", meta.name);
-    if !actor.limits_fields(&permission) {
+    let target = target_of(meta, &row, false);
+    let record = rule_record(meta, &row);
+    let access = if actor.limits_fields(&permission) {
+        actor.fields(&permission, target, &record)
+    } else {
+        FieldAccess::everything()
+    };
+    let Value::Object(map) = row else {
         return row;
+    };
+    let mut map: Map<String, Value> = map
+        .into_iter()
+        .filter(|(key, _)| key == VERSION_KEY || key == CUSTOM || access.allows(key))
+        .collect();
+    let stored = map.remove(CUSTOM);
+    if !fields.is_empty() {
+        let reading = custom_field::Reading {
+            actor,
+            access: &access,
+            target,
+            record: &record,
+        };
+        let base = rule_record(meta, &Value::Object(map.clone()));
+        let custom = custom_field::present(&reading, fields, stored.as_ref(), &base, None);
+        map.insert(CUSTOM.into(), Value::Object(custom));
     }
-    let access = actor.fields(
-        &permission,
-        target_of(meta, &row, false),
-        &rule_record(meta, &row),
-    );
-    match row {
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .filter(|(key, _)| key == VERSION_KEY || access.allows(key))
-                .collect(),
-        ),
-        other => other,
+    Value::Object(map)
+}
+
+/// Blank the custom links of stored rows that name records the reader may
+/// not read, before the rows are presented: a computed field then cannot
+/// read them either.
+async fn hide_links(
+    ctx: &mut Ctx<'_>,
+    fields: &[std::sync::Arc<FieldDef>],
+    rows: &mut [Value],
+) -> Result<()> {
+    if !fields.iter().any(|f| f.kind == custom_field::Kind::Link) {
+        return Ok(());
     }
+    let mut maps: Vec<&mut Map<String, Value>> = rows
+        .iter_mut()
+        .filter_map(|row| row.get_mut(CUSTOM).and_then(Value::as_object_mut))
+        .collect();
+    custom_field::hide_unreadable_links(ctx, fields, &mut maps).await
 }
 
 fn check_fields(meta: &EntityMeta, data: &Map<String, Value>, creating: bool) -> Result<()> {
@@ -398,6 +435,8 @@ pub async fn list(ctx: &mut Ctx<'_>, entity: &str, query: &ListQuery) -> Result<
     let meta = kernel.registry().entity(entity)?;
     let permission = format!("{entity}:read");
     let columns = meta.rule_columns();
+    let defs = custom_field::defs(kernel, &mut *ctx.conn).await?;
+    let fields = defs.shown(entity, None);
     let scope = RowScope {
         alias: "t",
         columns: &columns,
@@ -408,6 +447,13 @@ pub async fn list(ctx: &mut Ctx<'_>, entity: &str, query: &ListQuery) -> Result<
     let mut binds = vec![];
     let mut conditions = String::from("true");
     for (name, value) in &query.filters {
+        // A custom field, by the value it stores.
+        if let Some(custom) = name.strip_prefix("custom.") {
+            let def = custom_field::queryable(actor, &defs, entity, &permission, custom)?;
+            let sql = custom_field::filter_sql(ctx, def, value, "t", &mut binds).await?;
+            let _ = write!(conditions, " AND {sql}");
+            continue;
+        }
         if field(name).is_none() {
             // Say what can be filtered on, so the caller can correct
             // itself; a company field that is not there means the records
@@ -467,11 +513,20 @@ pub async fn list(ctx: &mut Ctx<'_>, entity: &str, query: &ListQuery) -> Result<
     if let Some(source) = &query.condition {
         // A field that may be withheld cannot be named, or the condition
         // would reveal its values.
-        let visible: BTreeMap<String, ColumnType> = columns
+        let mut visible: BTreeMap<String, ColumnType> = columns
             .iter()
             .filter(|(name, _)| !actor.may_withhold(&permission, name))
             .map(|(name, ty)| (name.clone(), *ty))
             .collect();
+        // And the custom fields the reader may filter by, as
+        // `record.custom.<name>`.
+        visible.extend(custom_field::condition_columns(
+            kernel.registry(),
+            actor,
+            &defs,
+            entity,
+            &permission,
+        ));
         check_time_zone(&mut *ctx.conn, query.time_zone.as_deref()).await?;
         let inputs = ConditionInputs {
             params: &query.params,
@@ -498,6 +553,14 @@ pub async fn list(ctx: &mut Ctx<'_>, entity: &str, query: &ListQuery) -> Result<
             direction,
             nulls,
         } = sort_key(key)?;
+        if let Some(custom) = name.strip_prefix("custom.") {
+            let def = custom_field::queryable(actor, &defs, entity, &permission, custom)?;
+            order.push(format!(
+                "{} {direction}{nulls}",
+                custom_field::sort_sql(def, "t", &mut sort_binds, binds.len())
+            ));
+            continue;
+        }
         let f = match field(name) {
             Some(f) if !matches!(f.ty, FieldType::Json) => f,
             _ => {
@@ -560,18 +623,19 @@ pub async fn list(ctx: &mut Ctx<'_>, entity: &str, query: &ListQuery) -> Result<
         .add(ctx.actor.page_limit(query.limit, DEFAULT_LIMIT, MAX_LIMIT))
         .and_then(|()| arguments.add(query.offset.unwrap_or(0).max(0)))
         .map_err(Error::internal)?;
-    let rows = sqlx::query_scalar_with::<_, Value, _>(&sql, checked(&sql, arguments)?)
+    let mut rows = sqlx::query_scalar_with::<_, Value, _>(&sql, checked(&sql, arguments)?)
         // A list's SQL varies with its conditions and is planned with the
         // values each time: a cached generic plan would cast a bound list
         // per row and could not hash it.
         .persistent(false)
         .fetch_all(&mut *ctx.conn)
         .await?;
+    hide_links(ctx, &fields, &mut rows).await?;
     Ok(Page {
         total: total.unwrap_or(rows.len() as i64),
         items: rows
             .into_iter()
-            .map(|row| present(actor, meta, row))
+            .map(|row| present(actor, meta, &fields, row))
             .collect(),
     })
 }
@@ -604,7 +668,13 @@ pub async fn get(ctx: &mut Ctx<'_>, entity: &str, id: Uuid) -> Result<Value> {
         .fetch_optional(&mut *ctx.conn)
         .await?
         .ok_or_else(|| Error::not_found(entity))?;
-    Ok(present(actor, meta, row))
+    let fields = custom_field::defs(kernel, &mut *ctx.conn)
+        .await?
+        .shown(entity, None);
+    let mut rows = [row];
+    hide_links(ctx, &fields, &mut rows).await?;
+    let [row] = rows;
+    Ok(present(actor, meta, &fields, row))
 }
 
 /// Of `ids`, the records of `entity` the actor may read, by the same rules
@@ -723,7 +793,7 @@ fn sort_expression(
 }
 
 pub fn reads_all(actor: &Actor, meta: &EntityMeta, field: &str) -> bool {
-    if actor.is_admin {
+    if actor.is_full_admin() {
         return true;
     }
     let permission = format!("{}:read", meta.name);
@@ -745,6 +815,8 @@ pub async fn create(ctx: &mut Ctx<'_>, entity: &str, data: Value) -> Result<Valu
     let meta = kernel.registry().entity(entity)?;
     writable(meta)?;
     let mut data = into_object(data)?;
+    // The custom fields are checked on their own, below.
+    let sent_custom = data.remove(CUSTOM);
     check_fields(meta, &data, true)?;
 
     let permission = format!("{entity}:create");
@@ -796,16 +868,38 @@ pub async fn create(ctx: &mut Ctx<'_>, entity: &str, data: Value) -> Result<Valu
     if let Some(check) = meta.write_check {
         check(actor, None, &data)?;
     }
+    let defs = custom_field::defs(kernel, &mut *ctx.conn).await?;
+    let custom = custom_field::prepare(
+        ctx,
+        &defs,
+        &custom_field::Writing {
+            resource: entity,
+            line: None,
+            access: &access,
+            target,
+            record: &record,
+            creating: true,
+            required: true,
+        },
+        None,
+        sent_custom,
+        |custom| with_custom(&record, custom),
+    )
+    .await?;
 
     let id = new_id();
     ctx.touch(entity, id);
     data.insert("id".into(), json!(id));
-    let columns: Vec<&str> = meta
+    let mut columns: Vec<&str> = meta
         .fields
         .iter()
         .filter(|f| data.contains_key(&f.name))
         .map(|f| f.name.as_str())
         .collect();
+    if let Some(custom) = custom {
+        columns.push(CUSTOM);
+        data.insert(CUSTOM.into(), Value::Object(custom));
+    }
     let columns = columns.join(", ");
     let sql = format!(
         "INSERT INTO {table} AS t ({columns}) SELECT {columns} FROM jsonb_populate_record(NULL::{table}, $1)
@@ -819,20 +913,39 @@ pub async fn create(ctx: &mut Ctx<'_>, entity: &str, data: Value) -> Result<Valu
         .await
         .map_err(|error| schema::describe(meta, &table, error))?;
 
-    Ok(written(actor, meta, row))
+    let fields = defs.shown(entity, None);
+    let mut rows = [row];
+    hide_links(ctx, &fields, &mut rows).await?;
+    let [row] = rows;
+    Ok(written(actor, meta, &fields, row))
+}
+
+/// What a custom field's validation reads: the record with its custom
+/// fields under `custom`.
+fn with_custom(record: &Value, custom: &Value) -> Value {
+    let mut record = record.clone();
+    if let Value::Object(map) = &mut record {
+        map.insert(CUSTOM.into(), custom.clone());
+    }
+    json!({ "record": record, "document": null })
 }
 
 /// What a create or an update returns. Someone who may write a record is
 /// not thereby allowed to read it: without that right they get its id and
 /// version only.
-fn written(actor: &Actor, meta: &EntityMeta, row: Value) -> Value {
+fn written(
+    actor: &Actor,
+    meta: &EntityMeta,
+    fields: &[std::sync::Arc<FieldDef>],
+    row: Value,
+) -> Value {
     let readable = actor.can_on(
         &format!("{}:read", meta.name),
         target_of(meta, &row, false),
         &rule_record(meta, &row),
     );
     if readable {
-        present(actor, meta, row)
+        present(actor, meta, fields, row)
     } else {
         json!({ "id": row["id"], VERSION_KEY: row[VERSION_KEY] })
     }
@@ -851,8 +964,10 @@ pub async fn update(
     let meta = kernel.registry().entity(entity)?;
     writable(meta)?;
     ctx.touch(entity, id);
-    let data = into_object(data)?;
-    if data.is_empty() {
+    let mut data = into_object(data)?;
+    // The custom fields are checked on their own, below.
+    let sent_custom = data.remove(CUSTOM);
+    if data.is_empty() && sent_custom.is_none() {
         return Err(Error::validation("no fields to update"));
     }
     check_fields(meta, &data, false)?;
@@ -919,13 +1034,57 @@ pub async fn update(
     if let Some(check) = meta.write_check {
         check(actor, Some(&current), &data)?;
     }
+    let defs = custom_field::defs(kernel, &mut *ctx.conn).await?;
+    let before = rule_record(meta, &current);
+    // The record as it will be, for a custom field's validation: the
+    // fields the writer may read and those they write, never one withheld
+    // from them, whose value the outcome of the rule would tell them.
+    let reads = actor.fields(
+        &format!("{entity}:read"),
+        target_of(meta, &current, true),
+        &before,
+    );
+    let mut after = before.clone();
+    if let Value::Object(map) = &mut after {
+        map.retain(|name, _| reads.allows(name));
+        map.extend(data.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    let custom = custom_field::prepare(
+        ctx,
+        &defs,
+        &custom_field::Writing {
+            resource: entity,
+            line: None,
+            access: &access,
+            target: target_of(meta, &current, true),
+            record: &before,
+            creating: false,
+            required: true,
+        },
+        current.get(CUSTOM),
+        sent_custom,
+        |custom| with_custom(&after, custom),
+    )
+    .await?;
 
-    let assignments: Vec<String> = meta
+    let mut assignments: Vec<String> = meta
         .fields
         .iter()
         .filter(|f| data.contains_key(&f.name))
         .map(|f| format!("{0} = r.{0}", f.name))
         .collect();
+    if let Some(custom) = custom {
+        assignments.push(format!("{CUSTOM} = r.{CUSTOM}"));
+        data.insert(CUSTOM.into(), Value::Object(custom));
+    }
+    if assignments.is_empty() {
+        // Nothing to store: the custom fields sent changed nothing.
+        let fields = defs.shown(entity, None);
+        let mut rows = [current];
+        hide_links(ctx, &fields, &mut rows).await?;
+        let [row] = rows;
+        return Ok(written(actor, meta, &fields, row));
+    }
     let sql = format!(
         "UPDATE {table} AS t SET {set} FROM jsonb_populate_record(NULL::{table}, $1) AS r
          WHERE t.id = $2 RETURNING {select}",
@@ -951,7 +1110,11 @@ pub async fn update(
             "this change would put the record out of your reach",
         ));
     }
-    Ok(written(actor, meta, changed))
+    let fields = defs.shown(entity, None);
+    let mut rows = [changed];
+    hide_links(ctx, &fields, &mut rows).await?;
+    let [changed] = rows;
+    Ok(written(actor, meta, &fields, changed))
 }
 
 /// Delete one record. Refused while anything still refers to it. With

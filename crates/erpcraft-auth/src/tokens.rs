@@ -119,7 +119,7 @@ fn may_handle(ctx: &Ctx<'_>, user_id: Uuid, holder: &Holder, minting: bool) -> b
     if actor.scopes.is_some() || actor.principal.is_service() {
         return false;
     }
-    actor.is_admin || (holder.kind == "service" && holder.owner_id == Some(actor.user_id))
+    actor.is_full_admin() || (holder.kind == "service" && holder.owner_id == Some(actor.user_id))
 }
 
 // -------------------------------------------------------------- issue_token

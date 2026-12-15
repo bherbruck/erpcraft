@@ -1186,9 +1186,11 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "erpcraft-kernel",
+ "futures-core",
  "ipnet",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "uuid",
 ]

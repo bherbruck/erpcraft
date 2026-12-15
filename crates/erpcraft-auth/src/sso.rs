@@ -431,7 +431,7 @@ async fn check_policy(
     }
     // And a provider administrators sign in through can make an
     // administrator of whoever controls it.
-    if (policy.trusted_for_admins || was_trusted) && !ctx.actor.is_admin {
+    if (policy.trusted_for_admins || was_trusted) && !ctx.actor.is_full_admin() {
         return Err(Error::forbidden(
             "only an administrator can set up or change a provider that administrators sign in through",
         ));
@@ -948,7 +948,7 @@ impl Command for SetSecret {
         ctx.touch("sso_provider", input.id);
         check_secret(&input.client_secret)?;
         let provider = locked(&mut *ctx.conn, input.id).await?;
-        if provider.trusted_for_admins && !ctx.actor.is_admin {
+        if provider.trusted_for_admins && !ctx.actor.is_full_admin() {
             return Err(Error::forbidden(
                 "only an administrator can change a provider that administrators sign in through",
             ));
@@ -1004,7 +1004,7 @@ impl Command for Delete {
         ctx.actor.require_global(MANAGE)?;
         ctx.touch("sso_provider", input.id);
         let provider = locked(&mut *ctx.conn, input.id).await?;
-        if provider.trusted_for_admins && !ctx.actor.is_admin {
+        if provider.trusted_for_admins && !ctx.actor.is_full_admin() {
             return Err(Error::forbidden(
                 "only an administrator can delete a provider that administrators sign in through",
             ));

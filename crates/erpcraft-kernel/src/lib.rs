@@ -40,6 +40,14 @@ pub mod registry;
 pub mod scheduler;
 mod schema;
 pub mod users;
+pub mod acting;
+pub mod attachment;
+pub mod live;
+pub mod events;
+pub mod wire;
+pub mod zone;
+pub mod custom_field;
+pub mod saved_view;
 
 use std::sync::Arc;
 
@@ -68,6 +76,8 @@ pub struct Kernel {
     registry: Arc<Registry>,
     /// What was read from the database about the entities' tables.
     tables: Arc<schema::TableCache>,
+    /// The custom fields, as last read from the database.
+    custom_fields: Arc<custom_field::Cache>,
     /// The rate, concurrency and address limits of client policies.
     gate: Arc<authz::Gate>,
 }
@@ -104,7 +114,13 @@ impl Kernel {
         let applied = erpcraft_db::migrate(&self.pool, self.registry.migration_sets()).await;
         // A migration may have changed a table the kernel had looked at.
         self.tables.clear();
-        applied
+        let applied = applied?;
+        // Every entity table gets its column for custom fields, a new
+        // module's too, and the definitions are read.
+        custom_field::add_columns(self).await?;
+        self.tables.clear();
+        custom_field::load(self).await?;
+        Ok(applied)
     }
 
     /// Where the database stands against this binary's migrations, changing
@@ -116,6 +132,10 @@ impl Kernel {
 
     pub(crate) fn tables(&self) -> &schema::TableCache {
         &self.tables
+    }
+
+    pub(crate) fn custom_fields(&self) -> &custom_field::Cache {
+        &self.custom_fields
     }
 
     /// The address a request came from, given the address of its peer
@@ -191,6 +211,7 @@ impl KernelBuilder {
             pool: self.pool,
             registry: Arc::new(Registry::build(self.modules)?),
             tables: Arc::default(),
+            custom_fields: Arc::default(),
             gate: Arc::new(authz::Gate::new(trusted)),
         })
     }

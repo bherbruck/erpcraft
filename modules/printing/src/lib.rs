@@ -505,7 +505,9 @@ async fn template_for(
 ///   `links`;
 /// - `meta`: the document type's description: `label`, `fields`,
 ///   `collections`, `summary`, so a template can label and format what it
-///   prints;
+///   prints; and `custom_fields`, the custom fields the caller may read
+///   (of the header, and with `collection` of the lines), whose values are
+///   `doc.custom.<name>` and a line's `custom.<name>`;
 /// - `company`: `id`, `code`, `name`, `currency` and the currency's
 ///   `decimals`;
 /// - `refs`: for every id the document refers to that the caller may read,
@@ -533,6 +535,13 @@ async fn context(
     let decimals = company::currency_decimals(&mut *ctx.conn, company_id).await?;
     let doc = serde_json::to_value(view).map_err(Error::internal)?;
     let refs = Refs::resolve(ctx, meta, &doc).await?;
+    let defs = erpcraft_kernel::custom_field::defs(ctx.kernel, &mut *ctx.conn).await?;
+    let custom_fields = erpcraft_kernel::custom_field::describe(
+        ctx.kernel.registry(),
+        ctx.actor,
+        &defs,
+        |resource| resource == meta.name,
+    );
     // Addresses are kept by whichever module answers `document.parties`;
     // printing names no module. Anything it cannot read prints as nothing.
     let parties = match ctx.kernel.registry().command("document.parties") {
@@ -565,6 +574,7 @@ async fn context(
             "summary": meta.summary,
             // The states with their labels, in the page's language.
             "states": meta.states,
+            "custom_fields": custom_fields,
         },
         "company": {
             "id": company_id, "code": code, "name": name,

@@ -11,6 +11,7 @@
 
 use erpcraft_kernel::Error;
 use erpcraft_kernel::command::CommandMeta;
+use erpcraft_kernel::custom_field;
 use erpcraft_kernel::registry::{FieldMeta, FieldType};
 use serde_json::{Value, json};
 
@@ -341,6 +342,7 @@ fn describe_resource(request: &Request<'_>, name: &str) -> Option<(&'static str,
                 "label": entity.label,
                 "module": entity.module,
                 "fields": fields(&entity.fields),
+                "custom_fields": custom_fields(request, &entity.name, None),
                 "search": entity.search,
                 "company_field": entity.company_field,
                 "read_only": entity.read_only,
@@ -355,18 +357,74 @@ fn describe_resource(request: &Request<'_>, name: &str) -> Option<(&'static str,
             "kind": "document",
             "label": doc.label,
             "module": doc.module,
-            "header": "document_create takes company_id, doc_date, memo and a body of these fields",
+            "header": "document_create takes company_id, doc_date, memo and a body of these fields; \
+                the custom fields under `custom`, and those of a line under the line's `custom`",
             "fields": fields(&doc.fields),
+            "custom_fields": custom_fields(request, &doc.name, None),
             "collections": doc.collections.iter().map(|c| json!({
                 "name": c.name,
                 "label": c.label,
                 "fields": fields(&c.fields),
+                "custom_fields": custom_fields(request, &doc.name, Some(&c.name)),
             })).collect::<Vec<_>>(),
             "states": doc.states.iter().map(|s| &s.name).collect::<Vec<_>>(),
             "initial_state": doc.initial_state,
             "summary": doc.summary.iter().map(|f| &f.name).collect::<Vec<_>>(),
         }),
     ))
+}
+
+/// The custom fields of a resource (of its record or header, or of the
+/// lines of `collection`) the caller may write, as [`fields`] lists the
+/// built-in ones. They are given under `custom`: `data.custom` of
+/// entity_create, `custom` of document_create and of each line.
+fn custom_fields(request: &Request<'_>, resource: &str, collection: Option<&str>) -> Vec<Value> {
+    let defs = custom_field::snapshot(request.kernel);
+    custom_field::describe(request.kernel.registry(), request.actor, &defs, |r| r == resource)
+        .into_iter()
+        .filter(|f| f.collection.as_deref() == collection)
+        .filter(|f| f.access.as_ref().is_some_and(|a| a.write))
+        .map(|f| {
+            let ty = match f.kind {
+                custom_field::Kind::Number => match &f.settings.unit {
+                    Some(unit) => format!("decimal string, in {unit}"),
+                    None => "decimal string".into(),
+                },
+                custom_field::Kind::Money => match &f.settings.currency {
+                    Some(currency) => format!("decimal string, an amount in {currency}"),
+                    None => "decimal string, an amount in the company's currency".into(),
+                },
+                custom_field::Kind::Choice => format!(
+                    "one of {}",
+                    f.settings
+                        .options
+                        .iter()
+                        .map(|c| c.value.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                custom_field::Kind::YesNo => "bool".into(),
+                custom_field::Kind::Date => "date".into(),
+                custom_field::Kind::Link => {
+                    let target = f.settings.target.clone().unwrap_or_default();
+                    if request.kernel.registry().doc_type(&target).is_ok() {
+                        format!("id of a {target}")
+                    } else {
+                        format!("link to {target} (id)")
+                    }
+                }
+                _ => "text".into(),
+            };
+            let mut field = json!({ "name": f.name, "type": ty, "label": f.label });
+            if f.required {
+                field["required"] = json!(true);
+            }
+            if let Some(help) = &f.help {
+                field["help"] = json!(help);
+            }
+            field
+        })
+        .collect()
 }
 
 /// The fields one may write, each as `{name, type, required?, help?}`,

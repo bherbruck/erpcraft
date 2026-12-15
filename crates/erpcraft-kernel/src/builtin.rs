@@ -140,6 +140,36 @@ impl Module for KernelModule {
                 name: "schedule_scopes",
                 sql: include_str!("../migrations/0021_schedule_scopes.sql"),
             },
+            Migration {
+                version: 24,
+                name: "attachments_acting_live",
+                sql: include_str!("../migrations/0024_attachments_acting_live.sql"),
+            },
+            Migration {
+                version: 22,
+                name: "wire",
+                sql: include_str!("../migrations/0022_wire.sql"),
+            },
+            Migration {
+                version: 23,
+                name: "custom_fields_views",
+                sql: include_str!("../migrations/0023_custom_fields_views.sql"),
+            },
+            Migration {
+                version: 25,
+                name: "acting_person_fixes",
+                sql: include_str!("../migrations/0025_acting_person_fixes.sql"),
+            },
+            Migration {
+                version: 27,
+                name: "custom_field_index_state",
+                sql: include_str!("../migrations/0027_custom_field_index_state.sql"),
+            },
+            Migration {
+                version: 26,
+                name: "wire_hardening",
+                sql: include_str!("../migrations/0026_wire_hardening.sql"),
+            },
         ]
     }
 
@@ -293,7 +323,24 @@ impl Module for KernelModule {
         commands.extend(crate::scheduler::commands());
         commands.extend(crate::payload::commands());
         commands.extend(crate::queue::commands());
+        commands.extend(crate::attachment::commands());
+        commands.extend(crate::wire::commands());
+        commands.extend(crate::zone::commands());
+        commands.extend(crate::custom_field::commands());
+        commands.extend(crate::saved_view::commands());
         commands
+    }
+
+    fn queues(&self) -> Vec<crate::queue::QueueMeta> {
+        crate::wire::queues()
+    }
+
+    fn subscribers(&self) -> Vec<Arc<dyn crate::outbox::Subscriber>> {
+        crate::wire::subscribers()
+    }
+
+    fn jobs(&self) -> Vec<Arc<dyn crate::jobs::Job>> {
+        vec![Arc::new(crate::custom_field::IndexJob)]
     }
 }
 
@@ -424,6 +471,23 @@ impl Command for Describe {
                 }
             }
         }
+        // The fields the company added, as the caller could read them.
+        let defs = crate::custom_field::defs(kernel, &mut *ctx.conn).await?;
+        let registry = kernel.registry();
+        let module_of = |resource: &str| {
+            registry
+                .entity(resource)
+                .map(|e| e.module.clone())
+                .or_else(|_| registry.doc_type(resource).map(|d| d.meta.module.clone()))
+                .ok()
+        };
+        description.custom_fields =
+            crate::custom_field::describe(registry, ctx.actor, &defs, |resource| {
+                input
+                    .module
+                    .as_deref()
+                    .is_none_or(|m| module_of(resource).as_deref() == Some(m))
+            });
         let access = Access::of(ctx.kernel.registry(), ctx.actor, &description);
         let mut out = serde_json::to_value(Described {
             description,
@@ -689,6 +753,12 @@ struct DocumentListInput {
     /// `{"vendor_id": "..."}`.
     #[serde(default)]
     summary: BTreeMap<String, String>,
+    /// Custom field of the header to the exact value it must have, for the
+    /// fields listed under `custom_fields` in `meta.describe`:
+    /// `{"priority": "high"}`. They sort as `custom.<field>` and conditions
+    /// read them as `record.custom.<field>`.
+    #[serde(default)]
+    custom: BTreeMap<String, String>,
 }
 
 struct DocumentList;
@@ -719,6 +789,7 @@ impl Command for DocumentList {
             skip_total: false,
             params: Value::Object(input.params),
             time_zone: input.time_zone,
+            custom: input.custom.into_iter().collect(),
         };
         document::list(ctx, &input.doc_type, &query).await
     }
@@ -764,8 +835,12 @@ struct DocumentCreateInput {
     /// A note for people; searched by lists.
     memo: Option<String>,
     /// Type-specific content. See `meta.describe` for each document type.
+    /// A line takes its custom fields under `custom`.
     #[serde(default)]
     body: Value,
+    /// Values of the header's custom fields, by name: see `custom_fields`
+    /// in `meta.describe`.
+    custom: Option<Value>,
 }
 
 struct DocumentCreate;
@@ -783,7 +858,7 @@ impl Command for DocumentCreate {
     }
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: DocumentCreateInput) -> Result<DocumentView> {
-        document::create(
+        document::create_with(
             ctx,
             NewDocument {
                 doc_type: input.doc_type,
@@ -792,6 +867,8 @@ impl Command for DocumentCreate {
                 memo: input.memo,
                 body: input.body,
             },
+            input.custom,
+            true,
         )
         .await
     }
@@ -811,8 +888,12 @@ struct DocumentUpdateInput {
     doc_date: Option<NaiveDate>,
     /// An empty string clears the memo.
     memo: Option<String>,
-    /// Replaces the whole body when given.
+    /// Replaces the whole body when given. A line takes its custom fields
+    /// under `custom`; a line sent without them keeps those it had.
     body: Option<Value>,
+    /// Custom fields of the header to change, by name; the others keep
+    /// their values.
+    custom: Option<Value>,
 }
 
 struct DocumentUpdate;
@@ -830,7 +911,7 @@ impl Command for DocumentUpdate {
     }
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: DocumentUpdateInput) -> Result<DocumentView> {
-        document::update(
+        document::update_with(
             ctx,
             DocumentChange {
                 doc_type: input.doc_type,
@@ -840,6 +921,8 @@ impl Command for DocumentUpdate {
                 memo: input.memo,
                 body: input.body,
             },
+            input.custom,
+            true,
         )
         .await
     }
@@ -1244,7 +1327,11 @@ fn check_permission_rule(registry: &Registry, item: &Value) -> Result<()> {
             ))
         })?;
         for field in fields {
-            if !entity.fields.iter().any(|f| &f.name == field) {
+            // `custom` names every custom field, `custom.<name>` one, defined
+            // now or later.
+            if !entity.fields.iter().any(|f| &f.name == field)
+                && !crate::custom_field::is_rule_field(field)
+            {
                 return Err(Error::validation(format!(
                     "permission rule {item}: {resource} has no field '{field}'"
                 )));

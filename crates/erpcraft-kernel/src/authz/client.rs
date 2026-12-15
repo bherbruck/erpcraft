@@ -94,6 +94,10 @@ pub struct ClientPolicy {
     pub max_page_size: Option<i32>,
     /// How long the client's idempotency keys are kept, in hours.
     pub idempotency_hours: Option<i32>,
+    /// The client changes nothing unless it names the person it acts for
+    /// (see [`crate::acting`]): for a device shared by several people.
+    #[serde(default)]
+    pub require_acting_person: Option<bool>,
 }
 
 /// The command that is always allowed: a client must be able to learn
@@ -215,6 +219,9 @@ impl ClientPolicy {
         limit("burst", self.burst, other.burst)?;
         limit("max_concurrent", self.max_concurrent, other.max_concurrent)?;
         limit("max_page_size", self.max_page_size, other.max_page_size)?;
+        if other.require_acting_person == Some(true) && self.require_acting_person != Some(true) {
+            return Err("require_acting_person would no longer be required".into());
+        }
         Ok(())
     }
 }
@@ -262,15 +269,16 @@ impl Refusal {
     }
 }
 
-/// Holds a place among a user's requests in flight, until dropped.
+/// Holds a place among a user's requests in flight, until dropped: the
+/// device's and, when it acts for a person, the person's.
 #[derive(Debug, Default)]
 pub struct Permit {
-    in_flight: Option<Arc<AtomicU32>>,
+    in_flight: Vec<Arc<AtomicU32>>,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        if let Some(count) = self.in_flight.take() {
+        for count in self.in_flight.drain(..) {
             count.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -370,14 +378,36 @@ impl Gate {
 
     /// Let a request of `actor` from `address` in, at the cost of `cost`
     /// requests against its rate. Hold the permit while the request runs.
+    /// A device acting for a person is let in only if both are, each under
+    /// their own policy: its addresses, and the request counted against
+    /// each one's rate and requests in flight.
     pub fn admit(
         &self,
         actor: &super::Actor,
         address: Option<IpAddr>,
         cost: u32,
     ) -> std::result::Result<Permit, Refusal> {
+        // Addresses first, for both: a refused address charges no one.
+        self.address_allowed(actor, address)?;
+        if let Some(person) = &actor.acting {
+            self.address_allowed(person, address)?;
+        }
+        let mut permit = self.admit_alone(actor, cost)?;
+        if let Some(person) = &actor.acting {
+            // Dropped on a refusal, the device's place is given back.
+            let mut theirs = self.admit_alone(person, cost)?;
+            permit.in_flight.append(&mut theirs.in_flight);
+        }
+        Ok(permit)
+    }
+
+    fn address_allowed(
+        &self,
+        actor: &super::Actor,
+        address: Option<IpAddr>,
+    ) -> std::result::Result<(), Refusal> {
         let Some(policy) = actor.client.as_deref() else {
-            return Ok(Permit::default());
+            return Ok(());
         };
         if let Some(cidrs) = &policy.allowed_cidrs {
             let allowed = address.is_some_and(|address| {
@@ -392,6 +422,14 @@ impl Gate {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// The rate and the requests in flight of `actor` alone.
+    fn admit_alone(&self, actor: &super::Actor, cost: u32) -> std::result::Result<Permit, Refusal> {
+        let Some(policy) = actor.client.as_deref() else {
+            return Ok(Permit::default());
+        };
         let rate = policy.requests_per_minute;
         let concurrent = policy.max_concurrent;
         if rate.is_none() && concurrent.is_none() {
@@ -454,7 +492,7 @@ impl Gate {
         }
         slot.in_flight.fetch_add(1, Ordering::AcqRel);
         Ok(Permit {
-            in_flight: Some(slot.in_flight.clone()),
+            in_flight: vec![slot.in_flight.clone()],
         })
     }
 
@@ -595,6 +633,7 @@ mod tests {
             credential: None,
             principal: Principal::default(),
             client: None,
+            acting: None,
         }
     }
 
@@ -676,6 +715,47 @@ mod tests {
         for _ in 0..100 {
             gate.admit(&person, None, 1).unwrap();
         }
+    }
+
+    #[test]
+    fn a_device_and_the_person_at_it_are_each_held_to_their_policy() {
+        let gate = Gate::default();
+        let mut device = limited(ClientPolicy {
+            requests_per_minute: Some(600),
+            max_concurrent: Some(10),
+            ..ClientPolicy::default()
+        });
+        device.user_id = Uuid::from_u128(1);
+        let mut person = limited(ClientPolicy {
+            max_concurrent: Some(1),
+            allowed_cidrs: Some(vec!["10.0.0.0/8".into()]),
+            ..ClientPolicy::default()
+        });
+        person.user_id = Uuid::from_u128(2);
+        device.acting = Some(Box::new(person));
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        // The person's networks hold at the device.
+        assert!(matches!(
+            gate.admit(&device, ip("192.0.2.1"), 1),
+            Err(Refusal::Address { .. })
+        ));
+        // And their requests in flight: one at a time, though the device
+        // may have ten.
+        let first = gate.admit(&device, ip("10.1.2.3"), 1).unwrap();
+        assert!(matches!(
+            gate.admit(&device, ip("10.1.2.3"), 1),
+            Err(Refusal::TooMany { .. })
+        ));
+        drop(first);
+        let both = gate.admit(&device, ip("10.1.2.3"), 1).unwrap();
+        assert_eq!(both.in_flight.len(), 2, "both are counted");
+        drop(both);
+        // A refusal for the person gives the device's place back.
+        let slots = gate.slots.lock().unwrap();
+        assert_eq!(
+            slots[&Uuid::from_u128(1)].in_flight.load(Ordering::Acquire),
+            0
+        );
     }
 
     #[test]

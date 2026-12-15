@@ -89,11 +89,14 @@ impl Actor {
         rules: &[PermissionRule],
         company: Option<Uuid>,
     ) -> std::result::Result<(), String> {
-        if self.is_admin {
+        if self.is_full_admin() {
             return Ok(());
         }
         if self.scopes.is_some() {
             return Err("a token limited to some permissions cannot hand rights on".into());
+        }
+        if self.acting.is_some() {
+            return Err("a device acting for a person cannot hand rights on".into());
         }
         // The grants that count where the role would apply: for that
         // company, or for all companies.
@@ -174,6 +177,7 @@ mod tests {
             credential: None,
             principal: Default::default(),
             client: None,
+            acting: None,
         }
     }
 

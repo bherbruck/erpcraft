@@ -23,6 +23,8 @@ use erpcraft_kernel::{Actor, Error, Kernel};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+mod events;
+
 /// The API with a JSON index at `/` and a JSON "not found" for every
 /// other path.
 pub fn router(kernel: Kernel) -> Router {
@@ -48,6 +50,7 @@ pub fn routes(kernel: Kernel) -> Router {
         )
         .route("/api/auth/me", get(me))
         .route("/api/meta", get(meta))
+        .route("/api/events/stream", get(events::stream))
         .route(
             "/api/batch",
             post(run_batch).layer(axum::extract::DefaultBodyLimit::max(
@@ -153,6 +156,7 @@ pub async fn index() -> Json<Value> {
             "describe": "GET /api/meta",
             "run_command": "POST /api/commands/{name}",
             "batch": "POST /api/batch {items: [{command, input}], stop_on_error}",
+            "events": "GET /api/events/stream (server-sent events)",
             "entities": "/api/entities/{entity}",
             "documents": "/api/documents/{doc_type}",
             "mcp": "POST /mcp",
@@ -239,6 +243,22 @@ pub fn bearer(headers: &HeaderMap) -> Result<&str, Error> {
         .ok_or(Error::Unauthorized)
 }
 
+/// The caller a request's headers name: the bearer token's user, and,
+/// when that user is a shared device (a service principal) and the request
+/// sends `Erpcraft-Acting-Person` with a person's credential, that person
+/// with it, the two holding only the rights both hold (see
+/// [`erpcraft_kernel::acting`]).
+pub async fn authenticate(kernel: &Kernel, headers: &HeaderMap) -> Result<Actor, Error> {
+    let actor = kernel.authenticate(bearer(headers)?).await?;
+    match headers.get(erpcraft_kernel::acting::HEADER) {
+        None => Ok(actor),
+        Some(value) => {
+            let credential = value.to_str().map_err(|_| Error::Unauthorized)?;
+            erpcraft_kernel::acting::act_for(kernel, actor, credential).await
+        }
+    }
+}
+
 /// The authenticated caller, let in under its client policy's limits at
 /// the cost of one request. The permit is held while the request runs.
 struct Auth(Actor, Permit);
@@ -263,8 +283,7 @@ impl FromRequestParts<Kernel> for Signed {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, kernel: &Kernel) -> Result<Self, ApiError> {
-        let token = bearer(&parts.headers)?;
-        Ok(Signed(kernel.authenticate(token).await?))
+        Ok(Signed(authenticate(kernel, &parts.headers).await?))
     }
 }
 
@@ -628,14 +647,20 @@ async fn document_list(
 ) -> ApiResult {
     let (mut input, filters) = paging(query)?;
     // `summary.vendor_id=...` filters by a field of the type's summary.
+    // `custom.priority=high` by a custom field of the header.
     let mut summary = Map::new();
+    let mut custom = Map::new();
     for (key, value) in filters {
-        match key.strip_prefix("summary.") {
-            Some(field) => summary.insert(field.to_owned(), value),
-            None => input.insert(key, value),
-        };
+        if let Some(field) = key.strip_prefix("summary.") {
+            summary.insert(field.to_owned(), value);
+        } else if let Some(field) = key.strip_prefix("custom.") {
+            custom.insert(field.to_owned(), value);
+        } else {
+            input.insert(key, value);
+        }
     }
     input.insert("summary".into(), Value::Object(summary));
+    input.insert("custom".into(), Value::Object(custom));
     input.insert("doc_type".into(), json!(doc_type));
     ok(run(
         &kernel,

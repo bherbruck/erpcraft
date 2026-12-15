@@ -488,7 +488,7 @@ async fn tools_are_listed_in_pages_and_only_those_the_caller_can_run() {
     let first = result(&t, &t.admin, "tools/list", json!({})).await;
     let page = first["tools"].as_array().unwrap();
     assert_eq!(names(page)[..2], ["erpcraft_modules", "erpcraft_tools"]);
-    assert_eq!(page.len(), 50);
+    assert_eq!(page.len(), erpcraft_mcp::TOOLS_PAGE_SIZE);
     let cursor = first["nextCursor"].as_str().expect("there is more");
 
     // The pages together are every command, once, in an order that does
@@ -522,7 +522,7 @@ async fn tools_are_listed_in_pages_and_only_those_the_caller_can_run() {
     assert_eq!(names(&all), names(&all_tools(&t, &t.admin).await));
     // A cursor goes on exactly where its page ended.
     let second = result(&t, &t.admin, "tools/list", json!({ "cursor": cursor })).await;
-    assert_eq!(second["tools"][0], all[50]);
+    assert_eq!(second["tools"][0], all[erpcraft_mcp::TOOLS_PAGE_SIZE]);
     assert_eq!(second["cacheScope"], "private");
 
     // A cursor the server did not give out is an error, not a first page.
@@ -536,7 +536,24 @@ async fn tools_are_listed_in_pages_and_only_those_the_caller_can_run() {
     let clerk = clerk(&t, &c).await;
     let listed = all_tools(&t, &clerk).await;
     let shown = names(&listed);
-    assert!(listed.len() < 50, "{shown:?}");
+    assert!(listed.len() <= erpcraft_mcp::TOOLS_PAGE_SIZE, "{shown:?}");
+    let first_page = result(&t, &clerk, "tools/list", json!({})).await;
+    assert!(first_page["nextCursor"].is_null(), "{first_page}");
+    // Nor what sets up the system: fields, wires, modules, schedules.
+    for name in &shown {
+        assert!(
+            ![
+                "custom_field_create",
+                "custom_field_update",
+                "custom_field_hide"
+            ]
+            .contains(name)
+                && !name.starts_with("wire_")
+                && !name.starts_with("module_")
+                && !name.starts_with("schedule_"),
+            "{name} is offered to a clerk"
+        );
+    }
     for name in [
         "erpcraft_modules",
         "erpcraft_tools",
@@ -572,6 +589,7 @@ async fn tools_are_listed_in_pages_and_only_those_the_caller_can_run() {
 async fn tools_describe_themselves_from_their_commands() {
     let t = TestApp::start().await;
     let tools = all_tools(&t, &t.admin).await;
+    let registry = t.kernel.registry();
 
     // Every tool: a name the specification allows, a title, hints, and
     // schemas a validator accepts.
@@ -604,14 +622,21 @@ async fn tools_describe_themselves_from_their_commands() {
         } else {
             assert!(hints["destructiveHint"].is_boolean(), "{name}");
             assert!(hints["idempotentHint"].is_boolean(), "{name}");
-            // A tool whose output leaves the system, such as an export
-            // file, takes neither a preview nor an idempotency key.
-            let export = name.ends_with("_export") || name.starts_with("datev_export");
-            if export {
-                assert!(properties.get("preview").is_none(), "{name}");
-                assert!(properties.get("idempotency_key").is_none(), "{name}");
-            } else {
+            // A command that cannot be previewed (an export whose file
+            // leaves the system, a retry that would run another command
+            // for real) takes no preview.
+            let previewable = registry
+                .commands()
+                .find(|c| c.meta.tool_name() == name)
+                .is_none_or(|c| c.meta.previewable);
+            if previewable {
                 assert_eq!(properties["preview"]["type"], "boolean", "{name}");
+            } else {
+                assert!(properties.get("preview").is_none(), "{name}");
+            }
+            // A tool whose output leaves the system takes no idempotency
+            // key either.
+            if !name.ends_with("_export") && !name.starts_with("datev_export") {
                 assert_eq!(properties["idempotency_key"]["type"], "string", "{name}");
             }
         }

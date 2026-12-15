@@ -150,7 +150,14 @@ impl Ctx<'_> {
         sqlx::query("INSERT INTO outbox_event (id, topic, payload) VALUES ($1, $2, $3)")
             .bind(new_id())
             .bind(topic)
-            .bind(json!({ "event": topic, "user_id": self.actor.user_id, "payload": payload }))
+            .bind({
+                let mut event =
+                    json!({ "event": topic, "user_id": self.actor.user_id, "payload": payload });
+                if let Some(cause) = cause_of(&self.origin) {
+                    event["cause"] = cause;
+                }
+                event
+            })
             .execute(&mut *self.conn)
             .await?;
         Ok(())
@@ -703,6 +710,58 @@ pub enum Origin {
     Approval,
     /// A subscriber that runs commands when something happened.
     Subscriber,
+    /// A wire, set off by the event `event`. `chain` holds every wire that
+    /// led here, oldest first, this one last: a wire already in it is not
+    /// run again, and a chain is at most [`crate::wire::MAX_CHAIN`] long.
+    /// `root` is the first event of the chain, which caps how many wire
+    /// runs one change sets off in all ([`crate::wire::MAX_RUNS_PER_ROOT`]).
+    /// The command's own event carries it on as its `cause`.
+    Wire {
+        id: Uuid,
+        event: Uuid,
+        chain: Vec<Uuid>,
+        root: Uuid,
+    },
+}
+
+impl Origin {
+    /// What a command event records of where its command came from: for a
+    /// wire, `{wire_id, event_id, chain, root_event_id}`. `None` otherwise.
+    pub fn cause(&self) -> Option<Value> {
+        match self {
+            Origin::Wire {
+                id,
+                event,
+                chain,
+                root,
+            } => Some(json!({ "wire_id": id, "event_id": event, "chain": chain,
+                              "root_event_id": root })),
+            _ => None,
+        }
+    }
+}
+
+tokio::task_local! {
+    /// The cause of the outbox event a subscriber is handling, carried on
+    /// to the commands it runs. See [`with_cause`].
+    static CAUSE: Option<Value>;
+}
+
+/// Run `work` (a subscriber handling an event) so that every command it
+/// runs in this task carries `cause` on in its own events, as a command a
+/// wire ran does: a chain of wires is not broken, nor its count of runs
+/// reset, by a subscriber between two wires. The outbox calls every
+/// subscriber this way.
+pub async fn with_cause<F: std::future::Future>(cause: Option<Value>, work: F) -> F::Output {
+    CAUSE.scope(cause, work).await
+}
+
+/// The cause a command's events carry: the origin's own (a wire), else the
+/// one inherited from the event a subscriber is handling, if any.
+pub fn cause_of(origin: &Origin) -> Option<Value> {
+    origin
+        .cause()
+        .or_else(|| CAUSE.try_with(|cause| cause.clone()).ok().flatten())
 }
 
 impl std::fmt::Display for Origin {
@@ -714,6 +773,7 @@ impl std::fmt::Display for Origin {
             Origin::Schedule { id } => write!(f, "schedule:{id}"),
             Origin::Approval => f.write_str("approval"),
             Origin::Subscriber => f.write_str("subscriber"),
+            Origin::Wire { id, .. } => write!(f, "wire:{id}"),
         }
     }
 }
@@ -758,9 +818,13 @@ pub(crate) async fn run_handler(
 ) -> Result<HandlerOutcome> {
     // 1. Client policy: may this caller run this command at all.
     ctx.actor.require_command(&entry.meta.name)?;
+    crate::acting::require_person(ctx.actor, &entry.meta)?;
 
     // 2. `$external` references in the input, resolved to ids.
     crate::external_key::resolve_refs(ctx, input).await?;
+
+    // 2a. A silo-zone module turned off for the company refuses changes.
+    crate::zone::check_write(ctx, &entry.meta, input).await?;
 
     // 3. The `service.command` policy point, for a service principal's
     //    commands that change something.
@@ -930,7 +994,7 @@ pub async fn execute_with(
         };
         if let Err(audit_error) = record_failure(
             kernel.pool(),
-            actor.user_id,
+            (actor.user_id, actor.acting_user_id()),
             name,
             recorded_input.as_ref(),
             error.code(),
@@ -1015,7 +1079,7 @@ fn redacted(key: &str, value: &Value) -> Value {
 #[allow(clippy::too_many_arguments)]
 async fn record_failure(
     pool: &PgPool,
-    user_id: Uuid,
+    (user_id, acting_user_id): (Uuid, Option<Uuid>),
     name: &str,
     input: Option<&Value>,
     error_code: &str,
@@ -1027,8 +1091,8 @@ async fn record_failure(
     let audit_id = new_id();
     sqlx::query(
         "INSERT INTO audit_log (id, user_id, command, input, outcome, error_code, error_message,
-             origin)
-         VALUES ($1, $2, $3, $4, 'error', $5, $6, $7)",
+             origin, acting_user_id)
+         VALUES ($1, $2, $3, $4, 'error', $5, $6, $7, $8)",
     )
     .bind(audit_id)
     .bind(user_id)
@@ -1037,6 +1101,7 @@ async fn record_failure(
     .bind(error_code)
     .bind(error_message)
     .bind(origin.to_string())
+    .bind(acting_user_id)
     .execute(&mut *tx)
     .await?;
     record_subjects(&mut tx, audit_id, touched).await?;
@@ -1142,11 +1207,14 @@ async fn run_action(
             )
         );
         // A concurrent request with the same key blocks here until the
-        // first one commits or rolls back.
+        // first one commits or rolls back. A key is the caller's: the
+        // device and the person at it, so that one person at a shared
+        // device does not replay what another ran there.
         let inserted = sqlx::query(
-            "INSERT INTO idempotency_key (user_id, key, command, input_hash, expires_at)
-             VALUES ($1, $2, $3, $4, now() + make_interval(hours => $5))
-             ON CONFLICT (user_id, key) DO NOTHING",
+            "INSERT INTO idempotency_key (user_id, acting_user_id, key, command, input_hash,
+                 expires_at)
+             VALUES ($1, $6, $2, $3, $4, now() + make_interval(hours => $5))
+             ON CONFLICT (user_id, acting_user_id, key) DO NOTHING",
         )
         .bind(actor.user_id)
         .bind(key)
@@ -1155,15 +1223,18 @@ async fn run_action(
         // Kept as the caller's client policy says, else as the
         // installation keeps keys (`maintenance::Retention`).
         .bind(actor.client.as_ref().and_then(|p| p.idempotency_hours))
+        .bind(actor.acting_user_id())
         .execute(&mut *tx)
         .await?
         .rows_affected();
         if inserted == 0 {
             let (command, input_hash, output): (String, String, Option<Value>) = sqlx::query_as(
-                "SELECT command, input_hash, output FROM idempotency_key WHERE user_id = $1 AND key = $2",
+                "SELECT command, input_hash, output FROM idempotency_key
+                 WHERE user_id = $1 AND acting_user_id IS NOT DISTINCT FROM $3 AND key = $2",
             )
             .bind(actor.user_id)
             .bind(key)
+            .bind(actor.acting_user_id())
             .fetch_one(&mut *tx)
             .await?;
             if command != name || input_hash != hash {
@@ -1268,23 +1339,30 @@ async fn run_action(
     let recorded_input = recorded(meta, input);
     let audit_id = new_id();
     sqlx::query(
-        "INSERT INTO audit_log (id, user_id, command, input, origin) VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO audit_log (id, user_id, command, input, origin, acting_user_id)
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(audit_id)
     .bind(actor.user_id)
     .bind(name)
     .bind(&recorded_input)
     .bind(options.origin.to_string())
+    .bind(actor.acting_user_id())
     .execute(&mut *tx)
     .await?;
     record_subjects(&mut tx, audit_id, touched).await?;
 
     if changed {
-        let payload = match &recorded_input {
+        let mut payload = match &recorded_input {
             None => json!({"command": name, "user_id": actor.user_id}),
             Some(input) => json!({"command": name, "user_id": actor.user_id, "input": input,
                                   "output": outbox_output(meta, &output)}),
         };
+        // Where a wire ran it, or a subscriber handling an event a wire
+        // caused: what set it off, and the chain so far.
+        if let Some(cause) = cause_of(&options.origin) {
+            payload["cause"] = cause;
+        }
         sqlx::query("INSERT INTO outbox_event (id, topic, payload) VALUES ($1, $2, $3)")
             .bind(new_id())
             .bind(name)
@@ -1294,12 +1372,16 @@ async fn run_action(
     }
 
     if let Some(key) = &key {
-        sqlx::query("UPDATE idempotency_key SET output = $3 WHERE user_id = $1 AND key = $2")
-            .bind(actor.user_id)
-            .bind(key)
-            .bind(&output)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE idempotency_key SET output = $3
+             WHERE user_id = $1 AND acting_user_id IS NOT DISTINCT FROM $4 AND key = $2",
+        )
+        .bind(actor.user_id)
+        .bind(key)
+        .bind(&output)
+        .bind(actor.acting_user_id())
+        .execute(&mut *tx)
+        .await?;
     }
 
     tx.commit().await?;
@@ -1454,6 +1536,18 @@ mod tests {
         );
         assert_eq!(Origin::Approval.to_string(), "approval");
         assert_eq!(Origin::Subscriber.to_string(), "subscriber");
+        let wire = Origin::Wire {
+            id: Uuid::nil(),
+            event: Uuid::nil(),
+            chain: vec![Uuid::nil()],
+            root: Uuid::nil(),
+        };
+        assert_eq!(
+            wire.to_string(),
+            "wire:00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(wire.cause().unwrap()["chain"].as_array().unwrap().len(), 1);
+        assert!(Origin::Api.cause().is_none());
     }
 
     #[test]

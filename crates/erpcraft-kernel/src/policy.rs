@@ -46,8 +46,14 @@ use crate::registry::{DecimalMeta, DecimalRole, Registry, ValueSource};
 /// The names a policy condition can use: the point's facts, the user as
 /// permission rules see them ([`Actor::rule_user`](crate::Actor::rule_user)),
 /// and who acts as a client ([`Actor::rule_actor`](crate::Actor::rule_actor):
-/// `kind`, `code`, `owner_id`, `credential`).
+/// `kind`, `code`, `owner_id`, `credential`). Beside the facts a point
+/// declares, every point has `facts.custom`: the custom fields of the
+/// record it is about, as far as the user may read them (see
+/// [`Ctx::policy`]).
 const NAMES: [&str; 3] = ["facts", "user", "actor"];
+
+/// The fact every point has: the custom fields of its record.
+const CUSTOM_FACT: &str = "custom";
 
 /// What kind of value a fact is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
@@ -315,7 +321,7 @@ impl PolicyPoint {
         // Kept by the installation, so remembered with the stored rules.
         let expression = Expression::parse_stored(source, &NAMES)?;
         for fact in expression.fields_of("facts") {
-            if !self.facts.iter().any(|f| f.name == fact) {
+            if fact != CUSTOM_FACT && !self.facts.iter().any(|f| f.name == fact) {
                 return Err(Error::validation(format!(
                     "expression `{}`: the policy point '{}' supplies no fact '{fact}'; {}",
                     expression.source(),
@@ -330,9 +336,18 @@ impl PolicyPoint {
     /// Checked when the module is registered. An error is a plain text; the
     /// registry says which module it is about.
     pub(crate) fn check(&self) -> std::result::Result<(), String> {
+        if self.facts.iter().any(|f| f.name == CUSTOM_FACT) {
+            return Err(format!(
+                "policy point '{}' declares a fact '{CUSTOM_FACT}', which every point has: \
+                 the custom fields of its record",
+                self.name
+            ));
+        }
         if let Some(condition) = &self.default.condition {
             let expression = self.condition(condition).map_err(|e| e.to_string())?;
-            if !expression.fields_of("user").is_empty() || !expression.fields_of("actor").is_empty()
+            if !expression.fields_of("user").is_empty()
+                || !expression.fields_of("actor").is_empty()
+                || expression.fields_of("facts").contains(CUSTOM_FACT)
             {
                 return Err(format!(
                     "the default of policy point '{}' must depend on facts only, not on the user",
@@ -387,6 +402,8 @@ pub struct Policy<'r> {
     default: Option<Result<Expression>>,
     user: Value,
     actor: Value,
+    /// The custom fields of the record the point is about: `facts.custom`.
+    custom: Value,
     company_id: Uuid,
     /// Where an approval rule leaves what it needs, and where an approved
     /// run finds what was approved. Shared with the command's context.
@@ -405,7 +422,10 @@ impl Policy<'_> {
     /// ledger that must record why it let something through uses this.
     pub fn ruling(&self, facts: Value) -> Result<Ruling> {
         let point = self.point;
-        let (facts, shown) = self.facts(facts)?;
+        let (mut facts, shown) = self.facts(facts)?;
+        if let Value::Object(map) = &mut facts {
+            map.insert(CUSTOM_FACT.into(), self.custom.clone());
+        }
         let variables = json!({ "facts": facts, "user": self.user, "actor": self.actor });
 
         for rule in &self.rules {
@@ -690,10 +710,59 @@ impl<'a> Ctx<'a> {
                 .condition
                 .as_deref()
                 .map(|source| point.condition(source)),
+            custom: self.policy_custom(&point.name).await?,
             user: self.actor.rule_user(),
             actor: self.actor.rule_actor(),
             company_id,
             approval: self.approval.clone(),
+        })
+    }
+
+    /// What a point's rules read as `facts.custom`: the custom fields the
+    /// user may read of the record of the point's subject
+    /// (`purchase_receipt` for `purchase_receipt.over_receipt`) that the
+    /// command touched, when it touched exactly one. Without one `{}`: a
+    /// condition that reads a field of it cannot be decided, which loosens
+    /// nothing.
+    async fn policy_custom(&mut self, point: &str) -> Result<Value> {
+        let Some((resource, _)) = point.split_once('.') else {
+            return Ok(json!({}));
+        };
+        let defs = crate::custom_field::defs(self.kernel, &mut *self.conn).await?;
+        if defs.shown(resource, None).is_empty() {
+            return Ok(json!({}));
+        }
+        let ids: Vec<Uuid> = self
+            .touched
+            .iter()
+            .filter(|(r, _)| r == resource)
+            .map(|(_, id)| *id)
+            .collect();
+        let [id] = ids.as_slice() else {
+            return Ok(json!({}));
+        };
+        let registry = self.kernel.registry();
+        let custom = if registry.entity(resource).is_ok() {
+            match crate::entity::get(self, resource, *id).await {
+                Ok(row) => row.get(crate::custom_field::KEY).cloned(),
+                Err(Error::NotFound(_) | Error::Forbidden(_)) => None,
+                Err(error) => return Err(error),
+            }
+        } else if registry.doc_type(resource).is_ok() {
+            match crate::document::header(self, resource, *id).await {
+                Ok(mut doc) => {
+                    crate::document::redact_summaries(self, &mut [&mut doc]).await?;
+                    Some(doc.custom)
+                }
+                Err(Error::NotFound(_) | Error::Forbidden(_)) => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        Ok(match custom {
+            Some(custom @ Value::Object(_)) => custom,
+            _ => json!({}),
         })
     }
 

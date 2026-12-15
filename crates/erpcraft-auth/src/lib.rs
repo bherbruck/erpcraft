@@ -459,7 +459,7 @@ impl Command for UserCreate {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: UserCreateInput) -> Result<User> {
         ctx.actor.require_global("user:create")?;
-        if input.is_admin && !ctx.actor.is_admin {
+        if input.is_admin && !ctx.actor.is_full_admin() {
             return Err(Error::forbidden(
                 "only an administrator can create an administrator",
             ));

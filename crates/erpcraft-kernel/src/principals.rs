@@ -70,7 +70,8 @@ const VIEW: &str = "SELECT u.id, u.code, u.name, u.email, u.active, u.owner_id,
                     'requests_per_minute', p.requests_per_minute, 'burst', p.burst,
                     'max_concurrent', p.max_concurrent,
                     'allowed_cidrs', p.allowed_cidrs::text[],
-                    'max_page_size', p.max_page_size, 'idempotency_hours', p.idempotency_hours)
+                    'max_page_size', p.max_page_size, 'idempotency_hours', p.idempotency_hours,
+                    'require_acting_person', p.require_acting_person)
          FROM client_policy p WHERE p.user_id = u.id) AS policy
      FROM app_user u JOIN app_user o ON o.id = u.owner_id";
 
@@ -132,7 +133,7 @@ impl Command for Create {
             ));
         }
         let owner_id = match input.owner_id {
-            Some(owner) if owner != ctx.actor.user_id && !ctx.actor.is_admin => {
+            Some(owner) if owner != ctx.actor.user_id && !ctx.actor.is_full_admin() => {
                 return Err(Error::forbidden(
                     "only an administrator can name another person as the owner",
                 )
@@ -191,7 +192,7 @@ impl Command for Create {
         // handing on rights: at creation, only an administrator does;
         // anyone else starts the principal with none.
         let attributes = input.attributes.unwrap_or_default();
-        if !attributes.is_empty() && !ctx.actor.is_admin {
+        if !attributes.is_empty() && !ctx.actor.is_full_admin() {
             return Err(Error::forbidden(
                 "only an administrator gives a service principal attributes as it is created; \
                  set them later with user.set_attributes, which checks what you may hand on",
@@ -244,6 +245,10 @@ struct SetPolicyInput {
     max_page_size: Option<i32>,
     /// Hours the client's idempotency keys are kept: 1 to 9600.
     idempotency_hours: Option<i32>,
+    /// True: the client changes nothing unless it names the person it
+    /// acts for (the Erpcraft-Acting-Person header), as a device shared by
+    /// several people should. Omit for no such requirement.
+    require_acting_person: Option<bool>,
 }
 
 struct SetPolicy;
@@ -261,7 +266,8 @@ impl Command for SetPolicy {
              as item.* or *.create; meta.describe is always allowed), the external systems it \
              may bind keys in, requests a minute and burst, requests in flight at once, the \
              networks it may call from (allowed_cidrs), the largest page of a list, and how \
-             many hours its idempotency keys are kept. A limit left out is no limit. Someone \
+             many hours its idempotency keys are kept, and whether it must name the person it acts \
+             for (require_acting_person). A limit left out is no limit. Someone \
              who is not an administrator may only narrow a policy, never widen it, and cannot \
              change the policy of an administrator. Takes client_policy:update for all \
              companies.",
@@ -284,6 +290,7 @@ impl Command for SetPolicy {
             allowed_cidrs: input.allowed_cidrs,
             max_page_size: input.max_page_size,
             idempotency_hours: input.idempotency_hours,
+            require_acting_person: input.require_acting_person.filter(|required| *required),
         };
         for pattern in policy.allowed_commands.iter().flatten() {
             check_command_pattern(pattern).map_err(|why| Error::field("allowed_commands", why))?;
@@ -317,7 +324,7 @@ impl Command for SetPolicy {
         let Some(target_is_admin) = target else {
             return Err(Error::field("user_id", "must be a user"));
         };
-        if !ctx.actor.is_admin {
+        if !ctx.actor.is_full_admin() {
             if target_is_admin {
                 return Err(Error::forbidden(
                     "only an administrator can set the client policy of an administrator",
@@ -335,8 +342,8 @@ impl Command for SetPolicy {
         sqlx::query(
             "INSERT INTO client_policy (user_id, allowed_commands, key_systems,
                  requests_per_minute, burst, max_concurrent, allowed_cidrs, max_page_size,
-                 idempotency_hours, updated_by, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7::text[]::cidr[], $8, $9, $10, now())
+                 idempotency_hours, updated_by, updated_at, require_acting_person)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::text[]::cidr[], $8, $9, $10, now(), $11)
              ON CONFLICT (user_id) DO UPDATE SET
                  allowed_commands = EXCLUDED.allowed_commands,
                  key_systems = EXCLUDED.key_systems,
@@ -346,6 +353,7 @@ impl Command for SetPolicy {
                  allowed_cidrs = EXCLUDED.allowed_cidrs,
                  max_page_size = EXCLUDED.max_page_size,
                  idempotency_hours = EXCLUDED.idempotency_hours,
+                 require_acting_person = EXCLUDED.require_acting_person,
                  updated_by = EXCLUDED.updated_by,
                  updated_at = now()",
         )
@@ -359,6 +367,7 @@ impl Command for SetPolicy {
         .bind(policy.max_page_size)
         .bind(policy.idempotency_hours)
         .bind(ctx.actor.user_id)
+        .bind(policy.require_acting_person)
         .execute(&mut *ctx.conn)
         .await?;
         let mut out = serde_json::to_value(&policy).map_err(Error::internal)?;
@@ -375,7 +384,8 @@ pub(crate) async fn current(ctx: &mut Ctx<'_>, user_id: Uuid) -> Result<Option<C
                     'requests_per_minute', p.requests_per_minute, 'burst', p.burst,
                     'max_concurrent', p.max_concurrent,
                     'allowed_cidrs', p.allowed_cidrs::text[],
-                    'max_page_size', p.max_page_size, 'idempotency_hours', p.idempotency_hours)
+                    'max_page_size', p.max_page_size, 'idempotency_hours', p.idempotency_hours,
+                    'require_acting_person', p.require_acting_person)
          FROM client_policy p WHERE p.user_id = $1",
     )
     .bind(user_id)
