@@ -20,14 +20,32 @@ static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A server that lets webhooks point at this machine, or does not.
 async fn start(allow_private: bool) -> TestApp {
+    start_with(&[(
+        erpcraft_webhooks::ALLOW_PRIVATE,
+        allow_private.then_some("1"),
+    )])
+    .await
+}
+
+/// The variables of the environment the modules read when a server starts.
+const SETTINGS: [&str; 4] = [
+    erpcraft_webhooks::ALLOW_PRIVATE,
+    erpcraft_kernel::egress::ALLOW_ENV,
+    erpcraft_mail::ALLOW_PRIVATE,
+    erpcraft_notifications::channels::ALLOW_PRIVATE,
+];
+
+/// A server started with these of [`SETTINGS`] set, and the rest not.
+async fn start_with(set: &[(&str, Option<&str>)]) -> TestApp {
     let _one_at_a_time = STARTING.lock().await;
     // SAFETY: every test of this file starts its server here, under the
-    // lock, and nothing else in the process reads this variable.
+    // lock, and nothing else in the process reads these variables.
     unsafe {
-        if allow_private {
-            std::env::set_var(erpcraft_webhooks::ALLOW_PRIVATE, "1");
-        } else {
-            std::env::remove_var(erpcraft_webhooks::ALLOW_PRIVATE);
+        for name in SETTINGS {
+            match set.iter().find(|(n, _)| *n == name).and_then(|(_, v)| *v) {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
         }
     }
     TestApp::start().await
@@ -716,5 +734,613 @@ async fn a_webhook_cannot_point_into_the_private_network() {
     assert_eq!(deliver(&t).await.failed, 1);
     assert_eq!(receiver.count(), 0, "nothing was sent");
 
+    t.stop().await;
+}
+
+// ------------------------------------------------------- egress allowlist
+
+#[tokio::test]
+async fn an_egress_allowlist_limits_where_webhooks_go() {
+    // The operator's list opens this machine, and limits webhooks to it.
+    let t = start_with(&[(erpcraft_kernel::egress::ALLOW_ENV, Some("127.0.0.0/8"))]).await;
+    let receiver = Receiver::start().await;
+    webhook(&t, json!({ "name": "local", "url": receiver.url })).await;
+    // A public address not on the list is refused, with the one answer.
+    let (status, body) = t
+        .command(
+            &t.admin,
+            "webhook.create",
+            json!({ "name": "public", "url": "https://93.184.216.34/hook" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(message(&body).contains("allowlist"), "{body}");
+
+    // An entry kept in the database adds to the list.
+    let (status, added) = t
+        .command(
+            &t.admin,
+            "egress.allow",
+            json!({ "entry": "93.184.216.0/24", "note": "the partner's endpoint" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    assert_eq!(added["entry"], "93.184.216.0/24");
+    let (status, body) = t
+        .command(
+            &t.admin,
+            "webhook.create",
+            json!({ "name": "public", "url": "https://93.184.216.34/hook" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, listed) = t.command(&t.admin, "egress.list", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["restricted"], true);
+    assert_eq!(listed["entries"][0]["note"], "the partner's endpoint");
+    // A malformed entry is refused; managing the list takes its right.
+    let (status, _) = t
+        .command(&t.admin, "egress.allow", json!({ "entry": "not a host" }))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let c = t.company("ACME", "USD").await;
+    let clerk = t
+        .user_with_role("clerk@example.com", &["webhook:read"], &c.id)
+        .await;
+    let (status, _) = t.command(&clerk, "egress.list", json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    t.stop().await;
+
+    // Without the operator, a private range kept in the database opens
+    // nothing: a person with an account does not open the network.
+    let t = start(false).await;
+    let (status, added) = t
+        .command(&t.admin, "egress.allow", json!({ "entry": "127.0.0.0/8" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    let (status, body) = t
+        .command(
+            &t.admin,
+            "webhook.create",
+            json!({ "name": "local", "url": receiver.url }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, removed) = t
+        .command(&t.admin, "egress.remove", json!({ "entry": "127.0.0.0/8" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    let (status, _) = t
+        .command(&t.admin, "egress.remove", json!({ "entry": "127.0.0.0/8" }))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    t.stop().await;
+}
+
+// -------------------------------------------------------------- redelivery
+
+#[tokio::test]
+async fn a_past_delivery_is_sent_again_on_request_and_every_attempt_is_logged() {
+    let t = start(true).await;
+    let (one, two) = (Receiver::start().await, Receiver::start().await);
+    let first = webhook(
+        &t,
+        json!({ "name": "one", "url": one.url, "topics": ["entity.create"] }),
+    )
+    .await;
+    webhook(
+        &t,
+        json!({ "name": "two", "url": two.url, "topics": ["entity.create"] }),
+    )
+    .await;
+    t.create("item", json!({ "code": "WIDGET", "name": "Widget" }))
+        .await;
+    deliver(&t).await;
+    assert_eq!((one.count(), two.count()), (1, 1));
+
+    // The log has the answer and how long it took.
+    let (status, log) = t
+        .command(
+            &t.admin,
+            "webhook.deliveries",
+            json!({ "webhook_id": first["id"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    let delivery = &log["items"][0];
+    assert_eq!(delivery["status_code"], 200);
+    assert!(delivery["duration_ms"].as_i64().unwrap() >= 0, "{delivery}");
+    let event = delivery["event_id"].clone();
+
+    // A subscriber that never had the event (as one installed since would
+    // not have): a redelivery must not hand it over.
+    let others: Vec<String> = t
+        .kernel
+        .registry()
+        .subscribers()
+        .iter()
+        .filter(|s| s.name() != "webhooks" && s.wants("entity.create"))
+        .map(|s| s.name().to_owned())
+        .collect();
+    assert!(!others.is_empty());
+    sqlx::query("DELETE FROM outbox_delivery WHERE event_id = $1::uuid AND subscriber = $2")
+        .bind(event.as_str().unwrap())
+        .bind(&others[0])
+        .execute(&t.pool)
+        .await
+        .unwrap();
+
+    // Sent again on request: to this webhook only, as it was.
+    let (status, again) = t
+        .command(
+            &t.admin,
+            "webhook_delivery.redeliver",
+            json!({ "webhook_id": first["id"], "event_id": event }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    // Queued again for the webhooks only: every other subscriber is noted
+    // as having had it before the outbox takes it up.
+    let noted: Vec<String> =
+        sqlx::query_scalar("SELECT subscriber FROM outbox_delivery WHERE event_id = $1::uuid")
+            .bind(event.as_str().unwrap())
+            .fetch_all(&t.pool)
+            .await
+            .unwrap();
+    assert!(!noted.iter().any(|s| s == "webhooks"), "{noted:?}");
+    for other in &others {
+        assert!(noted.contains(other), "{other} is not noted: {noted:?}");
+    }
+    deliver(&t).await;
+    assert_eq!(
+        (one.count(), two.count()),
+        (2, 1),
+        "the other is not sent it again"
+    );
+    let bodies = one.bodies();
+    assert_eq!(bodies[0], bodies[1], "the same body");
+    let ids: Vec<String> = one
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(h, _)| h["x-erpcraft-delivery"].to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids[0], ids[1], "the same delivery id");
+
+    let (status, attempts) = t
+        .command(
+            &t.admin,
+            "webhook_delivery.attempts",
+            json!({ "webhook_id": first["id"], "event_id": event }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{attempts}");
+    let items = attempts["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["manual"], false);
+    assert_eq!(items[1]["manual"], true);
+    assert_eq!(items[1]["status_code"], 200);
+
+    // A delivery that does not exist, or a webhook switched off.
+    let (status, _) = t
+        .command(
+            &t.admin,
+            "webhook_delivery.redeliver",
+            json!({ "webhook_id": first["id"], "event_id": uuid::Uuid::new_v4() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = t
+        .command(
+            &t.admin,
+            "webhook.update",
+            json!({ "id": first["id"], "active": false }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = t
+        .command(
+            &t.admin,
+            "webhook_delivery.redeliver",
+            json!({ "webhook_id": first["id"], "event_id": event }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    t.stop().await;
+}
+
+// ------------------------------------------------- notifications outbound
+
+/// Make every waiting event due, and hand them all over.
+async fn pump(t: &TestApp) {
+    for _ in 0..10 {
+        due(t).await;
+        if deliver(t).await.total() == 0 {
+            return;
+        }
+    }
+}
+
+/// Hand every event over, then run the notifications' release job, which
+/// sends what the subscriber queued.
+async fn pump_and_release(t: &TestApp) {
+    pump(t).await;
+    erpcraft_notifications::run_due_now(&t.kernel)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_person_is_notified_on_teams_and_by_webhook() {
+    // The operator's allowlist opens this machine for the HTTP channels.
+    let t = start_with(&[(erpcraft_kernel::egress::ALLOW_ENV, Some("127.0.0.0/8"))]).await;
+    let c = t.company("ACME", "USD").await;
+    let (reader, reader_id) = t
+        .user_with_rules(
+            "reader@example.com",
+            json!(["journal_entry:read"]),
+            Some(&c.id),
+        )
+        .await;
+    let (teams, hook) = (Receiver::start().await, Receiver::start().await);
+    for (channel, url) in [("teams", &teams.url), ("webhook", &hook.url)] {
+        let (status, bound) = t
+            .command(
+                &reader,
+                "channel_binding.set",
+                json!({ "channel": channel, "address": url }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{bound}");
+        assert!(!bound.to_string().contains("/hook"), "never returned whole");
+    }
+    let (status, body) = t
+        .command(
+            &reader,
+            "notification_preference.set",
+            json!({ "channels": { "teams": { "min_priority": "low" },
+                                  "webhook": { "min_priority": "high" } } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // What setting up queued (the reader's new role) goes out, and is
+    // forgotten.
+    pump_and_release(&t).await;
+    teams.forget();
+    hook.forget();
+
+    let (status, body) = t
+        .command(
+            &t.admin,
+            "notification.send",
+            json!({ "user_ids": [reader_id], "company_id": c.id, "title": "Line 3 stopped",
+                    "body": "Waiting for a technician", "priority": "high" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The outbox subscriber sends nothing itself: it queues.
+    pump(&t).await;
+    assert_eq!(teams.count() + hook.count(), 0);
+    erpcraft_notifications::run_due_now(&t.kernel)
+        .await
+        .unwrap();
+    let card = &teams.bodies()[0];
+    assert_eq!(card["@type"], "MessageCard");
+    assert_eq!(card["title"], "Line 3 stopped");
+    assert_eq!(card["text"], "Waiting for a technician");
+    let posted = &hook.bodies()[0];
+    assert_eq!(posted["title"], "Line 3 stopped");
+    assert_eq!(posted["priority"], "high");
+
+    // Teams fails: the log says so, and it is tried again later.
+    teams.status.store(500, Ordering::SeqCst);
+    let (status, _) = t
+        .command(
+            &t.admin,
+            "notification.send",
+            json!({ "user_ids": [reader_id], "company_id": c.id, "title": "Line 4 stopped" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    pump_and_release(&t).await;
+    let failed: (String, Option<i32>) = sqlx::query_as(
+        "SELECT d.status, d.status_code FROM notification_delivery d
+         JOIN notification n ON n.id = d.notification_id
+         WHERE d.channel = 'teams' AND n.title = 'Line 4 stopped'",
+    )
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(failed, ("failed".into(), Some(500)));
+    assert_eq!(hook.count(), 1, "normal is below the webhook's high");
+    teams.status.store(200, Ordering::SeqCst);
+    sqlx::query("UPDATE notification_delivery SET release_at = now() WHERE status = 'failed'")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    erpcraft_notifications::run_due_now(&t.kernel)
+        .await
+        .unwrap();
+    let (status, log) = t
+        .command(&reader, "notification.deliveries", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    let teams_rows: Vec<&Value> = log["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["channel"] == "teams")
+        .collect();
+    assert!(
+        teams_rows
+            .iter()
+            .all(|d| d["status"] == "sent" && d["status_code"] == 200),
+        "{log}"
+    );
+    t.stop().await;
+}
+
+/// A tiny SMTP server that takes every message and keeps it.
+async fn smtp_server() -> (u16, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let store = kept.clone();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let store = store.clone();
+            tokio::spawn(async move {
+                let (read, mut write) = socket.into_split();
+                let mut lines = BufReader::new(read);
+                write.write_all(b"220 test ESMTP\r\n").await.unwrap();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let command = line.trim_end().to_ascii_uppercase();
+                    if command.starts_with("EHLO") {
+                        write.write_all(b"250-test\r\n250 OK\r\n").await.unwrap();
+                    } else if command.starts_with("DATA") {
+                        write.write_all(b"354 go on\r\n").await.unwrap();
+                        let mut data = String::new();
+                        loop {
+                            line.clear();
+                            lines.read_line(&mut line).await.unwrap();
+                            if line == ".\r\n" {
+                                break;
+                            }
+                            data.push_str(&line);
+                        }
+                        store.lock().unwrap().push(data);
+                        write.write_all(b"250 queued\r\n").await.unwrap();
+                    } else if command.starts_with("QUIT") {
+                        write.write_all(b"221 bye\r\n").await.unwrap();
+                        return;
+                    } else {
+                        write.write_all(b"250 OK\r\n").await.unwrap();
+                    }
+                }
+            });
+        }
+    });
+    (port, kept)
+}
+
+#[tokio::test]
+async fn an_email_notification_leaves_as_a_plain_notice_to_the_account() {
+    let t = start_with(&[(erpcraft_mail::ALLOW_PRIVATE, Some("1"))]).await;
+    let c = t.company("ACME", "USD").await;
+    let (reader, reader_id) = t
+        .user_with_rules(
+            "reader@example.com",
+            json!(["journal_entry:read"]),
+            Some(&c.id),
+        )
+        .await;
+    let (port, kept) = smtp_server().await;
+    let (status, body) = t
+        .command(
+            &t.admin,
+            "smtp_settings.set",
+            json!({ "company_id": c.id, "host": "127.0.0.1", "port": port,
+                    "security": "none", "from_address": "erp@example.com" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = t
+        .command(
+            &reader,
+            "notification_preference.set",
+            json!({ "channels": { "email": { "min_priority": "normal" } } }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    pump(&t).await;
+    kept.lock().unwrap().clear();
+
+    let (status, body) = t
+        .command(
+            &t.admin,
+            "notification.send",
+            json!({ "user_ids": [reader_id], "company_id": c.id, "title": "Count due today",
+                    "body": "Aisle 4" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    pump(&t).await;
+    let messages = kept.lock().unwrap().clone();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    let message = &messages[0];
+    assert!(message.contains("To: reader@example.com"), "{message}");
+    assert!(message.contains("Subject: Count due today"), "{message}");
+    assert!(message.contains("Aisle 4"), "{message}");
+    assert!(message.contains("text/plain"), "{message}");
+    assert!(!message.to_ascii_lowercase().contains("bcc"), "{message}");
+    let status: String = sqlx::query_scalar("SELECT status FROM mail_notice")
+        .fetch_one(&t.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "sent");
+    t.stop().await;
+}
+
+/// The reader's deliveries on Teams, by title: (status, reason, attempts).
+async fn on_teams(t: &TestApp, title: &str) -> (String, Option<String>, i32) {
+    sqlx::query_as(
+        "SELECT d.status, d.reason, d.attempts FROM notification_delivery d
+         JOIN notification n ON n.id = d.notification_id
+         WHERE d.channel = 'teams' AND n.title = $1",
+    )
+    .bind(title)
+    .fetch_one(&t.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_failing_address_counts_toward_the_cap_and_is_suspended_with_its_owner_told() {
+    let t = start_with(&[(erpcraft_kernel::egress::ALLOW_ENV, Some("127.0.0.0/8"))]).await;
+    let c = t.company("ACME", "USD").await;
+    let (reader, reader_id) = t
+        .user_with_rules(
+            "reader@example.com",
+            json!(["journal_entry:read"]),
+            Some(&c.id),
+        )
+        .await;
+    let teams = Receiver::start().await;
+    teams.status.store(500, Ordering::SeqCst);
+    let (status, body) = t
+        .command(
+            &reader,
+            "channel_binding.set",
+            json!({ "channel": "teams", "address": teams.url }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = t
+        .command(
+            &reader,
+            "notification_preference.set",
+            json!({ "channels": { "teams": { "min_priority": "low" } }, "hourly_cap": 2 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    pump(&t).await;
+    sqlx::query("DELETE FROM notification")
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let notify = |title: &str, priority: &str| {
+        json!({ "user_ids": [reader_id], "company_id": c.id, "title": title,
+                "priority": priority })
+    };
+
+    // Two that fail: failures count toward the hourly cap, so the third
+    // waits.
+    for title in ["A", "B"] {
+        let (status, body) = t
+            .command(&t.admin, "notification.send", notify(title, "normal"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        pump(&t).await;
+        assert_eq!(on_teams(&t, title).await.0, "queued");
+        erpcraft_notifications::run_due_now(&t.kernel)
+            .await
+            .unwrap();
+        assert_eq!(on_teams(&t, title).await.0, "failed");
+    }
+    let (status, _) = t
+        .command(&t.admin, "notification.send", notify("C", "normal"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    pump(&t).await;
+    assert_eq!(
+        on_teams(&t, "C").await,
+        ("held".into(), Some("cap".into()), 0)
+    );
+
+    // A held message tried for the last time is given up, its reason
+    // replaced by the last failure's.
+    sqlx::query(
+        "UPDATE notification_delivery SET attempts = 5, release_at = now() - interval '1 second'
+         WHERE status = 'held'",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    erpcraft_notifications::run_due_now(&t.kernel)
+        .await
+        .unwrap();
+    let (status, reason, attempts) = on_teams(&t, "C").await;
+    assert_eq!((status.as_str(), attempts), ("failed", 6));
+    assert_eq!(
+        reason.as_deref(),
+        Some("the receiver answered 500 Internal Server Error")
+    );
+    assert_eq!(teams.count(), 3);
+
+    // Two more rounds of retries: the fifth failure in a row suspends the
+    // address, and its owner is told in the app.
+    for _ in 0..2 {
+        sqlx::query(
+            "UPDATE notification_delivery SET release_at = now() WHERE status = 'failed'
+               AND release_at IS NOT NULL",
+        )
+        .execute(&t.pool)
+        .await
+        .unwrap();
+        erpcraft_notifications::run_due_now(&t.kernel)
+            .await
+            .unwrap();
+    }
+    assert_eq!(teams.count(), 5);
+    let (_, list) = t.command(&reader, "channel_binding.list", json!({})).await;
+    assert!(list["items"][0]["suspended_at"].is_string(), "{list}");
+    let (_, inbox) = t.command(&reader, "notification.list", json!({})).await;
+    let told: Vec<&Value> = inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["topic"] == "notification.binding_suspended")
+        .collect();
+    assert_eq!(told.len(), 1, "{inbox}");
+    assert_eq!(
+        told[0]["title"],
+        "Notifications to your Teams address are paused"
+    );
+
+    // Nothing more is sent to it, not even urgent messages.
+    let (status, _) = t
+        .command(&t.admin, "notification.send", notify("D", "urgent"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    pump_and_release(&t).await;
+    let (status, reason, _) = on_teams(&t, "D").await;
+    assert_eq!(status, "skipped");
+    assert!(reason.unwrap().contains("suspended"));
+    assert_eq!(teams.count(), 5);
+
+    // Set again, it is used again.
+    teams.status.store(200, Ordering::SeqCst);
+    let (status, bound) = t
+        .command(
+            &reader,
+            "channel_binding.set",
+            json!({ "channel": "teams", "address": teams.url }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    assert!(bound["suspended_at"].is_null(), "{bound}");
+    let (status, _) = t
+        .command(&t.admin, "notification.send", notify("E", "urgent"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    pump_and_release(&t).await;
+    assert_eq!(on_teams(&t, "E").await.0, "sent");
     t.stop().await;
 }

@@ -234,6 +234,8 @@ pub struct CommandSpec {
     pub creates: Option<&'static str>,
     /// See [`CommandSpec::listed_when`].
     pub listed_when: Option<ListedWhen>,
+    /// See [`CommandSpec::personal`].
+    pub personal: bool,
 }
 
 /// Whether a command is of use to an actor at all, given what the modules
@@ -262,6 +264,7 @@ impl CommandSpec {
             report: None,
             creates: None,
             listed_when: None,
+            personal: false,
         }
     }
 
@@ -284,6 +287,15 @@ impl CommandSpec {
     /// may use none of it. Running it is still checked as always.
     pub const fn listed_when(mut self, listed: ListedWhen) -> Self {
         self.listed_when = Some(listed);
+        self
+    }
+
+    /// The command changes what is the caller's own and no company's: their
+    /// preferences, where they are reached. A module turned off for a
+    /// company does not refuse it unless its input names that company
+    /// (`company_id`); see [`crate::zone`].
+    pub const fn personal(mut self) -> Self {
+        self.personal = true;
         self
     }
 
@@ -515,6 +527,9 @@ pub struct CommandMeta {
     /// See [`CommandSpec::listed_when`].
     #[serde(skip)]
     pub listed_when: Option<ListedWhen>,
+    /// See [`CommandSpec::personal`].
+    #[serde(skip)]
+    pub personal: bool,
 }
 
 impl CommandMeta {
@@ -640,6 +655,7 @@ impl<C: Command> DynCommand for Erased<C> {
             sensitive: spec.sensitive,
             redact_output: spec.redact_output,
             redact: spec.redact,
+            personal: spec.personal,
             max_input_bytes: spec
                 .max_input_bytes
                 .unwrap_or(DEFAULT_MAX_INPUT_BYTES)
@@ -722,6 +738,8 @@ pub enum Origin {
         chain: Vec<Uuid>,
         root: Uuid,
     },
+    /// A module's HTTP route (see [`crate::route`]), by the module's name.
+    Ext { module: String },
 }
 
 impl Origin {
@@ -774,6 +792,7 @@ impl std::fmt::Display for Origin {
             Origin::Approval => f.write_str("approval"),
             Origin::Subscriber => f.write_str("subscriber"),
             Origin::Wire { id, .. } => write!(f, "wire:{id}"),
+            Origin::Ext { module } => write!(f, "ext:{module}"),
         }
     }
 }

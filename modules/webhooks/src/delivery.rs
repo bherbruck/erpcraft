@@ -1,9 +1,10 @@
 //! Sending events to webhooks.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
-use erpcraft_kernel::{Error, Event, Kernel, Result, Subscriber, async_trait};
+use erpcraft_kernel::egress::{Entry, Policy};
+use erpcraft_kernel::{Error, Event, Kernel, Result, Subscriber, async_trait, new_id};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -41,13 +42,18 @@ pub fn wants(topics: &[String], topic: &str) -> bool {
         })
 }
 
-/// The company an event belongs to, where its payload says so. The event
-/// of a command that handles secrets carries neither input nor output, so
-/// it has none.
+/// The company an event belongs to, where its payload says so: its
+/// output's or input's, or, for an event the kernel or a module publishes
+/// itself (an approval), the payload's own. The event of a command that
+/// handles secrets carries neither input nor output, so it has none.
 fn company_of(payload: &Value) -> Option<Uuid> {
-    ["output", "input"]
-        .iter()
-        .find_map(|part| payload[part]["company_id"].as_str()?.parse().ok())
+    [
+        &payload["output"]["company_id"],
+        &payload["input"]["company_id"],
+        &payload["company_id"],
+    ]
+    .into_iter()
+    .find_map(|value| value.as_str()?.parse().ok())
 }
 
 #[derive(sqlx::FromRow)]
@@ -70,10 +76,20 @@ struct Failure {
 pub(crate) struct Webhooks {
     client: reqwest::Client,
     allow_private: bool,
+    /// The operator's egress allowlist, read when the server started.
+    operator: Vec<Entry>,
+    /// The egress policy as last loaded, shared with the client's name
+    /// lookup.
+    policy: Arc<RwLock<Policy>>,
 }
 
 impl Webhooks {
-    pub(crate) fn new(allow_private: bool) -> Result<Arc<Webhooks>> {
+    pub(crate) fn new(allow_private: bool, operator: Vec<Entry>) -> Result<Arc<Webhooks>> {
+        let policy = Arc::new(RwLock::new(Policy {
+            allow_private,
+            operator: operator.clone(),
+            stored: vec![],
+        }));
         let client = reqwest::Client::builder()
             .timeout(TIMEOUT)
             // A redirect could lead anywhere, past every check made here.
@@ -81,21 +97,41 @@ impl Webhooks {
             // Straight to the endpoint: a proxy would look the name up
             // itself, past the check below.
             .no_proxy()
-            .dns_resolver(Arc::new(Guarded { allow_private }))
+            .dns_resolver(Arc::new(Guarded {
+                policy: policy.clone(),
+            }))
             .user_agent(concat!("erpcraft-webhooks/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(Error::internal)?;
         Ok(Arc::new(Webhooks {
             client,
             allow_private,
+            operator,
+            policy,
         }))
     }
 
+    /// Load the egress policy again, for the requests about to be sent.
+    async fn refresh(&self, kernel: &Kernel) -> Result<Policy> {
+        let policy = Policy::load(kernel, &self.operator, self.allow_private).await?;
+        *self
+            .policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy.clone();
+        Ok(policy)
+    }
+
     /// POST `body` to one webhook. Only a 2xx answer counts.
-    async fn send(&self, target: &Target, event: &Event, body: &[u8]) -> Result<u16, Failure> {
+    async fn send(
+        &self,
+        policy: &Policy,
+        target: &Target,
+        event: &Event,
+        body: &[u8],
+    ) -> Result<u16, Failure> {
         // Checked when the webhook was saved, and again now: the setting
         // may have changed, and the row may have been written another way.
-        let url = address::check_url(&target.url, self.allow_private).map_err(|e| Failure {
+        let url = address::check_url(&target.url, policy).map_err(|e| Failure {
             status: None,
             error: e.to_string(),
         })?;
@@ -144,7 +180,7 @@ fn describe(error: &reqwest::Error) -> String {
 #[async_trait]
 impl Subscriber for Webhooks {
     fn name(&self) -> &'static str {
-        "webhooks"
+        crate::SUBSCRIBER
     }
 
     /// Which webhooks want a topic is in the database, so every event is
@@ -177,6 +213,7 @@ impl Subscriber for Webhooks {
         if targets.is_empty() {
             return Ok(());
         }
+        let policy = self.refresh(kernel).await?;
 
         // The event as the outbox holds it and nothing else: what a command
         // kept out of the outbox stays out of the request.
@@ -190,27 +227,47 @@ impl Subscriber for Webhooks {
 
         let mut failed = vec![];
         for target in &targets {
-            let outcome = self.send(target, event, &body).await;
+            let started = Instant::now();
+            let outcome = self.send(&policy, target, event, &body).await;
+            let duration_ms = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
             let (status, error) = match &outcome {
                 Ok(status) => (Some(i32::from(*status)), None),
                 Err(failure) => (failure.status.map(i32::from), Some(failure.error.as_str())),
             };
+            // An attempt a person asked for: asked after the last one.
+            sqlx::query(
+                "INSERT INTO webhook_attempt
+                    (id, event_id, webhook_id, status_code, error, duration_ms, manual)
+                 VALUES ($1, $2, $3, $4, $5, $6, COALESCE((
+                    SELECT redelivered_at > attempted_at FROM webhook_delivery
+                    WHERE event_id = $2 AND webhook_id = $3), false))",
+            )
+            .bind(new_id())
+            .bind(event.id)
+            .bind(target.id)
+            .bind(status)
+            .bind(error)
+            .bind(duration_ms)
+            .execute(kernel.pool())
+            .await?;
             sqlx::query(
                 "INSERT INTO webhook_delivery
-                    (event_id, webhook_id, topic, status_code, error, delivered_at)
-                 VALUES ($1, $2, $3, $4, $5, CASE WHEN $5 IS NULL THEN now() END)
+                    (event_id, webhook_id, topic, status_code, error, delivered_at, duration_ms)
+                 VALUES ($1, $2, $3, $4, $5, CASE WHEN $5 IS NULL THEN now() END, $6)
                  ON CONFLICT (event_id, webhook_id) DO UPDATE SET
                     attempts = webhook_delivery.attempts + 1,
                     status_code = EXCLUDED.status_code,
                     error = EXCLUDED.error,
                     attempted_at = now(),
-                    delivered_at = EXCLUDED.delivered_at",
+                    delivered_at = EXCLUDED.delivered_at,
+                    duration_ms = EXCLUDED.duration_ms",
             )
             .bind(event.id)
             .bind(target.id)
             .bind(&event.topic)
             .bind(status)
             .bind(error)
+            .bind(duration_ms)
             .execute(kernel.pool())
             .await?;
             sqlx::query(
@@ -278,5 +335,9 @@ mod tests {
             Some(id)
         );
         assert_eq!(company_of(&json!({ "command": "user.create" })), None);
+        assert_eq!(
+            company_of(&json!({ "approval_request_id": id, "company_id": id })),
+            Some(id)
+        );
     }
 }

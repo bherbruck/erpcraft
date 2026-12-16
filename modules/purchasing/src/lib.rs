@@ -1975,10 +1975,23 @@ impl Command for PostReceipt {
         let base_decimals = company::currency_decimals(&mut *ctx.conn, doc.company_id).await?;
 
         let over_receipt = ctx.policy(policy::OVER_RECEIPT, doc.company_id).await?;
+        let tolerance = ctx
+            .policy(policy::OVER_RECEIPT_TOLERANCE, doc.company_id)
+            .await?;
+        let vendor_code: String = sqlx::query_scalar(
+            "SELECT v.code FROM purchase_order o JOIN vendor v ON v.id = o.vendor_id
+             WHERE o.document_id = $1",
+        )
+        .bind(order.id)
+        .fetch_one(&mut *ctx.conn)
+        .await?;
         let named = lots::of_document(&mut *ctx.conn, doc.id).await?;
         let mut movements = vec![];
         // The inventory account of each line, by what is received where.
         let mut inventory = vec![];
+        // What the lines before took of each order line, so that lines on
+        // the same order line are checked together, never each alone.
+        let mut taken: BTreeMap<Uuid, Decimal> = BTreeMap::new();
         for line in &lines {
             let ordered = order_lines
                 .get(&line.order_line_id)
@@ -1993,9 +2006,31 @@ impl Command for PostReceipt {
                 )
                 .await?,
             );
-            let facts = policy::over_receipt(ordered.qty, ordered.qty_received, line.qty);
-            if let Decision::Refused(refusal) = over_receipt.evaluate(facts)? {
-                let open = (ordered.qty - ordered.qty_received).max(Decimal::ZERO);
+            // Over the order by no more than the company's tolerance is
+            // accepted without asking whether it may be.
+            let received_before = ordered.qty_received
+                + taken.get(&line.order_line_id).copied().unwrap_or_default();
+            *taken.entry(line.order_line_id).or_default() += line.qty;
+            let over_by = policy::over_by(ordered.qty, received_before, line.qty);
+            let tolerated = if over_by > Decimal::ZERO {
+                let item_code: String = sqlx::query_scalar("SELECT code FROM item WHERE id = $1")
+                    .bind(item_id)
+                    .fetch_one(&mut *ctx.conn)
+                    .await?;
+                let facts = policy::over_receipt_tolerance(&vendor_code, &item_code, ordered.qty);
+                let percent = tolerance.value(facts)?.decimal()?;
+                policy::within_tolerance(over_by, ordered.qty, percent)?
+            } else {
+                false
+            };
+            let facts = policy::over_receipt(ordered.qty, received_before, line.qty);
+            let decision = if tolerated {
+                Decision::Allowed
+            } else {
+                over_receipt.evaluate(facts)?
+            };
+            if let Decision::Refused(refusal) = decision {
+                let open = (ordered.qty - received_before).max(Decimal::ZERO);
                 let why = refusal.message.unwrap_or_else(|| {
                     format!(
                         "{} are still to be received on order line {}, not {}",

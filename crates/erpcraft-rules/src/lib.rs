@@ -29,7 +29,7 @@ mod expression;
 mod parse;
 mod text;
 
-pub use expression::Expression;
+pub use expression::{Computed, Expression};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

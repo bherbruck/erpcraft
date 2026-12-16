@@ -30,6 +30,15 @@
 //! Conditions see numbers as floating-point numbers, including exact
 //! decimals such as quantities and prices. That is right for a threshold
 //! or a percentage; a condition decides, it never produces an amount.
+//!
+//! **A value point** sets a value instead of deciding: a tolerance, a
+//! default, a price adjustment, an allowance. The module declares what it
+//! yields (a whole number, a decimal, a text or one of a list of choices)
+//! and the value when nothing is configured; a company's rules with effect
+//! `value` give an expression for it, with or without a condition. The
+//! module asks with `ctx.policy_value(point, company_id, facts)`. Value
+//! points work with exact decimals throughout, conditions included: see
+//! [`Policy::value`].
 
 use std::collections::BTreeSet;
 
@@ -39,6 +48,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
+
+use erpcraft_core::Decimal;
 
 use crate::command::Ctx;
 use crate::registry::{DecimalMeta, DecimalRole, Registry, ValueSource};
@@ -126,6 +137,55 @@ pub struct PolicyDefault {
     pub condition: Option<String>,
 }
 
+/// What a value point yields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueType {
+    /// A whole number: days, a count.
+    Integer,
+    /// An exact decimal, rounded to the point's scale: a percent, a
+    /// quantity, an amount, a price. Read and returned as its text.
+    Decimal,
+    Text,
+    /// One of the point's `choices`.
+    Choice,
+}
+
+/// How the values of several rules that apply make one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Combine {
+    /// The first rule that applies, in order of priority, sets the value.
+    /// The default: rules read like a table, most specific first.
+    #[default]
+    First,
+    /// The smallest value of all the rules that apply.
+    Min,
+    /// The largest value of all the rules that apply.
+    Max,
+    /// The sum of the values of all the rules that apply: adjustments that
+    /// add up, such as a discount per quality measurement.
+    Sum,
+}
+
+/// What a value point sets. See [`PolicyPoint::yields_decimal`] and the
+/// others.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ValueSpec {
+    #[serde(rename = "type")]
+    pub ty: ValueType,
+    /// For a decimal: what kind of number it is and its scale, the decimal
+    /// places it is rounded to (half away from zero).
+    pub decimal: Option<DecimalMeta>,
+    /// For a choice: the values it may take.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    /// The value when no rule applies: a whole number as a number, a
+    /// decimal as its text, a text or choice as text.
+    pub default: Value,
+    pub combine: Combine,
+}
+
 /// A place where a module makes a business judgement that a company can
 /// configure. Declared in [`Module::policies`](crate::Module::policies).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -144,6 +204,10 @@ pub struct PolicyPoint {
     /// the rule that allowed an entry itself (`stock.negative`): approval
     /// is a judgement, and a ledger's invariant is not one.
     pub approvable: bool,
+    /// For a value point: what it sets. Its rules have effect `value`;
+    /// `default`, `refusal` and `approvable` do not apply to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<ValueSpec>,
 }
 
 impl PolicyPoint {
@@ -160,7 +224,101 @@ impl PolicyPoint {
             },
             refusal: "this is against the company's policy".into(),
             approvable: true,
+            value: None,
         }
+    }
+
+    fn yields(mut self, ty: ValueType, decimal: Option<DecimalMeta>, default: Value) -> Self {
+        self.approvable = false;
+        let combine = self.value.as_ref().map(|v| v.combine).unwrap_or_default();
+        self.value = Some(ValueSpec {
+            ty,
+            decimal,
+            choices: vec![],
+            default,
+            combine,
+        });
+        self
+    }
+
+    fn yields_role(
+        self,
+        default: &str,
+        role: DecimalRole,
+        scale: u32,
+        currency: Option<ValueSource>,
+    ) -> Self {
+        let decimal = DecimalMeta {
+            role,
+            scale: Some(scale),
+            currency,
+            unit: None,
+        };
+        self.yields(ValueType::Decimal, Some(decimal), Value::from(default))
+    }
+
+    /// A value point that sets a whole number, `default` unless a rule
+    /// says otherwise: days, a count.
+    pub fn yields_integer(self, default: i64) -> Self {
+        self.yields(ValueType::Integer, None, Value::from(default))
+    }
+
+    /// A value point that sets an exact decimal of `scale` places,
+    /// `default` (its text, such as `"0"`) unless a rule says otherwise.
+    pub fn yields_decimal(self, default: &str, scale: u32) -> Self {
+        self.yields_role(default, DecimalRole::Rate, scale, None)
+    }
+
+    /// A value point that sets a share of a hundred: a tolerance, an
+    /// allowance, a discount.
+    pub fn yields_percent(self, default: &str) -> Self {
+        self.yields_role(default, DecimalRole::Percent, 6, None)
+    }
+
+    /// A value point that sets a quantity of goods.
+    pub fn yields_quantity(self, default: &str) -> Self {
+        self.yields_role(default, DecimalRole::Quantity, 6, None)
+    }
+
+    /// A value point that sets an amount of money, in the currency the
+    /// fact `currency_fact` names if any.
+    pub fn yields_money(self, default: &str, currency_fact: Option<&str>) -> Self {
+        let currency = currency_fact.map(|field| ValueSource::Field {
+            field: field.into(),
+        });
+        self.yields_role(default, DecimalRole::Money, 4, currency)
+    }
+
+    /// A value point that sets the price of one unit, or an adjustment to
+    /// one, in the currency the fact `currency_fact` names if any.
+    pub fn yields_unit_price(self, default: &str, currency_fact: Option<&str>) -> Self {
+        let currency = currency_fact.map(|field| ValueSource::Field {
+            field: field.into(),
+        });
+        self.yields_role(default, DecimalRole::UnitPrice, 6, currency)
+    }
+
+    /// A value point that sets a text.
+    pub fn yields_text(self, default: &str) -> Self {
+        self.yields(ValueType::Text, None, Value::from(default))
+    }
+
+    /// A value point that sets one of `choices`: a code, a method.
+    pub fn yields_choice(self, choices: &[&str], default: &str) -> Self {
+        let mut point = self.yields(ValueType::Choice, None, Value::from(default));
+        if let Some(spec) = &mut point.value {
+            spec.choices = choices.iter().map(|c| c.to_string()).collect();
+        }
+        point
+    }
+
+    /// How the values of several rules that apply make one; the first by
+    /// default. Declare the value first.
+    pub fn combined_by(mut self, combine: Combine) -> Self {
+        if let Some(spec) = &mut self.value {
+            spec.combine = combine;
+        }
+        self
     }
 
     /// No rule may ask for approval at this point. See
@@ -336,6 +494,9 @@ impl PolicyPoint {
     /// Checked when the module is registered. An error is a plain text; the
     /// registry says which module it is about.
     pub(crate) fn check(&self) -> std::result::Result<(), String> {
+        if let Some(spec) = &self.value {
+            self.check_value(spec)?;
+        }
         if self.facts.iter().any(|f| f.name == CUSTOM_FACT) {
             return Err(format!(
                 "policy point '{}' declares a fact '{CUSTOM_FACT}', which every point has: \
@@ -356,6 +517,148 @@ impl PolicyPoint {
             }
         }
         Ok(())
+    }
+
+    fn check_value(&self, spec: &ValueSpec) -> std::result::Result<(), String> {
+        let name = &self.name;
+        if self.default.condition.is_some() || self.default.effect != Effect::Allow {
+            return Err(format!(
+                "policy point '{name}' sets a value; it has a default value, not a default decision"
+            ));
+        }
+        if spec.combine != Combine::First
+            && !matches!(spec.ty, ValueType::Integer | ValueType::Decimal)
+        {
+            return Err(format!(
+                "policy point '{name}' combines its values by {:?}, which only numbers can be",
+                spec.combine
+            ));
+        }
+        if spec.ty == ValueType::Choice {
+            let distinct: BTreeSet<&String> = spec.choices.iter().collect();
+            if spec.choices.is_empty() || distinct.len() != spec.choices.len() {
+                return Err(format!(
+                    "policy point '{name}' sets a choice, and needs choices, each once"
+                ));
+            }
+        }
+        let default = match &spec.default {
+            Value::String(text) if spec.ty == ValueType::Decimal => {
+                erpcraft_rules::Computed::Number(text.parse::<Decimal>().map_err(|_| {
+                    format!("the default of policy point '{name}' is not a decimal: {text}")
+                })?)
+            }
+            Value::String(text) => erpcraft_rules::Computed::Text(text.clone()),
+            Value::Number(n) => {
+                erpcraft_rules::Computed::Number(Decimal::from(n.as_i64().ok_or("a whole number")?))
+            }
+            _ => return Err(format!("policy point '{name}' has a default of no use")),
+        };
+        spec.convert(default)
+            .map(|_| ())
+            .map_err(|why| format!("the default of policy point '{name}': {why}"))
+    }
+
+    /// Parse the value expression of a rule of this value point: like a
+    /// condition, it reads only the facts the point declares and the user.
+    /// One that is a literal is checked against what the point sets.
+    fn value_expression(&self, source: &str) -> Result<Expression> {
+        let expression = self.condition(source)?;
+        if let (Some(spec), Some(literal)) = (&self.value, expression.literal())
+            && !matches!(literal, erpcraft_rules::Computed::Null)
+        {
+            spec.convert(literal).map_err(|why| {
+                Error::validation(format!(
+                    "expression `{}`: policy point '{}' {why}",
+                    expression.source(),
+                    self.name
+                ))
+            })?;
+        }
+        Ok(expression)
+    }
+}
+
+impl ValueSpec {
+    /// What an expression worked out, as this point sets it: rounded to
+    /// the scale, or refused when of another kind. The reason completes
+    /// "policy point 'x' …".
+    fn convert(&self, computed: erpcraft_rules::Computed) -> std::result::Result<Value, String> {
+        use erpcraft_rules::Computed;
+        match (self.ty, computed) {
+            (ValueType::Integer, Computed::Number(n)) if n.fract().is_zero() => i64::try_from(n)
+                .map(Value::from)
+                .map_err(|_| "sets a whole number, and this one is too large".to_string()),
+            (ValueType::Integer, Computed::Number(n)) => {
+                Err(format!("sets a whole number, not {n}"))
+            }
+            (ValueType::Decimal, Computed::Number(n)) => {
+                let scale = self.decimal.as_ref().and_then(|d| d.scale).unwrap_or(6);
+                Ok(Value::from(
+                    erpcraft_core::round_money(n, scale).normalize().to_string(),
+                ))
+            }
+            (ValueType::Text, Computed::Text(text)) => Ok(Value::from(text)),
+            (ValueType::Choice, Computed::Text(text)) if self.choices.contains(&text) => {
+                Ok(Value::from(text))
+            }
+            (ValueType::Choice, Computed::Text(text)) => Err(format!(
+                "sets one of {}, not '{text}'",
+                self.choices.join(", ")
+            )),
+            (ty, other) => Err(format!(
+                "sets {}, not {}",
+                match ty {
+                    ValueType::Integer => "a whole number",
+                    ValueType::Decimal => "a number",
+                    ValueType::Text => "a text",
+                    ValueType::Choice => "a choice, as text",
+                },
+                other.kind()
+            )),
+        }
+    }
+}
+
+/// What a value point set for one set of facts. See [`Policy::value`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyValue {
+    /// A whole number as a number, a decimal as its text (rounded to the
+    /// point's scale), a text or choice as text.
+    pub value: Value,
+    /// The rules whose values made it, in order; empty when no rule
+    /// applied and the point's default stands.
+    pub rule_ids: Vec<Uuid>,
+}
+
+impl PolicyValue {
+    /// The value of a point that sets a number, whole or decimal, exactly.
+    pub fn decimal(&self) -> Result<Decimal> {
+        match &self.value {
+            Value::String(text) => text.parse().ok(),
+            Value::Number(n) => n.as_i64().map(Decimal::from),
+            _ => None,
+        }
+        .ok_or_else(|| Error::internal("this policy point does not set a number"))
+    }
+
+    /// The value of a point that sets a whole number.
+    pub fn integer(&self) -> Result<i64> {
+        self.value
+            .as_i64()
+            .ok_or_else(|| Error::internal("this policy point does not set a whole number"))
+    }
+
+    /// The value of a point that sets a text or a choice.
+    pub fn text(&self) -> Result<&str> {
+        self.value
+            .as_str()
+            .ok_or_else(|| Error::internal("this policy point does not set a text"))
+    }
+
+    /// No rule applied: the value is the point's default.
+    pub fn is_default(&self) -> bool {
+        self.rule_ids.is_empty()
     }
 }
 
@@ -392,6 +695,8 @@ struct LoadedRule {
     /// `None`: always. `Some(Err)`: stored, but no longer valid.
     condition: Option<Result<Expression>>,
     message: Option<String>,
+    /// For a rule of a value point: the expression of its value.
+    value: Option<Result<Expression>>,
 }
 
 /// A policy point with the rules that apply to one company and the acting
@@ -422,6 +727,12 @@ impl Policy<'_> {
     /// ledger that must record why it let something through uses this.
     pub fn ruling(&self, facts: Value) -> Result<Ruling> {
         let point = self.point;
+        if point.value.is_some() {
+            return Err(Error::internal(format!(
+                "policy point '{}' sets a value; ask it with policy_value",
+                point.name
+            )));
+        }
         let (mut facts, shown) = self.facts(facts)?;
         if let Value::Object(map) = &mut facts {
             map.insert(CUSTOM_FACT.into(), self.custom.clone());
@@ -558,6 +869,135 @@ impl Policy<'_> {
         )))
     }
 
+    /// The value a value point sets for these facts: an object with every
+    /// fact the point declares, as for [`Policy::evaluate`].
+    ///
+    /// The active rules (effect `value`) are looked at in order, as for a
+    /// decision. A rule applies when its condition holds and its value
+    /// expression does not work out to `null` (so `facts.grade == 'A' ?
+    /// 1.5 : null` applies only to grade A). With [`Combine::First`], the
+    /// default, the first rule that applies sets the value; with `Min`,
+    /// `Max` or `Sum` every rule that applies counts. With none, the
+    /// point's default stands.
+    ///
+    /// **Exact.** Conditions and values here are worked out with exact
+    /// decimals, never floating-point numbers: a number fact given as the
+    /// text of a decimal is read as that decimal, whatever its length, and
+    /// a literal such as `1.05` is the decimal it reads as. A decimal value
+    /// is then rounded to the point's scale, half away from zero.
+    ///
+    /// **Nothing undecidable is guessed.** A rule whose condition or value
+    /// cannot be worked out, or whose value is of the wrong kind (a text
+    /// where a number is set, a choice that is not one), is an error: the
+    /// command stops and says which rule, rather than go on with a value
+    /// the company did not mean.
+    pub fn value(&self, facts: Value) -> Result<PolicyValue> {
+        let point = self.point;
+        let spec = point.value.as_ref().ok_or_else(|| {
+            Error::internal(format!(
+                "policy point '{}' decides; it does not set a value",
+                point.name
+            ))
+        })?;
+        let (mut exact, decimal_text) = self.exact_facts(&facts)?;
+        self.facts(facts)?;
+        if let Value::Object(map) = &mut exact {
+            map.insert(CUSTOM_FACT.into(), self.custom.clone());
+        }
+        let variables = json!({ "facts": exact, "user": self.user, "actor": self.actor });
+        let broken = |rule: &LoadedRule, why: String| {
+            tracing::warn!(point = %point.name, rule = %rule.id, %why, "a value policy rule could not be worked out");
+            Error::validation(format!(
+                "the policy rule {} of '{}' could not be worked out, so nothing was done: {why}",
+                rule.id, point.name
+            ))
+        };
+        let mut found: Vec<(Uuid, Value)> = vec![];
+        for rule in &self.rules {
+            let holds = match &rule.condition {
+                None => true,
+                Some(Ok(expression)) => expression
+                    .holds_exactly(&variables, &decimal_text)
+                    .map_err(|e| broken(rule, e.to_string()))?,
+                Some(Err(error)) => return Err(broken(rule, error.to_string())),
+            };
+            if !holds {
+                continue;
+            }
+            let computed = match &rule.value {
+                Some(Ok(expression)) => expression
+                    .compute(&variables, &decimal_text)
+                    .map_err(|e| broken(rule, e.to_string()))?,
+                Some(Err(error)) => return Err(broken(rule, error.to_string())),
+                None => return Err(broken(rule, "it has no value".into())),
+            };
+            if computed == erpcraft_rules::Computed::Null {
+                continue;
+            }
+            let value = spec
+                .convert(computed)
+                .map_err(|why| broken(rule, format!("policy point '{}' {why}", point.name)))?;
+            found.push((rule.id, value));
+            if spec.combine == Combine::First {
+                break;
+            }
+        }
+        if found.is_empty() {
+            return Ok(PolicyValue {
+                value: spec.default.clone(),
+                rule_ids: vec![],
+            });
+        }
+        let rule_ids = found.iter().map(|(id, _)| *id).collect();
+        let value = match spec.combine {
+            Combine::First => found.swap_remove(0).1,
+            combine => {
+                let numbers = found
+                    .iter()
+                    .map(|(_, v)| {
+                        PolicyValue {
+                            value: v.clone(),
+                            rule_ids: vec![],
+                        }
+                        .decimal()
+                    })
+                    .collect::<Result<Vec<Decimal>>>()?;
+                let combined = match combine {
+                    Combine::Min => numbers.into_iter().min(),
+                    Combine::Max => numbers.into_iter().max(),
+                    _ => numbers
+                        .into_iter()
+                        .try_fold(Decimal::ZERO, |sum, n| sum.checked_add(n)),
+                }
+                .ok_or_else(|| {
+                    Error::validation("the values of the policy rules add up to too much")
+                })?;
+                spec.convert(erpcraft_rules::Computed::Number(combined))
+                    .map_err(Error::validation)?
+            }
+        };
+        Ok(PolicyValue { value, rule_ids })
+    }
+
+    /// The facts as a value point's expressions see them: a number given
+    /// as the text of a decimal stays that text, named in the second part
+    /// so that it is read as the decimal it is.
+    fn exact_facts(&self, facts: &Value) -> Result<(Value, Vec<String>)> {
+        let mut exact = Map::new();
+        let mut decimal_text = vec![];
+        if let Value::Object(given) = facts {
+            for fact in &self.point.facts {
+                if let Some(value) = given.get(&fact.name) {
+                    if fact.ty == FactType::Number && value.is_string() {
+                        decimal_text.push(format!("facts.{}", fact.name));
+                    }
+                    exact.insert(fact.name.clone(), value.clone());
+                }
+            }
+        }
+        Ok((Value::Object(exact), decimal_text))
+    }
+
     /// Decide, and turn a refusal into an error in plain words: the rule's
     /// message, or else the point's own.
     pub fn decide(&self, facts: Value) -> Result<()> {
@@ -640,6 +1080,7 @@ pub(crate) struct RuleRow {
     approver_permission: Option<String>,
     approvals_needed: i32,
     approval_days: i32,
+    value: Option<String>,
 }
 
 /// The active rules of each company asked about within one command, in
@@ -666,7 +1107,7 @@ impl<'a> Ctx<'a> {
         if !self.policy_rules.contains_key(&company_id) {
             let all: Vec<RuleRow> = sqlx::query_as(
                 "SELECT point, id, effect, condition, message, approver_role_id,
-                        approver_permission, approvals_needed, approval_days
+                        approver_permission, approvals_needed, approval_days, value
                  FROM policy_rule
                  WHERE active AND (company_id = $1 OR company_id IS NULL)
                  ORDER BY priority, (company_id IS NULL), created_at, id",
@@ -679,6 +1120,9 @@ impl<'a> Ctx<'a> {
         let rules = self.policy_rules[&company_id]
             .iter()
             .filter(|row| row.point == point.name)
+            // A value point reads only rules that set a value, a deciding
+            // point only rules that decide.
+            .filter(|row| (row.effect == "value") == point.value.is_some())
             .map(|row| LoadedRule {
                 id: row.id,
                 // The table allows nothing else; anything else refuses.
@@ -700,6 +1144,10 @@ impl<'a> Ctx<'a> {
                     .as_deref()
                     .map(|source| point.condition(source)),
                 message: row.message.clone().filter(|m| !m.trim().is_empty()),
+                value: row
+                    .value
+                    .as_deref()
+                    .map(|source| point.value_expression(source)),
             })
             .collect();
         Ok(Policy {
@@ -773,6 +1221,18 @@ impl<'a> Ctx<'a> {
     pub async fn decide(&mut self, point: &str, company_id: Uuid, facts: Value) -> Result<()> {
         self.policy(point, company_id).await?.decide(facts)
     }
+
+    /// Ask a value point what it sets in `company_id` for these facts: see
+    /// [`Policy::value`]. To ask for several lines, load it once with
+    /// [`Ctx::policy`] and call `value` for each.
+    pub async fn policy_value(
+        &mut self,
+        point: &str,
+        company_id: Uuid,
+        facts: Value,
+    ) -> Result<PolicyValue> {
+        self.policy(point, company_id).await?.value(facts)
+    }
 }
 
 /// The policy point asked for every posting, in every module: may a
@@ -810,11 +1270,17 @@ pub(crate) fn kernel_points() -> Vec<PolicyPoint> {
         .refusal("this client may not run this command"),
         PolicyPoint::new(
             POSTING_DATE,
-            "Asked for every posting a document makes, in every module, and for every reversal:              may the posting carry this date? Unless configured otherwise any date is accepted              (a closed fiscal period still refuses it, whatever the policy says). A company that              wants to catch typing mistakes refuses dates far from today, for example when              `facts.days_from_today > 7 || facts.days_from_today < -60`, perhaps letting              reversals or one document type through. Today is the date in UTC.",
+            "Asked for every posting a document makes, in every module, and for every reversal: \
+             may the posting carry this date? Unless configured otherwise any date is accepted \
+             (a closed fiscal period still refuses it, whatever the policy says). A company that \
+             wants to catch typing mistakes refuses dates far from today, for example when \
+             `facts.days_from_today > 7 || facts.days_from_today < -60`, perhaps letting \
+             reversals or one document type through. Today is the date in UTC.",
         )
         .number(
             "days_from_today",
-            "The posting date minus today, in days: negative for a date in the past, positive              for one in the future",
+            "The posting date minus today, in days: negative for a date in the past, positive \
+             for one in the future",
         )
         .changes_with_time()
         .text(
@@ -851,6 +1317,38 @@ pub(crate) async fn check_posting_date(
 pub(crate) fn validate_rule(registry: &Registry, data: &Map<String, Value>) -> Result<()> {
     let point = data.get("point").and_then(Value::as_str);
     let condition = data.get("condition");
+    let value = data.get("value").filter(|v| !v.is_null());
+    // Whether a rule decides or sets a value is its point's to say. An
+    // effect is changed only with the point it is checked against; a rule
+    // put on a value point without its effect must send its value, which
+    // the table holds to effect `value`; and `check_rule_write` keeps a
+    // stored value rule from moving to another point without its effect.
+    // So a value rule never lands on a point that decides, nor the reverse.
+    let effect = data.get("effect").filter(|v| !v.is_null());
+    if point.is_none() && effect.is_some() {
+        return Err(Error::validation(
+            "send 'point' together with 'effect', so that the effect can be checked against \
+             that policy point",
+        )
+        .with_field("point"));
+    }
+    if let Some(name) = point
+        && effect.is_none()
+        && value.is_none()
+        && registry.policy(name).is_ok_and(|p| p.value.is_some())
+    {
+        return Err(Error::validation(format!(
+            "policy point '{name}' sets a value: send 'effect' value and the 'value' with it"
+        ))
+        .with_field("effect"));
+    }
+    if point.is_none() && value.is_some() {
+        return Err(Error::validation(
+            "send 'point' together with 'value', so that the value can be checked against the \
+             facts of that policy point",
+        )
+        .with_field("point"));
+    }
     // The condition is checked against the point's facts, and only the
     // fields sent are known here, so the two travel together.
     match (point, condition) {
@@ -883,6 +1381,7 @@ pub(crate) fn validate_rule(registry: &Registry, data: &Map<String, Value>) -> R
         ))
         .with_field("point")
     })?;
+    check_value_rule(point, data.get("effect").and_then(Value::as_str), value)?;
     if data.get("effect").and_then(Value::as_str) == Some("approve") {
         if !point.approvable {
             return Err(Error::validation(format!(
@@ -910,6 +1409,82 @@ pub(crate) fn validate_rule(registry: &Registry, data: &Map<String, Value>) -> R
         _ => Err(
             Error::validation("'condition' must be an expression as text, or null")
                 .with_field("condition"),
+        ),
+    }
+}
+
+/// The other half of [`validate_rule`], with the rule as stored: a value
+/// rule moved to another point says its effect again, so that it is
+/// checked against the point it moves to.
+pub(crate) fn check_rule_write(
+    _actor: &crate::Actor,
+    current: Option<&Value>,
+    data: &Map<String, Value>,
+) -> Result<()> {
+    let Some(current) = current else {
+        return Ok(());
+    };
+    let moved = data
+        .get("point")
+        .and_then(Value::as_str)
+        .is_some_and(|point| current.get("point").and_then(Value::as_str) != Some(point));
+    let restated = data.get("effect").is_some_and(|e| !e.is_null());
+    if moved && !restated && current.get("effect").and_then(Value::as_str) == Some("value") {
+        return Err(Error::validation(
+            "this rule sets a value: moved to another policy point, it says its 'effect' again, \
+             so that it is checked against that point",
+        )
+        .with_field("effect"));
+    }
+    Ok(())
+}
+
+/// Check what a rule sends of effect and value against its point: a value
+/// point's rules set a value, other points' rules decide.
+fn check_value_rule(
+    point: &PolicyPoint,
+    effect: Option<&str>,
+    value: Option<&Value>,
+) -> Result<()> {
+    match (&point.value, effect) {
+        (Some(_), Some(effect)) if effect != "value" => {
+            return Err(Error::validation(format!(
+                "policy point '{}' sets a value: its rules have effect value, and say the value \
+                 in 'value'",
+                point.name
+            ))
+            .with_field("effect"));
+        }
+        (None, Some("value")) => {
+            return Err(Error::validation(format!(
+                "policy point '{}' decides; its rules allow, refuse or approve, and set no value",
+                point.name
+            ))
+            .with_field("effect"));
+        }
+        (Some(_), Some(_)) if value.is_none() => {
+            return Err(Error::validation(
+                "a rule that sets a value says it in 'value': an expression over facts and user, \
+                 such as 2.5 or facts.ordered * 0.02",
+            )
+            .with_field("value"));
+        }
+        _ => {}
+    }
+    match value {
+        None => Ok(()),
+        Some(_) if point.value.is_none() => Err(Error::validation(format!(
+            "policy point '{}' decides; its rules set no value",
+            point.name
+        ))
+        .with_field("value")),
+        Some(Value::String(source)) => point
+            .value_expression(source)
+            .map(|_| ())
+            .map_err(|error| error.with_field("value")),
+        Some(_) => Err(
+            Error::validation("'value' must be an expression as text, such as \"2.5\"")
+                .with_field("value"),
         ),
     }
 }

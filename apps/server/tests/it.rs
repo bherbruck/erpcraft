@@ -236,6 +236,18 @@ mod live_updates;
 mod custom_fields;
 #[path = "saved_views.rs"]
 mod saved_views;
+#[path = "tasks.rs"]
+mod tasks;
+#[path = "comments.rs"]
+mod comments;
+#[path = "value_policies.rs"]
+mod value_policies;
+#[path = "module_routes.rs"]
+mod module_routes;
+#[path = "notifications.rs"]
+mod notifications;
+#[path = "zones.rs"]
+mod zones;
 
 /// Every file in tests/ is either a module here or a `[[test]]` of its own,
 /// so a new test file cannot be left out without anyone noticing.

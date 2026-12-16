@@ -27,6 +27,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod notice;
+
 /// The policy point asked when a document is sent.
 pub const SEND: &str = "document.send";
 /// How often a message is tried before it is given up.
@@ -141,6 +143,16 @@ impl Module for MailModule {
                 name: "einvoice",
                 sql: include_str!("../migrations/0002_einvoice.sql"),
             },
+            Migration {
+                version: 3,
+                name: "notice",
+                sql: include_str!("../migrations/0003_notice.sql"),
+            },
+            Migration {
+                version: 4,
+                name: "notice_sender",
+                sql: include_str!("../migrations/0004_notice_sender.sql"),
+            },
         ]
     }
 
@@ -183,6 +195,7 @@ impl Module for MailModule {
             command(GetSettings),
             command(Send),
             command(Messages),
+            command(notice::SendNotice),
         ]
     }
 
@@ -190,6 +203,10 @@ impl Module for MailModule {
         vec![Arc::new(Mailer {
             allow_private: self.allow_private,
         })]
+    }
+
+    fn jobs(&self) -> Vec<Arc<dyn erpcraft_kernel::jobs::Job>> {
+        vec![Arc::new(notice::Purge)]
     }
 }
 
@@ -912,10 +929,13 @@ impl Subscriber for Mailer {
     }
 
     fn wants(&self, topic: &str) -> bool {
-        topic == "document.send"
+        topic == "document.send" || topic == notice::COMMAND
     }
 
     async fn handle(&self, kernel: &Kernel, event: &Event) -> Result<()> {
+        if event.topic == notice::COMMAND {
+            return notice::deliver(kernel, event, self.allow_private).await;
+        }
         let Some(id) = event.payload["output"]["id"]
             .as_str()
             .and_then(|s| Uuid::parse_str(s).ok())
@@ -1033,6 +1053,15 @@ async fn send(
                 ),
         )
         .map_err(|e| e.to_string())?;
+    transmit(&server, message, allow_private).await
+}
+
+/// Hand a message to a company's server.
+async fn transmit(
+    server: &Server,
+    message: Message,
+    allow_private: bool,
+) -> std::result::Result<(), String> {
     let port = u16::try_from(server.port).map_err(|_| "the port is not valid".to_owned())?;
     // Checked again now: what a name resolves to can change.
     check_server(&server.host, port, allow_private).await?;
@@ -1063,6 +1092,14 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notice_line_carries_no_line_break() {
+        assert!(notice::one_line("Hello\r\nBcc: x@example.com", "subject").is_err());
+        assert!(notice::one_line("Hello\nthere", "subject").is_err());
+        assert_eq!(notice::one_line("  Hello  ", "subject").unwrap(), "Hello");
+        assert!(notice::one_line("", "subject").is_err());
+    }
 
     #[test]
     fn only_public_addresses_are_public() {

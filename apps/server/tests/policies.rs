@@ -596,7 +596,10 @@ async fn a_rule_that_could_never_work_is_refused_when_saved() {
         json!({ "point": OVER_RECEIPT, "effect": "warn", "condition": null }),
     )
     .await;
-    assert_eq!(why, "field 'effect' must be one of: allow, refuse, approve");
+    assert_eq!(
+        why,
+        "field 'effect' must be one of: allow, refuse, approve, value"
+    );
 
     // The condition is checked against the point's facts, so the two are
     // sent together, on a change as well.
@@ -911,6 +914,7 @@ async fn policy_points_are_described_for_interfaces_and_agents() {
             PURCHASE_ORDER_CLOSED,
             "purchase_order.reopen_on_return",
             OVER_RECEIPT,
+            "purchase_receipt.over_receipt_tolerance",
             "recurring_invoice.post",
             "sales_credit.without_invoice",
             "sales_credit_note.without_return",

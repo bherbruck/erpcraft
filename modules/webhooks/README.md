@@ -47,6 +47,8 @@ Redirects are not followed.
 | `webhook.set_secret` | replaces the secret; a generated one is returned, once |
 | `webhook.delete` | |
 | `webhook.deliveries` | what was sent to one webhook, and why it failed |
+| `webhook_delivery.redeliver` | sends one past event again to one webhook, with the same body and delivery id |
+| `webhook_delivery.attempts` | every attempt for one event and webhook: status, error, time taken, by hand or not |
 
 Webhooks are shared by all companies, so these need a grant for all
 companies (`webhook:create`, `webhook:update`, `webhook:delete`,
@@ -100,3 +102,9 @@ used, for the same reason.
 For development, `ERPCRAFT_WEBHOOKS_ALLOW_PRIVATE=1` in the server's
 environment lifts the address check, and plain http is then accepted for
 `localhost`, `127.0.0.1` and `[::1]`. It is read once, at startup.
+
+The installation's egress allowlist narrows where webhooks go: hosts,
+`*.suffix` names and CIDRs in `ERPCRAFT_EGRESS_ALLOW` and in the kernel's
+`egress.allow` list. Once it has an entry, only listed destinations are
+allowed. A private range is opened only by a CIDR in the environment,
+never by an entry made through a command.

@@ -72,11 +72,21 @@ pub async fn is_off(
     is_disabled(conn, module, company).await
 }
 
-/// The module whose records a command writes: the module of the entity or
-/// document type a generic command names (`entity.create` with `entity`,
-/// `attachment.add` or `external_key.set` with `resource`), else the
-/// command's own.
+/// The module that owns the kernel's generic commands (`entity.create`,
+/// `attachment.add`, `external_key.set`), which act on whichever module's
+/// records their input names.
+const KERNEL: &str = "kernel";
+
+/// The module whose records a command writes: for one of the kernel's
+/// generic commands, the module of the entity or document type its input
+/// names (`entity.create` with `entity`, `attachment.add` or
+/// `external_key.set` with `resource`); for any other, the command's own.
+/// A module's command that names another module's record (a comment on a
+/// warehouse) writes its own module's records, not the other's.
 pub fn owner<'a>(registry: &'a Registry, meta: &'a CommandMeta, input: &'a Value) -> &'a str {
+    if meta.module != KERNEL {
+        return &meta.module;
+    }
     for name in [&input["entity"], &input["doc_type"], &input["resource"]] {
         let Some(name) = name.as_str() else {
             continue;
@@ -99,11 +109,24 @@ pub fn company_in(input: &Value) -> Option<Uuid> {
         .find_map(|value| value.as_str().and_then(|id| Uuid::parse_str(id).ok()))
 }
 
+/// What is known of the company of the record a command acts on.
+enum Found {
+    /// The record is of this company.
+    Company(Uuid),
+    /// The record exists and is of no one company.
+    NoCompany,
+    /// No record is named, or it cannot be told whose it is.
+    Unknown,
+}
+
 /// Refuse a command that changes something in a silo-zone module turned
 /// off for the company it acts in. The company is, for a command on one
-/// record (`id`, or `record_id` with `resource`) of an entity or a
-/// document, that record's, whatever the input says; else the one the
-/// input names. While the module is off for any company, a change whose
+/// record (`id`, or `record_id` with `resource`) of an entity, a document
+/// or a table the module owns ([`crate::Module::owned_resources`]), that
+/// record's, whatever the input says; for a record of no one company, the
+/// one the input names, and none at all passes. Else the one the input
+/// names. A personal command ([`CommandSpec::personal`]) that names no
+/// company passes. While the module is off for any company, a change whose
 /// company cannot be told is refused: it fails closed. Called by
 /// [`crate::command::run_handler`].
 pub(crate) async fn check_write(
@@ -128,8 +151,16 @@ pub(crate) async fn check_write(
         return Ok(());
     }
     let company = match record_company(ctx, meta, input).await? {
-        Some(company) => Some(company),
-        None => company_in(input),
+        Found::Company(company) => Some(company),
+        Found::NoCompany => match company_in(input) {
+            Some(company) => Some(company),
+            None => return Ok(()),
+        },
+        Found::Unknown => match company_in(input) {
+            Some(company) => Some(company),
+            None if meta.personal => return Ok(()),
+            None => None,
+        },
     };
     match company {
         Some(company) if off.contains(&company) => Err(Error::state(format!(
@@ -144,47 +175,85 @@ pub(crate) async fn check_write(
     }
 }
 
-/// The company of the record a command on one record (`id`) acts on.
-async fn record_company(
-    ctx: &mut Ctx<'_>,
-    meta: &CommandMeta,
-    input: &Value,
-) -> Result<Option<Uuid>> {
-    let Some(id) = [&input["id"], &input["record_id"]]
-        .into_iter()
-        .find_map(|id| id.as_str().and_then(|id| Uuid::parse_str(id).ok()))
-    else {
-        return Ok(None);
-    };
-    let registry = ctx.kernel.registry();
-    let resource = input["entity"]
+fn uuid_at(value: &Value) -> Option<Uuid> {
+    value.as_str().and_then(|id| Uuid::parse_str(id).ok())
+}
+
+/// The company of the record a command acts on. For one of the kernel's
+/// generic commands, the record its input names (`id` or `record_id`, of
+/// the `entity`, `doc_type` or `resource` it names). For a module's own
+/// command, the row of its own resource named by `id`, else the record its
+/// input points at (`record_id` with `resource`): a comment acts in the
+/// company of the record it is on.
+async fn record_company(ctx: &mut Ctx<'_>, meta: &CommandMeta, input: &Value) -> Result<Found> {
+    let named = input["entity"]
         .as_str()
         .or_else(|| input["doc_type"].as_str())
-        .or_else(|| input["resource"].as_str())
-        .unwrap_or(&meta.resource);
-    if registry.doc_type(resource).is_ok() {
-        return Ok(
-            sqlx::query_scalar("SELECT company_id FROM document WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&mut *ctx.conn)
-                .await?,
-        );
+        .or_else(|| input["resource"].as_str());
+    let mut candidates: Vec<(&str, Uuid)> = vec![];
+    if meta.module == KERNEL {
+        if let Some(id) = uuid_at(&input["id"]).or_else(|| uuid_at(&input["record_id"])) {
+            candidates.push((named.unwrap_or(&meta.resource), id));
+        }
+    } else {
+        if let Some(id) = uuid_at(&input["id"]) {
+            candidates.push((&meta.resource, id));
+        }
+        if let (Some(resource), Some(id)) = (named, uuid_at(&input["record_id"])) {
+            candidates.push((resource, id));
+        }
     }
-    let Ok(entity) = registry.entity(resource) else {
-        return Ok(None);
+    for (resource, id) in candidates {
+        match company_of_record(ctx, resource, id).await? {
+            Found::Unknown => continue,
+            found => return Ok(found),
+        }
+    }
+    Ok(Found::Unknown)
+}
+
+/// The company of one record of an entity, a document type or a table a
+/// module owns.
+async fn company_of_record(ctx: &mut Ctx<'_>, resource: &str, id: Uuid) -> Result<Found> {
+    let registry = ctx.kernel.registry();
+    let (table, column) = if registry.doc_type(resource).is_ok() {
+        ("document".to_owned(), "company_id".to_owned())
+    } else if let Ok(entity) = registry.entity(resource) {
+        match &entity.company_field {
+            Some(field) => (entity.table.clone(), field.clone()),
+            // Of no one company, if it exists: an item, a currency.
+            None => {
+                let table = &entity.table;
+                let exists: bool = sqlx::query_scalar(&format!(
+                    "SELECT EXISTS (SELECT 1 FROM \"{table}\" WHERE id = $1)"
+                ))
+                .bind(id)
+                .fetch_one(&mut *ctx.conn)
+                .await?;
+                return Ok(if exists {
+                    Found::NoCompany
+                } else {
+                    Found::Unknown
+                });
+            }
+        }
+    } else if let Some((_, owned)) = registry.owned_resource(resource) {
+        (owned.table.to_owned(), owned.company_column.to_owned())
+    } else {
+        return Ok(Found::Unknown);
     };
-    let Some(field) = &entity.company_field else {
-        return Ok(None);
-    };
-    // Both names come from the registry, which allows identifiers only.
+    // Every name comes from the registry, which allows identifiers only.
     let company: Option<Option<Uuid>> = sqlx::query_scalar(&format!(
-        "SELECT \"{field}\" FROM \"{}\" WHERE id = $1",
-        entity.table
+        "SELECT \"{column}\" FROM \"{table}\" WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(&mut *ctx.conn)
     .await?;
-    Ok(company.flatten())
+    Ok(match company {
+        Some(Some(company)) => Found::Company(company),
+        Some(None) => Found::NoCompany,
+        None => Found::Unknown,
+    })
 }
 
 // --------------------------------------------------------------- commands

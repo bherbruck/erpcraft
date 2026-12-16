@@ -1,0 +1,16 @@
+[package]
+name = "erpcraft-tasks"
+description = "erpcraft tasks: work for a person, with claims, checklists, repeats, escalation and tasks that close themselves"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+erpcraft-kernel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tracing.workspace = true
+uuid.workspace = true

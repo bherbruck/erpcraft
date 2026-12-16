@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 mod events;
+mod ext;
 
 /// The API with a JSON index at `/` and a JSON "not found" for every
 /// other path.
@@ -79,11 +80,25 @@ pub fn routes(kernel: Kernel) -> Router {
                 .patch(document_update)
                 .delete(document_delete),
         )
+        .route("/ext/{module}", axum::routing::any(ext_route))
+        .route("/ext/{module}/{*rest}", axum::routing::any(ext_route))
+        .layer(axum::Extension(std::sync::Arc::new(
+            ext::PublicLimits::default(),
+        )))
         .layer(axum::middleware::from_fn_with_state(
             kernel.clone(),
             translate_errors,
         ))
         .with_state(kernel)
+}
+
+/// A module's route under `/ext/<module>`; see [`erpcraft_kernel::route`].
+async fn ext_route(
+    State(kernel): State<Kernel>,
+    axum::Extension(limits): axum::Extension<std::sync::Arc<ext::PublicLimits>>,
+    request: axum::extract::Request,
+) -> Response {
+    ext::handle(kernel, limits, request).await
 }
 
 /// An error's message in the caller's language: `?locale=` or the

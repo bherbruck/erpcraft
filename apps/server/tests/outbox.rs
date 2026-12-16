@@ -269,11 +269,12 @@ async fn expired_keys_and_old_events_are_cleaned_up() {
         "an undelivered event is kept however old it is"
     );
     assert_eq!(
-        // Counting the two subscribers of this test. The webhooks module and
-        // the kernel's wires are subscribers too and note every event, wanted
-        // by a webhook or a wire or not.
+        // Counting the two subscribers of this test. The webhooks,
+        // notifications and tasks modules and the kernel's wires are
+        // subscribers too and note every event, wanted or not.
         t.count(
-            "SELECT count(*) FROM outbox_delivery WHERE subscriber NOT IN ('webhooks', 'wires')"
+            "SELECT count(*) FROM outbox_delivery
+             WHERE subscriber NOT IN ('webhooks', 'wires', 'notifications', 'tasks')"
         )
         .await,
         2,

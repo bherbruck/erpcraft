@@ -48,6 +48,8 @@ pub mod wire;
 pub mod zone;
 pub mod custom_field;
 pub mod saved_view;
+pub mod egress;
+pub mod route;
 
 use std::sync::Arc;
 
@@ -216,3 +218,6 @@ impl KernelBuilder {
         })
     }
 }
+
+/// See [`Module::owned_resources`].
+pub use registry::OwnedResource;

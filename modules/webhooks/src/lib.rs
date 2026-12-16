@@ -17,6 +17,7 @@ mod delivery;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use erpcraft_kernel::egress::{self, Entry, Policy};
 use erpcraft_kernel::entity::{DEFAULT_LIMIT, MAX_LIMIT, Page};
 use erpcraft_kernel::{
     Command, CommandSpec, Ctx, DynCommand, EntityMeta, Error, FieldMeta, FieldType, JsonSchema,
@@ -36,9 +37,15 @@ const DELETE: &str = "webhook:delete";
 /// The shortest secret accepted from a caller.
 const MIN_SECRET: usize = 16;
 
+/// The name of the module's outbox subscriber.
+pub(crate) const SUBSCRIBER: &str = "webhooks";
+
 pub struct WebhooksModule {
     /// Let webhooks point at private and local addresses.
     allow_private: bool,
+    /// The operator's egress allowlist (`ERPCRAFT_EGRESS_ALLOW`), read
+    /// when the server starts.
+    operator: Vec<Entry>,
 }
 
 impl WebhooksModule {
@@ -48,13 +55,17 @@ impl WebhooksModule {
     pub fn from_env() -> Self {
         WebhooksModule {
             allow_private: std::env::var(ALLOW_PRIVATE).is_ok_and(|value| value == "1"),
+            operator: egress::env_list(),
         }
     }
 
     /// For development and tests: say directly whether private and local
     /// addresses are allowed.
     pub fn allowing_private(allow_private: bool) -> Self {
-        WebhooksModule { allow_private }
+        WebhooksModule {
+            allow_private,
+            operator: egress::env_list(),
+        }
     }
 }
 
@@ -68,11 +79,18 @@ impl Module for WebhooksModule {
     }
 
     fn migrations(&self) -> Vec<Migration> {
-        vec![Migration {
-            version: 1,
-            name: "webhooks",
-            sql: include_str!("../migrations/0001_webhooks.sql"),
-        }]
+        vec![
+            Migration {
+                version: 1,
+                name: "webhooks",
+                sql: include_str!("../migrations/0001_webhooks.sql"),
+            },
+            Migration {
+                version: 2,
+                name: "delivery_log",
+                sql: include_str!("../migrations/0002_delivery_log.sql"),
+            },
+        ]
     }
 
     /// Read-only: webhooks are written through this module's commands. The
@@ -101,18 +119,25 @@ impl Module for WebhooksModule {
     }
 
     fn commands(&self) -> Vec<Arc<dyn DynCommand>> {
-        let allow_private = self.allow_private;
+        let egress = Egress {
+            allow_private: self.allow_private,
+            operator: self.operator.clone(),
+        };
         vec![
-            command(Create { allow_private }),
-            command(Update { allow_private }),
+            command(Create {
+                egress: egress.clone(),
+            }),
+            command(Update { egress }),
             command(SetSecret),
             command(Delete),
             command(Deliveries),
+            command(Redeliver),
+            command(Attempts),
         ]
     }
 
     fn subscribers(&self) -> Vec<Arc<dyn Subscriber>> {
-        match delivery::Webhooks::new(self.allow_private) {
+        match delivery::Webhooks::new(self.allow_private, self.operator.clone()) {
             Ok(webhooks) => vec![webhooks],
             Err(error) => {
                 // Without a client nothing can be sent; say so rather than
@@ -121,6 +146,20 @@ impl Module for WebhooksModule {
                 vec![]
             }
         }
+    }
+}
+
+/// Where webhooks may point: the module's switch and the operator's
+/// allowlist, with the allowlist kept in the database loaded when asked.
+#[derive(Clone)]
+struct Egress {
+    allow_private: bool,
+    operator: Vec<Entry>,
+}
+
+impl Egress {
+    async fn policy(&self, ctx: &Ctx<'_>) -> Result<Policy> {
+        Policy::load(ctx.kernel, &self.operator, self.allow_private).await
     }
 }
 
@@ -261,7 +300,7 @@ struct Created {
 }
 
 struct Create {
-    allow_private: bool,
+    egress: Egress,
 }
 
 #[async_trait]
@@ -284,7 +323,8 @@ impl Command for Create {
     async fn run(&self, ctx: &mut Ctx<'_>, input: CreateInput) -> Result<Created> {
         ctx.actor.require_global(CREATE)?;
         let name = check_name(&input.name)?;
-        let url = address::check_target(&input.url, self.allow_private).await?;
+        let policy = self.egress.policy(ctx).await?;
+        let url = address::check_target(&input.url, &policy).await?;
         let topics = check_topics(ctx, &input.topics)?;
         check_company(ctx, input.company_id).await?;
         let secret = match input.secret {
@@ -349,7 +389,7 @@ struct UpdateInput {
 }
 
 struct Update {
-    allow_private: bool,
+    egress: Egress,
 }
 
 #[async_trait]
@@ -385,9 +425,10 @@ impl Command for Update {
             None => current.name,
         };
         let url = match &input.url {
-            Some(url) => address::check_target(url, self.allow_private)
-                .await?
-                .to_string(),
+            Some(url) => {
+                let policy = self.egress.policy(ctx).await?;
+                address::check_target(url, &policy).await?.to_string()
+            }
             None => current.url,
         };
         let topics = match &input.topics {
@@ -569,8 +610,12 @@ struct Delivery {
     /// Why the last attempt failed.
     error: Option<String>,
     attempted_at: DateTime<Utc>,
+    /// How long the endpoint took at the last attempt, in milliseconds.
+    duration_ms: Option<i32>,
     /// When it arrived. Null while it is failing.
     delivered_at: Option<DateTime<Utc>>,
+    /// The last time someone asked for it to be sent again.
+    redelivered_at: Option<DateTime<Utc>>,
 }
 
 struct Deliveries;
@@ -611,7 +656,8 @@ impl Command for Deliveries {
         .fetch_one(&mut *ctx.conn)
         .await?;
         let items = sqlx::query_as(&format!(
-            "SELECT event_id, topic, attempts, status_code, error, attempted_at, delivered_at
+            "SELECT event_id, topic, attempts, status_code, error, attempted_at, duration_ms,
+                    delivered_at, redelivered_at
              FROM webhook_delivery WHERE webhook_id = $1 AND {filter}
              ORDER BY attempted_at DESC, event_id DESC LIMIT $2 OFFSET $3"
         ))
@@ -621,5 +667,188 @@ impl Command for Deliveries {
         .fetch_all(&mut *ctx.conn)
         .await?;
         Ok(Page { items, total })
+    }
+}
+
+// --------------------------------------------------------------- redeliver
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DeliveryRef {
+    /// Webhook id.
+    webhook_id: Uuid,
+    /// The event, as `webhook.deliveries` lists it (`event_id`).
+    event_id: Uuid,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Redelivery {
+    webhook_id: Uuid,
+    event_id: Uuid,
+    /// When it was asked for. The event goes out with the next pass over
+    /// the outbox, within seconds.
+    redelivered_at: DateTime<Utc>,
+}
+
+struct Redeliver;
+
+#[async_trait]
+impl Command for Redeliver {
+    type Input = DeliveryRef;
+    type Output = Redelivery;
+
+    fn spec(&self) -> CommandSpec {
+        CommandSpec::action(
+            "webhook_delivery.redeliver",
+            "Send a past event to one webhook again, as it was sent the first time (same body, \
+             same X-Erpcraft-Delivery id, signed with the webhook's current secret), whether it \
+             arrived or not. It goes out with the next pass over the outbox, to this webhook \
+             only; no other webhook or subscriber is handed the event again. The attempt is \
+             logged as one a person asked for. The webhook must be active, and the event still \
+             kept (30 days after it was delivered).",
+        )
+        .permission(UPDATE)
+        .label("Send again")
+        .resource("webhook")
+        .target(false)
+    }
+
+    async fn run(&self, ctx: &mut Ctx<'_>, input: DeliveryRef) -> Result<Redelivery> {
+        ctx.actor.require_global(UPDATE)?;
+        let active: Option<bool> = sqlx::query_scalar(
+            "SELECT w.active FROM webhook w JOIN webhook_delivery d
+                    ON d.webhook_id = w.id AND d.event_id = $2
+                 WHERE w.id = $1 FOR UPDATE OF d",
+        )
+        .bind(input.webhook_id)
+        .bind(input.event_id)
+        .fetch_optional(&mut *ctx.conn)
+        .await?;
+        match active {
+            None => return Err(Error::not_found("webhook delivery")),
+            Some(false) => {
+                return Err(Error::state(
+                    "the webhook is inactive; make it active before sending anything to it again",
+                ));
+            }
+            Some(true) => {}
+        }
+        ctx.touch("webhook", input.webhook_id);
+        let redelivered_at: DateTime<Utc> = sqlx::query_scalar(
+            "UPDATE webhook_delivery SET delivered_at = NULL, redelivered_at = now(),
+                 redelivered_by = $3
+             WHERE webhook_id = $1 AND event_id = $2 RETURNING redelivered_at",
+        )
+        .bind(input.webhook_id)
+        .bind(input.event_id)
+        .bind(ctx.actor.user_id)
+        .fetch_one(&mut *ctx.conn)
+        .await?;
+        // The outbox takes the event up again for this module's subscriber
+        // only. Every other subscriber that wants the event is noted as
+        // having had it, also one that never did (installed since, or
+        // passed by while its module was off), so that none is handed it
+        // again; the webhooks that have it are skipped by their delivery
+        // rows.
+        let topic: String = sqlx::query_scalar("SELECT topic FROM outbox_event WHERE id = $1")
+            .bind(input.event_id)
+            .fetch_one(&mut *ctx.conn)
+            .await?;
+        let others: Vec<String> = ctx
+            .kernel
+            .registry()
+            .subscribers()
+            .iter()
+            .filter(|s| s.name() != SUBSCRIBER && s.wants(&topic))
+            .map(|s| s.name().to_owned())
+            .collect();
+        sqlx::query(
+            "INSERT INTO outbox_delivery (event_id, subscriber)
+             SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(input.event_id)
+        .bind(&others)
+        .execute(&mut *ctx.conn)
+        .await?;
+        sqlx::query("DELETE FROM outbox_delivery WHERE event_id = $1 AND subscriber = $2")
+            .bind(input.event_id)
+            .bind(SUBSCRIBER)
+            .execute(&mut *ctx.conn)
+            .await?;
+        sqlx::query(
+            "UPDATE outbox_event SET published_at = NULL, next_attempt_at = now() WHERE id = $1",
+        )
+        .bind(input.event_id)
+        .execute(&mut *ctx.conn)
+        .await?;
+        Ok(Redelivery {
+            webhook_id: input.webhook_id,
+            event_id: input.event_id,
+            redelivered_at,
+        })
+    }
+}
+
+// ---------------------------------------------------------------- attempts
+
+#[derive(Serialize, JsonSchema, sqlx::FromRow)]
+struct Attempt {
+    attempted_at: DateTime<Utc>,
+    /// What the endpoint answered, if it answered.
+    status_code: Option<i32>,
+    /// Why it failed; null when it arrived.
+    error: Option<String>,
+    /// How long the endpoint took, in milliseconds.
+    duration_ms: i32,
+    /// A person asked for this attempt (`webhook_delivery.redeliver`).
+    manual: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct AttemptsOutput {
+    /// Every attempt, oldest first.
+    items: Vec<Attempt>,
+}
+
+struct Attempts;
+
+#[async_trait]
+impl Command for Attempts {
+    type Input = DeliveryRef;
+    type Output = AttemptsOutput;
+
+    fn spec(&self) -> CommandSpec {
+        CommandSpec::query(
+            "webhook_delivery.attempts",
+            "Every attempt to send one event to one webhook, oldest first: when, what the \
+             endpoint answered, how long it took, and whether a person asked for it.",
+        )
+        .permission(READ)
+        .label("Attempts")
+        .resource("webhook")
+        .target(false)
+    }
+
+    async fn run(&self, ctx: &mut Ctx<'_>, input: DeliveryRef) -> Result<AttemptsOutput> {
+        ctx.actor.require_global(READ)?;
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM webhook_delivery WHERE webhook_id = $1 AND event_id = $2)",
+        )
+        .bind(input.webhook_id)
+        .bind(input.event_id)
+        .fetch_one(&mut *ctx.conn)
+        .await?;
+        if !known {
+            return Err(Error::not_found("webhook delivery"));
+        }
+        let items = sqlx::query_as(
+            "SELECT attempted_at, status_code, error, duration_ms, manual FROM webhook_attempt
+             WHERE webhook_id = $1 AND event_id = $2 ORDER BY attempted_at, id",
+        )
+        .bind(input.webhook_id)
+        .bind(input.event_id)
+        .fetch_all(&mut *ctx.conn)
+        .await?;
+        Ok(AttemptsOutput { items })
     }
 }

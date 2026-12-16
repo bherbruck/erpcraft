@@ -158,13 +158,16 @@ pub fn envelope_schema() -> Value {
 
 /// The company an event is about, as far as its payload says: the
 /// `company_id` of the command's input, of the record it created
-/// (`data.company_id`), of its output, or of a module event's payload.
+/// (`data.company_id`), of its output, of a module event's payload, or
+/// the payload's own `company_id`, as the kernel's approval events carry
+/// it.
 pub fn company_of(payload: &Value) -> Option<Uuid> {
     [
         &payload["input"]["company_id"],
         &payload["input"]["data"]["company_id"],
         &payload["output"]["company_id"],
         &payload["payload"]["company_id"],
+        &payload["company_id"],
     ]
     .into_iter()
     .find_map(|value| value.as_str().and_then(|id| Uuid::parse_str(id).ok()))
@@ -218,6 +221,11 @@ mod tests {
         assert!(company_of(&json!({ "input": { "data": { "company_id": id } } })).is_some());
         assert!(company_of(&json!({ "output": { "company_id": id } })).is_some());
         assert!(company_of(&json!({ "payload": { "company_id": id } })).is_some());
+        // An approval event says its company at the top.
+        assert_eq!(
+            company_of(&json!({ "approval_request_id": id, "company_id": id })),
+            Some(Uuid::nil())
+        );
         assert!(company_of(&json!({ "input": { "company_id": "nope" } })).is_none());
     }
 

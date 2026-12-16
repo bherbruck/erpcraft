@@ -39,7 +39,7 @@ use std::sync::Arc;
 
 use cel::Program;
 use cel::common::ast::{Expr, LiteralValue, SelectExpr, operators as op};
-use erpcraft_core::{Error, Result};
+use erpcraft_core::{Decimal, Error, Result};
 
 use crate::cache::Origin;
 use serde_json::Value;
@@ -64,8 +64,52 @@ enum Val {
     Null,
     Bool(bool),
     Number(f64),
+    /// A number when worked out exactly ([`Expression::compute`]).
+    Exact(Decimal),
     Text(String),
     List(Vec<Val>),
+}
+
+/// How numbers are worked with.
+#[derive(Clone, Copy)]
+enum Mode<'m> {
+    /// As floating-point numbers: conditions.
+    Float,
+    /// As exact decimals ([`Expression::compute`]). A text at one of these
+    /// paths (`facts.ordered`) is the text of a decimal and read as one.
+    Exact { decimal_text: &'m [String] },
+}
+
+/// What [`Expression::compute`] works out: numbers are exact decimals.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Computed {
+    Null,
+    Bool(bool),
+    Number(Decimal),
+    Text(String),
+    List(Vec<Computed>),
+}
+
+impl Computed {
+    /// What kind of value it is, in words: "a number".
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Computed::Null => "null",
+            Computed::Bool(_) => "true or false",
+            Computed::Number(_) => "a number",
+            Computed::Text(_) => "a text",
+            Computed::List(_) => "a list",
+        }
+    }
+}
+
+/// A decimal from the text of a number: `12.5`, `-3`, `1e-3`.
+fn decimal_of(text: &str) -> Option<Decimal> {
+    use std::str::FromStr;
+    let text = text.trim();
+    Decimal::from_str(text)
+        .or_else(|_| Decimal::from_scientific(text))
+        .ok()
 }
 
 impl Val {
@@ -73,13 +117,31 @@ impl Val {
         match self {
             Val::Null => "null",
             Val::Bool(_) => "true or false",
-            Val::Number(_) => "a number",
+            Val::Number(_) | Val::Exact(_) => "a number",
             Val::Text(_) => "a text",
             Val::List(_) => "a list",
         }
     }
 
-    fn from_json(value: &Value, what: &str) -> Checked<Val> {
+    fn from_json(value: &Value, what: &str, mode: Mode<'_>) -> Checked<Val> {
+        match (value, mode) {
+            // An integer is exact; a floating-point number is read as the
+            // shortest decimal that is the same number (0.1 as 0.1).
+            (Value::Number(n), Mode::Exact { .. }) => decimal_of(&n.to_string())
+                .map(Val::Exact)
+                .ok_or_else(|| format!("`{what}` is not a number that can be used")),
+            (Value::String(s), Mode::Exact { decimal_text })
+                if decimal_text.iter().any(|path| path == what) =>
+            {
+                decimal_of(s)
+                    .map(Val::Exact)
+                    .ok_or_else(|| format!("`{what}` is not a number that can be used"))
+            }
+            (value, _) => Val::from_plain(value, what, mode),
+        }
+    }
+
+    fn from_plain(value: &Value, what: &str, mode: Mode<'_>) -> Checked<Val> {
         match value {
             Value::Null => Ok(Val::Null),
             Value::Bool(b) => Ok(Val::Bool(*b)),
@@ -90,7 +152,7 @@ impl Val {
             Value::String(s) => Ok(Val::Text(s.clone())),
             Value::Array(items) => items
                 .iter()
-                .map(|item| Val::from_json(item, what))
+                .map(|item| Val::from_json(item, what, mode))
                 .collect::<Checked<Vec<Val>>>()
                 .map(Val::List),
             Value::Object(_) => Err(format!(
@@ -104,8 +166,25 @@ impl Val {
             Val::Null => Value::Null,
             Val::Bool(b) => Value::from(b),
             Val::Number(n) => Value::from(n),
+            // Not met: only `compute` works exactly, and it answers with
+            // `Computed`.
+            Val::Exact(d) => Value::from(d.to_string()),
             Val::Text(s) => Value::from(s),
             Val::List(items) => Value::Array(items.into_iter().map(Val::into_json).collect()),
+        }
+    }
+
+    fn into_computed(self) -> Computed {
+        match self {
+            Val::Null => Computed::Null,
+            Val::Bool(b) => Computed::Bool(b),
+            // Not met in exact mode, where every number is exact.
+            Val::Number(n) => decimal_of(&n.to_string())
+                .map(Computed::Number)
+                .unwrap_or(Computed::Null),
+            Val::Exact(d) => Computed::Number(d.normalize()),
+            Val::Text(s) => Computed::Text(s),
+            Val::List(items) => Computed::List(items.into_iter().map(Val::into_computed).collect()),
         }
     }
 }
@@ -214,7 +293,7 @@ impl Expression {
     /// per name the expression was parsed for. An error means the answer
     /// could not be decided; see the module documentation.
     pub fn evaluate(&self, variables: &Value) -> Result<Value> {
-        eval(&self.program.expression().expr, variables)
+        eval(&self.program.expression().expr, variables, Mode::Float)
             .map(Val::into_json)
             .map_err(|why| invalid(&self.source, why))
     }
@@ -222,13 +301,53 @@ impl Expression {
     /// [`Expression::evaluate`] for a condition: an answer that is not true
     /// or false is an error too.
     pub fn is_true(&self, variables: &Value) -> Result<bool> {
-        match eval(&self.program.expression().expr, variables) {
+        match eval(&self.program.expression().expr, variables, Mode::Float) {
             Ok(Val::Bool(answer)) => Ok(answer),
             Ok(other) => Err(invalid(
                 &self.source,
                 format!("the result is {}, not true or false", other.kind()),
             )),
             Err(why) => Err(invalid(&self.source, why)),
+        }
+    }
+
+    /// Work the expression out with every number an exact decimal, for an
+    /// expression that produces an amount: a price, a quantity, a percent.
+    /// Numbers given as JSON numbers are read as the shortest decimal that
+    /// is the same number; a text at one of the paths `decimal_text` (such
+    /// as `facts.unit_price`) is the text of an exact decimal and read as
+    /// one, so `"0.1"` stays 0.1 whatever its length. Literals are exact
+    /// too: `facts.price * 1.05`. `/` divides to 28 significant digits; a
+    /// result too large for a decimal is an error, as is a division by
+    /// zero. Everything else is as for [`Expression::evaluate`].
+    pub fn compute(&self, variables: &Value, decimal_text: &[String]) -> Result<Computed> {
+        eval(
+            &self.program.expression().expr,
+            variables,
+            Mode::Exact { decimal_text },
+        )
+        .map(Val::into_computed)
+        .map_err(|why| invalid(&self.source, why))
+    }
+
+    /// [`Expression::compute`] for a condition: true or false, decided
+    /// with exact numbers.
+    pub fn holds_exactly(&self, variables: &Value, decimal_text: &[String]) -> Result<bool> {
+        match self.compute(variables, decimal_text)? {
+            Computed::Bool(answer) => Ok(answer),
+            other => Err(invalid(
+                &self.source,
+                format!("the result is {}, not true or false", other.kind()),
+            )),
+        }
+    }
+
+    /// The expression is a literal (a number, a text, `true`, `false` or
+    /// `null`) and nothing else: what it is, exactly.
+    pub fn literal(&self) -> Option<Computed> {
+        match &self.program.expression().expr {
+            Expr::Literal(_) => self.compute(&Value::Null, &[]).ok(),
+            _ => None,
         }
     }
 }
@@ -350,16 +469,23 @@ fn lookup<'v>(variables: &'v Value, root: &str, fields: &[&str]) -> Option<&'v V
 /// Decide a condition for [`Rule::matches`](crate::Rule::matches), with
 /// the strictness of an expression. `Err` is the reason it is undecided.
 pub(crate) fn decide(expr: &Expr, variables: &Value) -> Checked<bool> {
-    match eval(expr, variables)? {
+    match eval(expr, variables, Mode::Float)? {
         Val::Bool(answer) => Ok(answer),
         other => Err(format!("the result is {}, not true or false", other.kind())),
     }
 }
 
-fn eval(expr: &Expr, variables: &Value) -> Checked<Val> {
+fn eval(expr: &Expr, variables: &Value, mode: Mode<'_>) -> Checked<Val> {
+    let exact = matches!(mode, Mode::Exact { .. });
     match expr {
         Expr::Literal(literal) => Ok(match literal {
             LiteralValue::Boolean(b) => Val::Bool(*b.inner()),
+            LiteralValue::Int(i) if exact => Val::Exact(Decimal::from(*i.inner())),
+            LiteralValue::UInt(u) if exact => Val::Exact(Decimal::from(*u.inner())),
+            // The literal as written, as far as a decimal holds it: `1.05`.
+            LiteralValue::Double(d) if exact => decimal_of(&d.inner().to_string())
+                .map(Val::Exact)
+                .ok_or("a number is too large to be worked with exactly")?,
             LiteralValue::Int(i) => Val::Number(*i.inner() as f64),
             LiteralValue::UInt(u) => Val::Number(*u.inner() as f64),
             LiteralValue::Double(d) => Val::Number(*d.inner()),
@@ -370,7 +496,7 @@ fn eval(expr: &Expr, variables: &Value) -> Checked<Val> {
         Expr::List(list) => list
             .elements
             .iter()
-            .map(|element| eval(&element.expr, variables))
+            .map(|element| eval(&element.expr, variables, mode))
             .collect::<Checked<Vec<Val>>>()
             .map(Val::List),
         Expr::Select(select) => {
@@ -381,7 +507,7 @@ fn eval(expr: &Expr, variables: &Value) -> Checked<Val> {
             }
             let what = format!("{root}.{}", fields.join("."));
             match found {
-                Some(value) => Val::from_json(value, &what),
+                Some(value) => Val::from_json(value, &what, mode),
                 None => Err(format!("`{what}` is not there")),
             }
         }
@@ -389,7 +515,7 @@ fn eval(expr: &Expr, variables: &Value) -> Checked<Val> {
             let name = call.func_name.as_str();
             let arg = |index: usize| -> Checked<Val> {
                 let arg = call.args.get(index).ok_or("a value is missing")?;
-                eval(&arg.expr, variables)
+                eval(&arg.expr, variables, mode)
             };
             let truth = |index: usize| -> Checked<bool> {
                 match arg(index)? {
@@ -414,6 +540,7 @@ fn eval(expr: &Expr, variables: &Value) -> Checked<Val> {
                 }
                 op::NEGATE => match arg(0)? {
                     Val::Number(n) => Ok(Val::Number(-n)),
+                    Val::Exact(d) => Ok(Val::Exact(-d)),
                     other => Err(format!("`-` needs a number, not {}", other.kind())),
                 },
                 op::EQUALS | op::NOT_EQUALS => {
@@ -435,6 +562,7 @@ fn eval(expr: &Expr, variables: &Value) -> Checked<Val> {
                 op::LESS | op::LESS_EQUALS | op::GREATER | op::GREATER_EQUALS => {
                     let order = match (arg(0)?, arg(1)?) {
                         (Val::Number(a), Val::Number(b)) => a.partial_cmp(&b),
+                        (Val::Exact(a), Val::Exact(b)) => Some(a.cmp(&b)),
                         (Val::Text(a), Val::Text(b)) => Some(a.cmp(&b)),
                         (a, b) => {
                             return Err(format!(
@@ -457,6 +585,19 @@ fn eval(expr: &Expr, variables: &Value) -> Checked<Val> {
                     let result = match (arg(0)?, arg(1)?) {
                         (Val::Text(a), Val::Text(b)) if name == op::ADD => {
                             return Ok(Val::Text(a + &b));
+                        }
+                        (Val::Exact(a), Val::Exact(b)) => {
+                            let result = match name {
+                                op::ADD => a.checked_add(b),
+                                op::SUBSTRACT => a.checked_sub(b),
+                                op::MULTIPLY => a.checked_mul(b),
+                                _ if b.is_zero() => return Err("division by zero".into()),
+                                op::DIVIDE => a.checked_div(b),
+                                _ => a.checked_rem(b),
+                            };
+                            return result
+                                .map(Val::Exact)
+                                .ok_or_else(|| "the result is too large to be a number".into());
                         }
                         (Val::Number(a), Val::Number(b)) => match name {
                             op::ADD => a + b,
@@ -506,7 +647,7 @@ fn eval(expr: &Expr, variables: &Value) -> Checked<Val> {
             let [needle] = call.args.as_slice() else {
                 return Err(format!("`{name}` takes one text"));
             };
-            match (eval(&target.expr, variables)?, eval(&needle.expr, variables)?) {
+            match (eval(&target.expr, variables, mode)?, eval(&needle.expr, variables, mode)?) {
                 (Val::Text(text), Val::Text(needle)) => Ok(Val::Bool(test.holds(&text, &needle))),
                 (Val::Null, _) | (_, Val::Null) => Err(
                     "a value that is null cannot be compared; ask `== null` or `!= null` about it first".into(),
@@ -531,6 +672,7 @@ fn same(a: &Val, b: &Val) -> Checked<bool> {
         ),
         (Val::Bool(a), Val::Bool(b)) => Ok(a == b),
         (Val::Number(a), Val::Number(b)) => Ok(a == b),
+        (Val::Exact(a), Val::Exact(b)) => Ok(a == b),
         (Val::Text(a), Val::Text(b)) => Ok(a == b),
         (Val::List(a), Val::List(b)) => {
             if a.len() != b.len() {
@@ -742,6 +884,48 @@ mod tests {
         assert!(refused("{'a': 1}.a == 1").contains("only fields of `facts` and `user`"));
         assert!(refused("facts.qty >").contains("expression `facts.qty >`"));
         assert!(refused("  ").contains("cannot be empty"));
+    }
+
+    #[test]
+    fn computes_amounts_exactly() {
+        use std::str::FromStr;
+        let d = |s: &str| Computed::Number(Decimal::from_str(s).unwrap());
+        let v = facts(json!({
+            "price": "19.99", "qty": "3", "ratio": 0.1, "grade": "B", "big": "12345678901234567.891",
+        }));
+        let texts = vec![
+            "facts.price".to_owned(),
+            "facts.qty".to_owned(),
+            "facts.big".to_owned(),
+        ];
+        let compute = |source: &str| parse(source).compute(&v, &texts).unwrap();
+        // Where floating-point numbers drift, decimals do not.
+        assert_eq!(compute("facts.ratio + 0.2"), d("0.3"));
+        assert_eq!(compute("facts.price * facts.qty"), d("59.97"));
+        assert_eq!(compute("facts.big + 0.009"), d("12345678901234567.9"));
+        assert_eq!(compute("facts.price * 1.05"), d("20.9895"));
+        assert_eq!(
+            compute("facts.grade == 'A' ? 0 : (facts.grade == 'B' ? -0.25 : -1)"),
+            d("-0.25")
+        );
+        assert_eq!(compute("facts.price - facts.price"), d("0"));
+        assert_eq!(
+            compute("'net ' + facts.grade"),
+            Computed::Text("net B".into())
+        );
+        assert!(
+            parse("facts.ratio + 0.2 == 0.3")
+                .holds_exactly(&v, &texts)
+                .unwrap()
+        );
+        // A text not named as a decimal stays a text.
+        let error = parse("facts.grade * 2").compute(&v, &texts).unwrap_err();
+        assert!(error.to_string().contains("needs two numbers"), "{error}");
+        let error = parse("facts.price / 0").compute(&v, &texts).unwrap_err();
+        assert!(error.to_string().contains("division by zero"), "{error}");
+        assert_eq!(parse("2.5").literal(), Some(d("2.5")));
+        assert_eq!(parse("'net'").literal(), Some(Computed::Text("net".into())));
+        assert_eq!(parse("facts.price").literal(), None);
     }
 
     #[test]

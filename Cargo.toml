@@ -48,6 +48,9 @@ erpcraft-edi = { path = "modules/edi" }
 erpcraft-analysis = { path = "modules/analysis" }
 erpcraft-commissions = { path = "modules/commissions" }
 erpcraft-exports = { path = "modules/exports" }
+erpcraft-notifications = { path = "modules/notifications" }
+erpcraft-tasks = { path = "modules/tasks" }
+erpcraft-comments = { path = "modules/comments" }
 
 # Used only by erpcraft-printing: every rendered page and every saved
 # template goes through it. Built on html5ever, a spec-compliant parser.

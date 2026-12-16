@@ -137,6 +137,50 @@ pub trait Module: Send + Sync + 'static {
     fn events(&self) -> Vec<crate::events::EventSpec> {
         vec![]
     }
+
+    /// HTTP routes the module answers under `/ext/<module>`, for callers
+    /// that cannot send a command: signed callbacks, devices that push. See
+    /// [`crate::route`].
+    fn routes(&self) -> Vec<crate::route::RouteSpec> {
+        vec![]
+    }
+
+    /// The module's own tables that are not entities, by the resource name
+    /// its commands give (`CommandSpec::resource`), with the column that
+    /// holds a row's company. A command on one row of one (`id`) is then
+    /// known to act in that row's company, so turning the module off for
+    /// one company does not refuse it in another. See [`crate::zone`].
+    fn owned_resources(&self) -> Vec<OwnedResource> {
+        vec![]
+    }
+}
+
+/// See [`Module::owned_resources`]: a table of the module's own, and the
+/// column that holds a row's company. Every name is a lowercase
+/// identifier, checked when the module is registered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedResource {
+    /// The resource its commands name: `task`.
+    pub name: &'static str,
+    /// The table, keyed by `id`.
+    pub table: &'static str,
+    /// The column with the row's company; it may be NULL for a row of no
+    /// one company.
+    pub company_column: &'static str,
+}
+
+impl OwnedResource {
+    pub const fn new(
+        name: &'static str,
+        table: &'static str,
+        company_column: &'static str,
+    ) -> Self {
+        OwnedResource {
+            name,
+            table,
+            company_column,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -1098,6 +1142,9 @@ pub struct Description {
     /// a build, that the caller could read: read and written under
     /// `custom`, listed as `custom.<name>`. See [`crate::custom_field`].
     pub custom_fields: Vec<crate::custom_field::CustomField>,
+    /// The HTTP routes modules answer under `/ext/<module>`, with who may
+    /// call each. See [`crate::route`].
+    pub routes: Vec<crate::route::RouteMeta>,
 }
 
 /// A ledger as an interface sees it.
@@ -1133,6 +1180,11 @@ pub struct Registry {
     subscriber_modules: BTreeMap<&'static str, &'static str>,
     /// The events modules publish themselves, with the module of each.
     events: Vec<(&'static str, crate::events::EventSpec)>,
+    /// The modules' HTTP routes, with the module of each.
+    routes: Vec<(&'static str, crate::route::RouteSpec)>,
+    /// The modules' own tables that are not entities, by resource name,
+    /// with the module of each.
+    owned_resources: BTreeMap<&'static str, (&'static str, OwnedResource)>,
 }
 
 pub(crate) fn is_ident(s: &str) -> bool {
@@ -1167,6 +1219,8 @@ impl Registry {
             queues: BTreeMap::new(),
             subscriber_modules: BTreeMap::new(),
             events: vec![],
+            routes: vec![],
+            owned_resources: BTreeMap::new(),
         };
         let mut seen = BTreeSet::new();
 
@@ -1336,6 +1390,45 @@ impl Registry {
                 }
                 reg.subscriber_modules.insert(subscriber_name, name);
                 reg.subscribers.push(subscriber);
+            }
+            for route in module.routes() {
+                route
+                    .check()
+                    .map_err(|why| bad(format!("module '{name}': {why}")))?;
+                let clash = reg.routes.iter().any(|(m, r)| {
+                    *m == name
+                        && (r.name == route.name
+                            || (r.method == route.method && r.overlaps(&route)))
+                });
+                if clash {
+                    return Err(bad(format!(
+                        "module '{name}' declares the route '{}' twice, or a path that another \
+                         of its routes of the same method also matches",
+                        route.name
+                    )));
+                }
+                reg.routes.push((name, route));
+            }
+            for owned in module.owned_resources() {
+                for ident in [owned.name, owned.table, owned.company_column] {
+                    if !is_ident(ident) {
+                        return Err(bad(format!(
+                            "module '{name}' owns the resource '{}' with '{ident}', which is not \
+                             a lowercase identifier",
+                            owned.name
+                        )));
+                    }
+                }
+                if reg.owned_resources.contains_key(owned.name)
+                    || reg.entities.contains_key(owned.name)
+                    || reg.doc_types.contains_key(owned.name)
+                {
+                    return Err(bad(format!(
+                        "module '{name}' owns the resource '{}', which is already declared",
+                        owned.name
+                    )));
+                }
+                reg.owned_resources.insert(owned.name, (name, owned));
             }
             if let Some(authenticator) = module.authenticator() {
                 if reg.authenticator.is_some() {
@@ -1831,7 +1924,24 @@ impl Registry {
             event_promise: crate::events::PROMISE.to_owned(),
             // Read from the database; `meta.describe` fills them in.
             custom_fields: Vec::new(),
+            routes: self
+                .routes
+                .iter()
+                .filter(|(m, _)| keep(m))
+                .map(|(m, r)| r.meta(m))
+                .collect(),
         }
+    }
+
+    /// The modules' HTTP routes, with the module of each.
+    pub fn routes(&self) -> impl Iterator<Item = (&'static str, &crate::route::RouteSpec)> {
+        self.routes.iter().map(|(m, r)| (*m, r))
+    }
+
+    /// A table a module owns that is not an entity, by the resource name
+    /// its commands give, with the module. See [`Module::owned_resources`].
+    pub fn owned_resource(&self, name: &str) -> Option<(&'static str, &OwnedResource)> {
+        self.owned_resources.get(name).map(|(m, o)| (*m, o))
     }
 
     fn ledger_infos(&self) -> Vec<LedgerInfo> {

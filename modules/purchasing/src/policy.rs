@@ -12,9 +12,24 @@ pub(crate) const REOPEN_ON_RETURN: &str = "purchase_order.reopen_on_return";
 pub(crate) const WITHOUT_ORDER: &str = "vendor_invoice.without_order";
 pub(crate) const WITHOUT_INVOICE: &str = "vendor_credit.without_invoice";
 pub(crate) const APPROVE_ORDER: &str = "purchase_order.approve";
+pub(crate) const OVER_RECEIPT_TOLERANCE: &str = "purchase_receipt.over_receipt_tolerance";
 
 pub(crate) fn points() -> Vec<PolicyPoint> {
     vec![
+        PolicyPoint::new(
+            OVER_RECEIPT_TOLERANCE,
+            "Asked for every line of a purchase receipt that would take its order line above \
+             the quantity ordered, when the receipt is posted: by how many percent of the \
+             quantity ordered may it go over and still be accepted, without asking \
+             purchase_receipt.over_receipt? Unless configured otherwise, by none. A company \
+             sets a tolerance with value rules, the first that applies setting it: `5` for \
+             everything, or `10` when `facts.vendor_code == 'V100'` at a higher priority.",
+        )
+        .text("vendor_code", "The order's vendor")
+        .text("item_code", "The item received")
+        .number("ordered", "Quantity ordered on the order line")
+        .as_quantity()
+        .yields_percent("0"),
         PolicyPoint::new(
             WITHOUT_INVOICE,
             "Asked when a vendor credit not tied to an invoice (a volume rebate, goodwill) is \
@@ -235,6 +250,50 @@ pub(crate) fn credit_without_return(
     })
 }
 
+/// The facts of [`OVER_RECEIPT_TOLERANCE`] for one receipt line.
+pub(crate) fn over_receipt_tolerance(
+    vendor_code: &str,
+    item_code: &str,
+    ordered: Decimal,
+) -> Value {
+    json!({ "vendor_code": vendor_code, "item_code": item_code, "ordered": shown(ordered) })
+}
+
+/// Whether a line over its order by `over_by` stays within `tolerance`,
+/// a percent of `ordered`. The products are checked: when only one side
+/// overflows the answer is still known (the larger side is the one that
+/// overflowed); when both do, it is refused rather than guessed.
+pub(crate) fn within_tolerance(
+    over_by: Decimal,
+    ordered: Decimal,
+    tolerance: Decimal,
+) -> erpcraft_kernel::Result<bool> {
+    if over_by <= Decimal::ZERO || tolerance <= Decimal::ZERO || ordered <= Decimal::ZERO {
+        return Ok(false);
+    }
+    match (
+        over_by.checked_mul(Decimal::ONE_HUNDRED),
+        ordered.checked_mul(tolerance),
+    ) {
+        (Some(over), Some(allowed)) => Ok(over <= allowed),
+        // Over by more than can be counted: past any tolerance that can.
+        (None, Some(_)) => Ok(false),
+        // A tolerance larger than can be counted allows any amount over.
+        (Some(_), None) => Ok(true),
+        (None, None) => Err(erpcraft_kernel::Error::validation(
+            "the quantity over the order and the over-receipt tolerance are too large to \
+             compare; lower the tolerance set for purchase_receipt.over_receipt_tolerance",
+        )),
+    }
+}
+
+/// How far `receiving` takes an order line above what was `ordered`, given
+/// what was received before, by earlier receipts and by earlier lines of
+/// the same receipt for that order line.
+pub(crate) fn over_by(ordered: Decimal, received_before: Decimal, receiving: Decimal) -> Decimal {
+    (received_before + receiving - ordered).max(Decimal::ZERO)
+}
+
 /// The facts of [`REOPEN_ON_RETURN`].
 pub(crate) fn reopen_on_return(ordered: Decimal, received: Decimal, returning: Decimal) -> Value {
     json!({
@@ -330,4 +389,42 @@ pub(crate) fn price_differs(order_price: Decimal, invoice_price: Decimal) -> Val
         "difference": shown(difference),
         "difference_percent": shown(percent(difference, order_price)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(text: &str) -> Decimal {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn tolerance_is_a_percent_of_the_order() {
+        assert!(within_tolerance(d("5"), d("100"), d("5")).unwrap());
+        assert!(!within_tolerance(d("6"), d("100"), d("5")).unwrap());
+        assert!(!within_tolerance(d("0"), d("100"), d("5")).unwrap());
+        assert!(!within_tolerance(d("1"), d("100"), d("0")).unwrap());
+    }
+
+    #[test]
+    fn tolerance_never_overflows() {
+        let huge = Decimal::MAX;
+        // A tolerance too large to multiply allows the line.
+        assert!(within_tolerance(d("10"), d("100"), huge).unwrap());
+        // So much over that it cannot be multiplied: not within.
+        assert!(!within_tolerance(huge, d("100"), d("5")).unwrap());
+        // Both too large: refused, not guessed.
+        assert!(within_tolerance(huge, huge, huge).is_err());
+    }
+
+    #[test]
+    fn lines_of_one_order_line_add_up() {
+        // Two lines of 6 on an order line of 10: the second is over by 2,
+        // though each alone is not over.
+        let first = over_by(d("10"), d("0"), d("6"));
+        assert_eq!(first, d("0"));
+        let second = over_by(d("10"), d("0") + d("6"), d("6"));
+        assert_eq!(second, d("2"));
+    }
 }

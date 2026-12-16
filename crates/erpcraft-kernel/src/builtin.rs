@@ -170,6 +170,26 @@ impl Module for KernelModule {
                 name: "wire_hardening",
                 sql: include_str!("../migrations/0026_wire_hardening.sql"),
             },
+            Migration {
+                version: 28,
+                name: "policy_value",
+                sql: include_str!("../migrations/0028_policy_value.sql"),
+            },
+            Migration {
+                version: 29,
+                name: "module_route_binding",
+                sql: include_str!("../migrations/0029_module_route_binding.sql"),
+            },
+            Migration {
+                version: 30,
+                name: "egress_allow",
+                sql: include_str!("../migrations/0030_egress_allow.sql"),
+            },
+            Migration {
+                version: 31,
+                name: "module_route_nonce",
+                sql: include_str!("../migrations/0031_module_route_nonce.sql"),
+            },
         ]
     }
 
@@ -233,12 +253,19 @@ impl Module for KernelModule {
                     FieldMeta::new(
                         "effect",
                         "Effect",
-                        FieldType::options(&["allow", "refuse", "approve"]),
+                        FieldType::options(&["allow", "refuse", "approve", "value"]),
                     )
-                    .help("approve: the command waits until the approvers named here approve it.")
+                    .help(
+                        "approve: the command waits until the approvers named here approve it. \
+                         value: for a point that sets a value.",
+                    )
                     .required(),
                 )
                 .field(FieldMeta::new("condition", "When", FieldType::Text))
+                .field(FieldMeta::new("value", "Value", FieldType::Text).help(
+                    "For value: an expression over facts and user, worked out exactly; null \
+                     from it means the rule does not apply.",
+                ))
                 .field(FieldMeta::new(
                     "message",
                     "Message when refused",
@@ -274,7 +301,8 @@ impl Module for KernelModule {
                 .order_by(&["point", "priority"])
                 .search(&["point", "message"])
                 .written_together(&["point", "condition"])
-                .validator(policy::validate_rule),
+                .validator(policy::validate_rule)
+                .write_check(policy::check_rule_write),
             // The systems whose ids records can be known by: see
             // `external_key`.
             EntityMeta::new("external_system", "External system")
@@ -328,6 +356,8 @@ impl Module for KernelModule {
         commands.extend(crate::zone::commands());
         commands.extend(crate::custom_field::commands());
         commands.extend(crate::saved_view::commands());
+        commands.extend(crate::egress::commands());
+        commands.extend(crate::route::commands());
         commands
     }
 
@@ -340,7 +370,10 @@ impl Module for KernelModule {
     }
 
     fn jobs(&self) -> Vec<Arc<dyn crate::jobs::Job>> {
-        vec![Arc::new(crate::custom_field::IndexJob)]
+        vec![
+            Arc::new(crate::custom_field::IndexJob),
+            Arc::new(crate::route::NonceJob),
+        ]
     }
 }
 
