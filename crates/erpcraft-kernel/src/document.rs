@@ -164,6 +164,15 @@ pub trait DocumentHandler: Send + Sync + 'static {
         let _ = body;
         self.summary(conn, doc).await
     }
+
+    /// Whether documents of this type make stock out of other stock:
+    /// everything one consumes went into everything it makes (production,
+    /// repacking, blending, disassembly, a sorting or grading run). The
+    /// stock ledger's traces follow lots through such documents, whatever
+    /// module declares them. False unless the type says so.
+    fn transforms_lots(&self) -> bool {
+        false
+    }
 }
 
 /// Reading a body as [`DocumentHandler::load_body`] returned it, for

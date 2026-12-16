@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 mod consolidation;
+mod lots;
 
 use chrono::NaiveDate;
 use erpcraft_kernel::authz::load_actor;
@@ -208,11 +209,12 @@ impl Module for IntercompanyModule {
             command(Mirror),
             command(Balances),
             command(consolidation::Report),
+            command(lots::LinkLots),
         ]
     }
 
     fn subscribers(&self) -> Vec<Arc<dyn Subscriber>> {
-        vec![Arc::new(Mirroring)]
+        vec![Arc::new(Mirroring), Arc::new(lots::LotLinking)]
     }
 }
 

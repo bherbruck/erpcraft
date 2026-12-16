@@ -200,10 +200,12 @@ pub async fn verify(pool: &PgPool, company_code: Option<&str>) -> Result<Report>
              FROM stock_level l
              JOIN item i ON i.id = l.item_id
              JOIN warehouse w ON w.id = l.warehouse_id
-             LEFT JOIN item_standard s ON s.company_id = l.company_id AND s.item_id = l.item_id
+             -- The standard of the level's site, else the company's.
+             CROSS JOIN LATERAL (SELECT stock_standard_cost(l.company_id, l.item_id,
+                                                            l.warehouse_id) AS unit_cost) s
              WHERE l.company_id = $1 AND (l.qty <> 0 OR l.value <> 0)
                AND stock_costing_method(l.company_id, l.item_id) = 'standard'
-               AND (s.id IS NULL
+               AND (s.unit_cost IS NULL
                     OR abs(l.value - l.qty * s.unit_cost) > 0.00005 * (
                         SELECT count(*) FROM stock_entry e
                         WHERE e.company_id = l.company_id AND e.item_id = l.item_id

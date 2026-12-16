@@ -248,6 +248,26 @@ mod module_routes;
 mod notifications;
 #[path = "zones.rs"]
 mod zones;
+#[path = "lot_sources.rs"]
+mod lot_sources;
+#[path = "site_cost.rs"]
+mod site_cost;
+#[path = "intercompany_lots.rs"]
+mod intercompany_lots;
+#[path = "cost_objects.rs"]
+mod cost_objects;
+#[path = "statistical_quantities.rs"]
+mod statistical_quantities;
+#[path = "netting.rs"]
+mod netting;
+#[path = "unit_levies.rs"]
+mod unit_levies;
+#[path = "ship_to_prices.rs"]
+mod ship_to_prices;
+#[path = "handling_units.rs"]
+mod handling_units;
+#[path = "lot_status.rs"]
+mod lot_status;
 
 /// Every file in tests/ is either a module here or a `[[test]]` of its own,
 /// so a new test file cannot be left out without anyone noticing.

@@ -203,6 +203,7 @@ struct LineWithProgress {
     factor: Decimal,
     qty_received: Option<Decimal>,
     qty_written_off: Option<Decimal>,
+    cost_object_id: Option<Uuid>,
 }
 
 /// The lines of a transfer as a reader sees them: in each line's unit,
@@ -214,7 +215,7 @@ pub(crate) async fn lines_with_progress(
 ) -> Result<Vec<Value>> {
     let lines: Vec<LineWithProgress> = sqlx::query_as(
         "SELECT l.id, l.line_no, l.item_id, l.qty, l.uom, l.factor, p.qty_received,
-                p.qty_written_off
+                p.qty_written_off, l.cost_object_id
          FROM stock_transfer_line l LEFT JOIN stock_transfer_progress p ON p.line_id = l.id
          WHERE l.document_id = $1 ORDER BY l.line_no",
     )
@@ -238,6 +239,7 @@ pub(crate) async fn lines_with_progress(
                 "factor": l.factor,
                 "qty_received": l.qty_received.map(|q| shown(q, l.factor)),
                 "qty_written_off": l.qty_written_off.map(|q| shown(q, l.factor)),
+                "cost_object_id": l.cost_object_id,
             })
         })
         .collect())
@@ -368,6 +370,9 @@ struct ReceiptLine {
     item_id: Uuid,
     qty: Decimal,
     value: Option<Decimal>,
+    /// The cost object of the transfer line: what the goods arrive for.
+    #[serde(skip)]
+    cost_object_id: Option<Uuid>,
 }
 
 async fn receipt_transfer(conn: &mut PgConnection, document_id: Uuid) -> Result<Option<Uuid>> {
@@ -381,7 +386,7 @@ async fn receipt_transfer(conn: &mut PgConnection, document_id: Uuid) -> Result<
 
 async fn receipt_lines(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<ReceiptLine>> {
     Ok(sqlx::query_as(
-        "SELECT r.id, r.line_no, r.transfer_line_id, l.item_id, r.qty, r.value
+        "SELECT r.id, r.line_no, r.transfer_line_id, l.item_id, r.qty, r.value, l.cost_object_id
          FROM stock_transfer_receipt_line r JOIN stock_transfer_line l ON l.id = r.transfer_line_id
          WHERE r.document_id = $1 ORDER BY r.line_no",
     )
@@ -792,6 +797,8 @@ impl Command for PostReceipt {
                 line.qty,
                 &lots,
                 (through, to),
+                line.cost_object_id,
+                erpcraft_stock::hu::LineHu::default(),
                 &mut gl,
             )
             .await?;
@@ -1205,6 +1212,8 @@ impl Command for CloseShort {
                     cost: None,
                     source_line_id: Some(*line),
                     lots,
+                    hu_id: None,
+                    cost_object_id: None,
                 });
             }
             let entries = erpcraft_stock::post(ctx, &posting, &movements, "transfer").await?;

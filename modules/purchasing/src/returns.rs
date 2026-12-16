@@ -36,8 +36,8 @@ use uuid::Uuid;
 
 use crate::{
     DocInput, OrderLine, PURCHASE_ORDER, ReverseInput, VENDOR_INVOICE, check_order_lines,
-    check_still_level, follows, gl_line, in_currency, lock_order, order_lines, policy,
-    post_and_reverse, settings, settle_order, states, trim,
+    check_still_level, follows, for_cost_object, gl_line, in_currency, lock_order, order_lines,
+    policy, post_and_reverse, received_for, settings, settle_order, states, trim,
 };
 
 pub(crate) const PURCHASE_RETURN: &str = "purchase_return";
@@ -371,6 +371,7 @@ impl Command for PostReturn {
         let mut movements = vec![];
         let mut inventory = vec![];
         let mut values = vec![];
+        let mut cost_objects = vec![];
         for line in &lines {
             let ordered = order_lines
                 .get(&line.order_line_id)
@@ -402,6 +403,10 @@ impl Command for PostReturn {
                 )
                 .await?,
             );
+            // The goods go back from the cost object they were received
+            // for.
+            let cost_object = received_for(&mut *ctx.conn, line.order_line_id).await?;
+            cost_objects.push(cost_object);
             let stock_qty = ordered.in_stock_units(line.qty, line.line_no)?;
             let lots = lots::resolve(
                 &mut *ctx.conn,
@@ -422,6 +427,8 @@ impl Command for PostReturn {
                 cost: None,
                 source_line_id: Some(line.id),
                 lots,
+                hu_id: None,
+                cost_object_id: cost_object,
             });
         }
 
@@ -430,8 +437,12 @@ impl Command for PostReturn {
 
         let mut gl = vec![];
         let (mut set_values, mut set_stock_values) = (vec![], vec![]);
-        for (((line, entry), inventory), value) in
-            lines.iter().zip(&entries).zip(inventory).zip(values)
+        for ((((line, entry), inventory), value), cost_object) in lines
+            .iter()
+            .zip(&entries)
+            .zip(inventory)
+            .zip(values)
+            .zip(cost_objects)
         {
             let stock_value = -entry.value;
             set_values.push(Some(value));
@@ -443,7 +454,10 @@ impl Command for PostReturn {
                 ordered.returned_value += value;
             }
             if !stock_value.is_zero() {
-                gl.push(gl_line(inventory, Decimal::ZERO, stock_value, line.id));
+                gl.push(for_cost_object(
+                    gl_line(inventory, Decimal::ZERO, stock_value, line.id),
+                    cost_object,
+                ));
             }
             if !value.is_zero() {
                 gl.push(gl_line(
@@ -457,11 +471,14 @@ impl Command for PostReturn {
             // cost. For less: a gain.
             let variance = stock_value - value;
             if !variance.is_zero() {
-                gl.push(gl_line(
-                    accounts.price_variance_account_id,
-                    variance.max(Decimal::ZERO),
-                    (-variance).max(Decimal::ZERO),
-                    line.id,
+                gl.push(for_cost_object(
+                    gl_line(
+                        accounts.price_variance_account_id,
+                        variance.max(Decimal::ZERO),
+                        (-variance).max(Decimal::ZERO),
+                        line.id,
+                    ),
+                    cost_object,
                 ));
             }
         }
@@ -734,6 +751,40 @@ async fn credit_lines(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<
     .fetch_all(&mut *conn)
     .await?;
     Ok(lines)
+}
+
+/// The share of an invoice line's quantity `qty` of it is.
+fn goods_share(qty: Decimal, invoice_qty: Decimal) -> Decimal {
+    if invoice_qty.is_zero() {
+        Decimal::ZERO
+    } else {
+        (qty / invoice_qty).min(Decimal::ONE).max(Decimal::ZERO)
+    }
+}
+
+/// The share of the invoice line `invoice_line_id` that crediting `qty` of
+/// it takes back as goods, as posting works it out: of stock, no more than
+/// what was returned and is not yet credited (the rest is a credit of
+/// price); of a line that is not stock, all of it.
+async fn goods_of(conn: &mut PgConnection, invoice_line_id: Uuid, qty: Decimal) -> Result<Decimal> {
+    let found: Option<(Decimal, bool, Decimal)> = sqlx::query_as(
+        "SELECT i.qty, o.item_id IS NOT NULL,
+                COALESCE(p.qty_returned - p.qty_credited, 0)
+         FROM vendor_invoice_line i
+         LEFT JOIN purchase_order_line o ON o.id = i.order_line_id
+         LEFT JOIN purchase_order_progress p ON p.line_id = o.id
+         WHERE i.id = $1",
+    )
+    .bind(invoice_line_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match found {
+        Some((invoice_qty, true, returned)) => {
+            goods_share(qty.min(returned.max(Decimal::ZERO)), invoice_qty)
+        }
+        Some((invoice_qty, false, _)) => goods_share(qty, invoice_qty),
+        None => Decimal::ZERO,
+    })
 }
 
 /// The invoice a credit note credits, and its order.
@@ -1176,17 +1227,22 @@ impl DocumentHandler for VendorCreditNote {
                 Some(recorded) => Some(recorded),
                 None if uuid(&line["tax_code_id"]).is_none() => Some(Decimal::ZERO),
                 None => match uuid(&line["invoice_line_id"]) {
-                    Some(invoice_line) => erpcraft_tax::credit(
-                        &mut *conn,
-                        doc.company_id,
-                        invoice_line,
-                        credited,
-                        uuid(&line["id"]),
-                        decimal(&body["fx_rate"]).unwrap_or(Decimal::ONE),
-                    )
-                    .await
-                    .ok()
-                    .map(|taxes| -erpcraft_tax::Tax::total(&taxes)),
+                    Some(invoice_line) => {
+                        let qty = document::body::amount(&line["qty"]);
+                        let goods = goods_of(&mut *conn, invoice_line, qty).await?;
+                        erpcraft_tax::credit(
+                            &mut *conn,
+                            doc.company_id,
+                            invoice_line,
+                            credited,
+                            goods,
+                            uuid(&line["id"]),
+                            decimal(&body["fx_rate"]).unwrap_or(Decimal::ONE),
+                        )
+                        .await
+                        .ok()
+                        .map(|taxes| -erpcraft_tax::Tax::total(&taxes))
+                    }
                     None => None,
                 },
             };
@@ -1265,11 +1321,14 @@ impl DocumentHandler for VendorCreditNote {
                         continue;
                     };
                     let credited = erpcraft_tax::lines::body_line_net(line, decimals);
+                    let qty = document::body::amount(&line["qty"]);
+                    let goods = goods_of(&mut *conn, invoice_line, qty).await?;
                     if let Ok(taxes) = erpcraft_tax::credit(
                         &mut *conn,
                         doc.company_id,
                         invoice_line,
                         credited,
+                        goods,
                         uuid(&line["id"]),
                         rate,
                     )
@@ -1475,11 +1534,19 @@ impl Command for PostCreditNote {
             if line.tax_code_id.is_some() {
                 // Each tax the invoice charged on the line, each from its
                 // own account.
+                // Of stock, the goods returned are credited as goods, the
+                // rest as price; a line that is not stock is credited as
+                // goods.
+                let goods = goods_share(
+                    if line.stock { with_return } else { line.qty },
+                    line.invoice_qty,
+                );
                 for tax in erpcraft_tax::credit(
                     &mut *ctx.conn,
                     doc.company_id,
                     line.invoice_line_id,
                     paid,
+                    goods,
                     Some(line.id),
                     rate,
                 )

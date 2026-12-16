@@ -350,12 +350,20 @@ impl DocumentHandler for SalesCredit {
             net += line_net;
             tax += match (uuid(&line["tax_code_id"]), decimal(&line["tax_amount"])) {
                 (_, Some(posted)) => posted,
-                (Some(code), None) => erpcraft_tax::estimate(
+                (Some(code), None) => erpcraft_tax::estimate_measured(
                     conn,
                     doc.company_id,
                     code,
                     Direction::Collected,
                     line_net,
+                    // A levy per unit is charged on the line's quantity, as
+                    // posting charges it.
+                    Some(&erpcraft_tax::Measure {
+                        qty: decimal(&line["qty"]).unwrap_or_default(),
+                        uom: None,
+                        factor: Decimal::ONE,
+                        item_id: None,
+                    }),
                     None,
                     None,
                 )
@@ -503,12 +511,18 @@ impl Command for PostCredit {
                 continue;
             };
             let line_taxes = erpcraft_tax::as_credit(
-                erpcraft_tax::quote(
+                erpcraft_tax::quote_measured(
                     ctx,
                     doc.company_id,
                     code,
                     Direction::Collected,
                     net,
+                    Some(&erpcraft_tax::Measure {
+                        qty: line.qty,
+                        uom: None,
+                        factor: Decimal::ONE,
+                        item_id: None,
+                    }),
                     Some(line.id),
                     conversion.as_ref(),
                 )

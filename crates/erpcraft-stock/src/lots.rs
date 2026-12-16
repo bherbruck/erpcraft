@@ -526,6 +526,8 @@ pub(crate) struct LotRow {
     expiry_date: Option<NaiveDate>,
     manufactured_date: Option<NaiveDate>,
     attributes: Value,
+    /// released, hold or rejected.
+    status: String,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -557,7 +559,7 @@ impl Command for Lots {
         let rows = sqlx::query_as(
             "SELECT l.id AS lot_id, l.code AS lot, l.item_id, i.code AS item_code,
                     v.warehouse_id, w.code AS warehouse_code, v.qty, l.expiry_date,
-                    l.manufactured_date, l.attributes
+                    l.manufactured_date, l.attributes, l.status
              FROM stock_lot_level v
              JOIN stock_lot l ON l.id = v.lot_id
              JOIN item i ON i.id = l.item_id
@@ -637,7 +639,8 @@ impl Command for Proposal {
             "stock.lot_proposal",
             "Propose the lots or serial numbers for a quantity of an item going out of a \
              warehouse: first expiring first (fefo, the default; lots without an expiry date \
-             last) or first received first (fifo). A proposal only: the document line names \
+             last) or first received first (fifo). Lots on hold or rejected, goods in handling \
+             units on hold, and warehouses not usable or not pickable are left out. A proposal only: the document line names \
              the lots, and may name others. `short` is what the lots on hand do not cover.",
         )
         .permission("stock_entry:read")
@@ -653,7 +656,11 @@ impl Command for Proposal {
             PickOrder::Fifo => "first_in, l.code",
         };
         let rows: Vec<(String, Decimal)> = sqlx::query_as(&format!(
-            "SELECT l.code, v.qty,
+            "SELECT l.code,
+                    v.qty - COALESCE((SELECT sum(h.qty) FROM stock_hu_level h
+                                      WHERE h.lot_id = l.id AND h.warehouse_id = v.warehouse_id
+                                        AND h.qty > 0 AND NOT stock_hu_released(h.hu_id)), 0)
+                        AS qty,
                     (SELECT min(e.seq) FROM stock_entry_lot el
                      JOIN stock_entry e ON e.id = el.entry_id
                      WHERE el.lot_id = l.id AND e.warehouse_id = v.warehouse_id AND el.qty > 0)
@@ -661,6 +668,9 @@ impl Command for Proposal {
              FROM stock_lot_level v JOIN stock_lot l ON l.id = v.lot_id
              WHERE v.company_id = $1 AND v.item_id = $2 AND v.warehouse_id = $3 AND v.qty > 0
                AND ($4::date IS NULL OR l.expiry_date IS NULL OR l.expiry_date >= $4)
+               AND l.status = 'released'
+               AND EXISTS (SELECT 1 FROM warehouse w
+                           WHERE w.id = v.warehouse_id AND w.usable AND w.pickable)
              ORDER BY {order}"
         ))
         .bind(input.company_id)
@@ -674,6 +684,9 @@ impl Command for Proposal {
         for (lot, qty) in rows {
             if left <= Decimal::ZERO {
                 break;
+            }
+            if qty <= Decimal::ZERO {
+                continue;
             }
             let take = qty.min(left);
             left -= take;
@@ -760,6 +773,12 @@ pub(crate) struct TraceOutput {
     /// Forward: the customers who received any of the lots. Backward: the
     /// vendors who supplied any of them.
     parties: Vec<TraceParty>,
+    /// Lots of other companies of the database the traced lots continue as
+    /// (forward) or came from (backward), for a caller who may read those
+    /// companies' stock; stock.trace_source follows them.
+    other_companies: Vec<OtherCompanyLot>,
+    /// Such lots in companies whose stock the caller may not read.
+    hidden_other_companies: i64,
 }
 
 #[derive(Serialize, JsonSchema, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -771,10 +790,16 @@ pub(crate) struct TraceParty {
 
 pub(crate) struct Trace;
 
-/// The document types under which lots are made from other lots:
-/// production. Every lot consumed under such a document went into every
-/// lot it made.
-const MADE_UNDER: &[&str] = &["production_order"];
+/// A lot of another company that the traced lots continue as (forward)
+/// or came from (backward): the same goods, sold between companies of the
+/// database.
+#[derive(Serialize, JsonSchema, Clone)]
+pub(crate) struct OtherCompanyLot {
+    company_id: Uuid,
+    lot_id: Uuid,
+    /// The traced lot it is linked to.
+    via_lot_id: Uuid,
+}
 
 #[async_trait]
 impl Command for Trace {
@@ -789,9 +814,12 @@ impl Command for Trace {
              products it went into, followed in turn, with every customer who received any of \
              them. Backward: where it came from (receipts with their vendors) and, if it was \
              made, the lots of the components its production order consumed, followed in \
-             turn, with every vendor who supplied any of them. Production links lots by \
-             order: every lot an order consumed went into every lot it made. Movements that \
-             were taken back are left out.",
+             turn, with every vendor who supplied any of them. Production, and every \
+             document type a module declares as lot-transforming, links lots by document: \
+             every lot it consumed went into every lot it made; a lot recorded as the source \
+             of another (a blend) is linked the same way. Movements that were taken back are \
+             left out. Lots in other companies that the lots continue as or came from are \
+             listed under other_companies (stock.trace_source follows them).",
         )
         .report("Lot traceability")
         .permission("stock_entry:read")
@@ -810,44 +838,24 @@ impl Command for Trace {
         let start = start.ok_or_else(|| {
             Error::not_found(format!("the item has no lot {} in this company", input.lot))
         })?;
-        // Breadth first over the production orders that link lots.
+        // Breadth first over the documents and blends that link lots.
+        let doc_types = crate::lot_source::transforming_doc_types(ctx);
         let mut depth_of: BTreeMap<Uuid, (i32, Option<Uuid>)> = BTreeMap::new();
         depth_of.insert(start, (0, None));
         let mut frontier = vec![start];
         let mut depth = 0;
         while !frontier.is_empty() && depth < 50 {
             depth += 1;
-            // Forward: documents of production that consumed a lot of the
-            // frontier, and the lots they made. Backward: the other way.
-            let (from_sign, to_sign) = match input.direction {
-                Direction::Forward => (-1, 1),
-                Direction::Backward => (1, -1),
-            };
-            let next: Vec<(Uuid, Uuid)> = sqlx::query_as(
-                "SELECT DISTINCT ON (t.lot_id) f.lot_id, t.lot_id
-                 FROM stock_entry_lot f
-                 JOIN stock_entry fe ON fe.id = f.entry_id
-                 JOIN posting fp ON fp.id = fe.posting_id
-                 JOIN posting tp ON tp.document_id = fp.document_id
-                 JOIN stock_entry te ON te.posting_id = tp.id
-                 JOIN stock_entry_lot t ON t.entry_id = te.id
-                 JOIN document d ON d.id = fp.document_id
-                 WHERE f.lot_id = ANY ($1) AND fe.company_id = $2
-                   AND sign(f.qty) = $3 AND sign(t.qty) = $4
-                   AND fe.reverses_id IS NULL AND te.reverses_id IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM stock_entry r WHERE r.reverses_id = fe.id)
-                   AND NOT EXISTS (SELECT 1 FROM stock_entry r WHERE r.reverses_id = te.id)
-                   AND te.item_id <> fe.item_id
-                   AND d.doc_type = ANY ($5)
-                 ORDER BY t.lot_id, f.lot_id",
-            )
-            .bind(&frontier)
-            .bind(input.company_id)
-            .bind(from_sign)
-            .bind(to_sign)
-            .bind(MADE_UNDER)
-            .fetch_all(&mut *ctx.conn)
-            .await?;
+            // Forward: lots made by lot-transforming documents (any type a module
+            // declares) and blends recorded as sources, in this company;
+            // lots in other companies are listed apart.
+            let next: Vec<(Uuid, Uuid)> =
+                crate::lot_source::step(&mut *ctx.conn, &frontier, input.direction, &doc_types)
+                    .await?
+                    .into_iter()
+                    .filter(|(_, _, link)| *link != crate::lot_source::Link::Origin)
+                    .map(|(from, to, _)| (from, to))
+                    .collect();
             frontier = vec![];
             for (via, lot) in next {
                 if let std::collections::btree_map::Entry::Vacant(slot) = depth_of.entry(lot) {
@@ -958,10 +966,22 @@ impl Command for Trace {
             .collect();
         parties.sort();
         parties.dedup();
+        let (linked, hidden_other_companies) =
+            crate::lot_source::other_companies(ctx, &ids, input.direction).await?;
+        let other_companies = linked
+            .into_iter()
+            .map(|(via_lot_id, lot_id, company_id)| OtherCompanyLot {
+                company_id,
+                lot_id,
+                via_lot_id,
+            })
+            .collect();
         Ok(TraceOutput {
             lots,
             movements,
             parties,
+            other_companies,
+            hidden_other_companies,
         })
     }
 }

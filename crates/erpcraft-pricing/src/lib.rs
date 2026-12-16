@@ -9,6 +9,12 @@
 //! company's policy `price.override`. On a purchase without a listed price
 //! the last price paid to the vendor is proposed. See "Price lists" in
 //! ARCHITECTURE.md.
+//!
+//! A sales list may be for one ship-to address of a customer, which comes
+//! before the customer's own lists ([`propose_for`]), and a list line may
+//! say how much of its price is freight. A document line keeps that part
+//! with [`keep_freight`]; its invoices post it to the freight account. See
+//! "Prices by ship-to and freight" in ARCHITECTURE.md.
 
 use chrono::NaiveDate;
 use erpcraft_kernel::{
@@ -57,6 +63,11 @@ impl Module for PricingModule {
                 version: 3,
                 name: "unit",
                 sql: include_str!("../migrations/0003_unit.sql"),
+            },
+            Migration {
+                version: 4,
+                name: "ship_to_freight",
+                sql: include_str!("../migrations/0004_ship_to_freight.sql"),
             },
         ]
     }
@@ -128,17 +139,25 @@ impl Module for PricingModule {
                         "scope_type",
                         "Whom",
                         FieldType::labelled(&[
+                            ("ship_to", "A ship-to address of a customer"),
                             ("customer", "A customer"),
                             ("customer_group", "A group of customers"),
                             ("vendor", "A vendor"),
                             ("vendor_group", "A group of vendors"),
                         ]),
                     )
-                    .help("Empty: everyone on its side."),
+                    .help(
+                        "Empty: everyone on its side. Of the lists that apply to a sales line, \
+                         a ship-to address's come first, then the customer's, then its \
+                         group's, then everyone's.",
+                    ),
                 )
                 .field(
                     FieldMeta::new("scope_id", "Who", FieldType::entity_named_by("scope_type"))
-                        .help("The customer, vendor or group."),
+                        .help(
+                            "The customer, vendor or group; for a ship-to address, the id of a \
+                             shipping address of a customer.",
+                        ),
                 )
                 .field(FieldMeta::new("valid_from", "Valid from", FieldType::Date))
                 .field(FieldMeta::new("valid_to", "Valid to", FieldType::Date))
@@ -188,6 +207,21 @@ impl Module for PricingModule {
                     FieldMeta::new("discount_percent", "Discount", FieldType::Decimal)
                         .percent(6)
                         .help("Off the price, this list's or one found elsewhere."),
+                )
+                .field(
+                    FieldMeta::new("freight", "Freight", FieldType::Decimal)
+                        .unit_price()
+                        .help(
+                            "The freight per unit, in the list's currency: part of the unit \
+                             price, or on top of it (see freight included). Invoices post it \
+                             to the account for freight_revenue when the company has one.",
+                        ),
+                )
+                .field(
+                    FieldMeta::new("freight_included", "Freight included", FieldType::Bool).help(
+                        "Whether the unit price includes the freight (a delivered price). \
+                             Otherwise the price proposed is the unit price plus the freight.",
+                    ),
                 )
                 .field(created())
                 .field(
@@ -283,6 +317,8 @@ pub struct Proposal {
     pub source: &'static str,
     /// The list line the price came from, else the discount's.
     pub price_list_line_id: Option<Uuid>,
+    /// The part of `unit_price` that is freight, when the list says.
+    pub freight: Option<Decimal>,
 }
 
 impl Proposal {
@@ -295,6 +331,7 @@ impl Proposal {
         self.unit_price = self
             .unit_price
             .map(|p| (p * factor).round_dp(6).normalize());
+        self.freight = self.freight.map(|f| (f * factor).round_dp(6).normalize());
         self
     }
 }
@@ -310,7 +347,20 @@ impl Proposal {
 /// stock-unit line's break is compared with the quantity in stock units,
 /// and its price is times the unit's factor.
 pub async fn propose(conn: &mut PgConnection, q: &Query) -> Result<Option<Proposal>> {
-    let found = list_price(conn, q).await?;
+    propose_for(conn, q, None).await
+}
+
+/// [`propose`] for a sales line shipped to `ship_to` (a shipping address
+/// of the customer): the lists for that address come first. The order is
+/// ship-to, customer, customer group, everyone; within each, an item's
+/// lines before its group's, the line's own unit before the stock unit,
+/// the highest quantity break reached first.
+pub async fn propose_for(
+    conn: &mut PgConnection,
+    q: &Query,
+    ship_to: Option<Uuid>,
+) -> Result<Option<Proposal>> {
+    let found = list_price(conn, q, ship_to.filter(|_| q.side == Side::Sales)).await?;
     Ok(found.map(|(proposal, per_stock_unit)| {
         if per_stock_unit {
             proposal.per(q.factor)
@@ -321,18 +371,25 @@ pub async fn propose(conn: &mut PgConnection, q: &Query) -> Result<Option<Propos
 }
 
 /// [`propose`], and whether its price is per stock unit.
-async fn list_price(conn: &mut PgConnection, q: &Query) -> Result<Option<(Proposal, bool)>> {
+async fn list_price(
+    conn: &mut PgConnection,
+    q: &Query,
+    ship_to: Option<Uuid>,
+) -> Result<Option<(Proposal, bool)>> {
     let party = q.side.party();
     let uom = q.uom.as_deref();
     let stock_qty = q.qty * q.factor;
-    let rows: Vec<(Uuid, Option<Decimal>, Option<Decimal>, bool)> = sqlx::query_as(
-        "SELECT l.id, l.unit_price, l.discount_percent, l.uom IS NULL
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(Uuid, Option<Decimal>, Option<Decimal>, bool, Option<Decimal>, bool)> = sqlx::query_as(
+        "SELECT l.id, l.unit_price, l.discount_percent, l.uom IS NULL, l.freight,
+                l.freight_included
          FROM price_list p
          JOIN price_list_line l ON l.price_list_id = p.id
          WHERE p.company_id = $1 AND p.side = $2 AND p.currency = $3 AND p.active
            AND (p.valid_from IS NULL OR p.valid_from <= $4)
            AND (p.valid_to IS NULL OR p.valid_to >= $4)
            AND (p.scope_type IS NULL
+                OR (p.scope_type = 'ship_to' AND p.scope_id = $11)
                 OR (p.scope_type = $5 AND p.scope_id = $6)
                 OR (p.scope_type = $5 || '_group' AND p.scope_id IN
                        (SELECT group_id FROM price_group_member WHERE kind = $5 AND member_id = $6)))
@@ -340,7 +397,8 @@ async fn list_price(conn: &mut PgConnection, q: &Query) -> Result<Option<(Propos
                 OR l.item_group_id IN (SELECT group_id FROM price_group_member
                                        WHERE kind = 'item' AND member_id = $7))
            AND ((l.uom IS NULL AND l.min_qty <= $8) OR (l.uom = $9 AND l.min_qty <= $10))
-         ORDER BY CASE WHEN p.scope_type = $5 THEN 0 WHEN p.scope_type IS NOT NULL THEN 1 ELSE 2 END,
+         ORDER BY CASE WHEN p.scope_type = 'ship_to' THEN 0 WHEN p.scope_type = $5 THEN 1
+                       WHEN p.scope_type IS NOT NULL THEN 2 ELSE 3 END,
                   l.item_id IS NULL, l.uom IS NULL, l.min_qty DESC, p.code",
     )
     .bind(q.company_id)
@@ -353,17 +411,26 @@ async fn list_price(conn: &mut PgConnection, q: &Query) -> Result<Option<(Propos
     .bind(stock_qty)
     .bind(uom)
     .bind(q.qty)
+    .bind(ship_to)
     .fetch_all(&mut *conn)
     .await?;
-    let price = rows.iter().find_map(|r| r.1.map(|p| (r.0, p, r.3)));
+    let price = rows
+        .iter()
+        .find_map(|r| r.1.map(|p| (r.0, p, r.3, r.4, r.5)));
     let discount = rows.iter().find_map(|r| r.2.map(|d| (r.0, d)));
-    if let Some((line, price, per_stock_unit)) = price {
+    if let Some((line, price, per_stock_unit, freight, included)) = price {
+        // A delivered price, whether the list gives it so or not.
+        let price = match freight {
+            Some(freight) if !included => price + freight,
+            _ => price,
+        };
         return Ok(Some((
             Proposal {
                 unit_price: Some(price),
                 discount_percent: discount.map(|d| d.1),
                 source: "list",
                 price_list_line_id: Some(line),
+                freight,
             },
             per_stock_unit,
         )));
@@ -377,6 +444,7 @@ async fn list_price(conn: &mut PgConnection, q: &Query) -> Result<Option<(Propos
                 discount_percent: discount.map(|d| d.1).or(last_discount),
                 source: "last_paid",
                 price_list_line_id: discount.map(|d| d.0),
+                freight: None,
             },
             true,
         )));
@@ -388,6 +456,7 @@ async fn list_price(conn: &mut PgConnection, q: &Query) -> Result<Option<(Propos
                 discount_percent: Some(d),
                 source: "list",
                 price_list_line_id: Some(line),
+                freight: None,
             },
             true,
         )
@@ -538,4 +607,59 @@ pub async fn check(
         .map_err(|e| e.with_line("lines", line.line_no as usize))?;
     }
     Ok(())
+}
+
+/// Keep the freight part of a document's lines' unit prices, replacing
+/// what was kept: a line id and its freight per unit of the line. Lines
+/// without freight are left out.
+pub async fn keep_freight(
+    conn: &mut PgConnection,
+    document_id: Uuid,
+    freight: &[(Uuid, Decimal)],
+) -> Result<()> {
+    sqlx::query("DELETE FROM line_freight WHERE document_id = $1")
+        .bind(document_id)
+        .execute(&mut *conn)
+        .await?;
+    let (lines, amounts): (Vec<Uuid>, Vec<Decimal>) = freight
+        .iter()
+        .filter(|(_, f)| !f.is_zero())
+        .copied()
+        .unzip();
+    if lines.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO line_freight (document_id, line_id, freight)
+         SELECT $1, f.line_id, f.freight FROM unnest($2::uuid[], $3::numeric[]) AS f(line_id, freight)",
+    )
+    .bind(document_id)
+    .bind(&lines)
+    .bind(&amounts)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The freight per unit kept for these lines (of any document), by line
+/// id. A line without freight is not there.
+pub async fn freight_of(
+    conn: &mut PgConnection,
+    line_ids: &[Uuid],
+) -> Result<std::collections::HashMap<Uuid, Decimal>> {
+    let rows: Vec<(Uuid, Decimal)> =
+        sqlx::query_as("SELECT line_id, freight FROM line_freight WHERE line_id = ANY($1)")
+            .bind(line_ids)
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// The freight part of a line's net amount: its quantity times the freight
+/// per unit, rounded to `decimals`, no more than the net amount. Discounts
+/// come off the rest, the goods.
+pub fn freight_amount(qty: Decimal, freight: Decimal, net: Decimal, decimals: u32) -> Decimal {
+    erpcraft_kernel::round_money(qty * freight, decimals)
+        .min(net)
+        .max(Decimal::ZERO)
 }

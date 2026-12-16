@@ -118,6 +118,11 @@ impl Module for TaxModule {
                 name: "exemption_lock",
                 sql: include_str!("../migrations/0013_exemption_lock.sql"),
             },
+            Migration {
+                version: 14,
+                name: "per_unit",
+                sql: include_str!("../migrations/0014_per_unit.sql"),
+            },
         ]
     }
 
@@ -155,7 +160,45 @@ impl Module for TaxModule {
                 .field(
                     FieldMeta::new("rate", "Rate in percent", FieldType::Decimal)
                         .percent(6)
-                        .required(),
+                        .required()
+                        .help("0 for a levy per unit."),
+                )
+                .field(
+                    FieldMeta::new(
+                        "basis",
+                        "Charged",
+                        FieldType::labelled(&[
+                            ("percent", "A percent of the net amount"),
+                            ("per_unit", "An amount per unit of measure"),
+                        ]),
+                    )
+                    .help(
+                        "Per unit: a levy of the unit amount for every unit of the unit of \
+                         measure on the line (per litre, per kilogram, per container), the \
+                         line's quantity converted through the item's units. Percent when \
+                         empty.",
+                    ),
+                )
+                .field(
+                    FieldMeta::new("unit", "Per unit of measure", FieldType::Text)
+                        .help("For a levy per unit: the unit it is per, as items name it."),
+                )
+                .field(
+                    FieldMeta::new("unit_amount", "Amount per unit", FieldType::Decimal)
+                        .unit_price()
+                        .currency_in("unit_currency")
+                        .help("For a levy per unit: what is charged for one unit."),
+                )
+                .field(
+                    FieldMeta::new(
+                        "unit_currency",
+                        "Currency of the amount per unit",
+                        FieldType::link_by("currency", "code"),
+                    )
+                    .help(
+                        "For a levy per unit. A document in another currency than this one \
+                         and the company's accounting currency cannot be charged the levy.",
+                    ),
                 )
                 .field(FieldMeta::new("active", "Active", FieldType::Bool))
                 .field(
@@ -565,6 +608,25 @@ pub struct Tax {
     /// Taken back by a credit not tied to an invoice: below zero, with no
     /// entry of an invoice it credits. See [`as_credit`].
     pub adjustment: bool,
+    /// For a levy per unit: the quantity charged, in `unit`, and the amount
+    /// per unit (in the code's currency). Below zero when taken back.
+    pub quantity: Option<Decimal>,
+    pub unit: Option<String>,
+    pub unit_amount: Option<Decimal>,
+}
+
+/// What a line is a quantity of, for a levy per unit: its quantity in its
+/// own unit (`uom`; `None` for the item's stock unit, or for a line
+/// without an item the levy's unit), how many stock units one of that
+/// unit is, and the item. Without an item the quantity counts in the
+/// levy's unit.
+#[derive(Debug, Clone)]
+pub struct Measure {
+    pub qty: Decimal,
+    pub uom: Option<String>,
+    /// Stock units per one of `uom`; 1 for the stock unit.
+    pub factor: Decimal,
+    pub item_id: Option<Uuid>,
 }
 
 /// The accounting-currency value of a tax worked out in another currency.
@@ -648,6 +710,7 @@ pub fn as_credit(taxes: Vec<Tax>) -> Vec<Tax> {
                 foreign.base = -foreign.base;
                 foreign.amount = -foreign.amount;
             }
+            tax.quantity = tax.quantity.map(|q| -q);
             tax.adjustment = true;
             tax
         })
@@ -718,20 +781,26 @@ struct Part {
     active: bool,
     compound: bool,
     self_assessed: bool,
+    /// For a levy per unit: its unit, the amount per unit and its currency.
+    unit: Option<String>,
+    unit_amount: Option<Decimal>,
+    unit_currency: Option<String>,
 }
 
 /// The code a line carries, and the taxes it is made of, in order: the
 /// code alone when it has no components.
 async fn parts(conn: &mut PgConnection, tax_code_id: Uuid) -> Result<(Part, Vec<Part>)> {
     let code: Option<Part> = sqlx::query_as(
-        "SELECT id, code, rate, active, compound, self_assessed FROM tax_code WHERE id = $1",
+        "SELECT id, code, rate, active, compound, self_assessed, unit, unit_amount, unit_currency
+         FROM tax_code WHERE id = $1",
     )
     .bind(tax_code_id)
     .fetch_optional(&mut *conn)
     .await?;
     let code = code.ok_or_else(|| Error::not_found("tax code"))?;
     let components: Vec<Part> = sqlx::query_as(
-        "SELECT c.id, c.code, c.rate, c.active, c.compound, c.self_assessed
+        "SELECT c.id, c.code, c.rate, c.active, c.compound, c.self_assessed, c.unit,
+                c.unit_amount, c.unit_currency
          FROM tax_code_component g
          JOIN tax_code c ON c.id = g.component_id
          WHERE g.group_id = $1 ORDER BY g.position",
@@ -776,6 +845,33 @@ pub async fn quote(
     source_line_id: Option<Uuid>,
     conversion: Option<&Conversion>,
 ) -> Result<Vec<Tax>> {
+    quote_measured(
+        ctx,
+        company_id,
+        tax_code_id,
+        direction,
+        base,
+        None,
+        source_line_id,
+        conversion,
+    )
+    .await
+}
+
+/// [`quote`] for a line with a quantity: a levy per unit (a code, or a
+/// component of a group, whose basis is `per_unit`) is charged on it. A
+/// line taxed with such a code without a quantity is refused.
+#[allow(clippy::too_many_arguments)]
+pub async fn quote_measured(
+    ctx: &mut Ctx<'_>,
+    company_id: Uuid,
+    tax_code_id: Uuid,
+    direction: Direction,
+    base: Decimal,
+    measure: Option<&Measure>,
+    source_line_id: Option<Uuid>,
+    conversion: Option<&Conversion>,
+) -> Result<Vec<Tax>> {
     let (code, components) = parts(&mut *ctx.conn, tax_code_id).await?;
     let taxes = work_out(
         &mut *ctx.conn,
@@ -784,6 +880,7 @@ pub async fn quote(
         &components,
         direction,
         base,
+        measure,
         source_line_id,
         conversion,
     )
@@ -826,6 +923,31 @@ pub async fn estimate(
     source_line_id: Option<Uuid>,
     conversion: Option<&Conversion>,
 ) -> Result<Vec<Tax>> {
+    estimate_measured(
+        conn,
+        company_id,
+        tax_code_id,
+        direction,
+        base,
+        None,
+        source_line_id,
+        conversion,
+    )
+    .await
+}
+
+/// [`estimate`] for a line with a quantity, as [`quote_measured`].
+#[allow(clippy::too_many_arguments)]
+pub async fn estimate_measured(
+    conn: &mut PgConnection,
+    company_id: Uuid,
+    tax_code_id: Uuid,
+    direction: Direction,
+    base: Decimal,
+    measure: Option<&Measure>,
+    source_line_id: Option<Uuid>,
+    conversion: Option<&Conversion>,
+) -> Result<Vec<Tax>> {
     let (code, components) = parts(conn, tax_code_id).await?;
     work_out(
         conn,
@@ -834,10 +956,56 @@ pub async fn estimate(
         &components,
         direction,
         base,
+        measure,
         source_line_id,
         conversion,
     )
     .await
+}
+
+/// `measure`'s quantity in `unit`: as it stands when the line is in that
+/// unit, else through its item's units (the stock unit, or another of the
+/// item's units with its factor). Refused when the item has no such unit,
+/// or the line has no item and is in another unit.
+async fn quantity_in(conn: &mut PgConnection, measure: &Measure, unit: &str) -> Result<Decimal> {
+    let uom = measure
+        .uom
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty());
+    if uom == Some(unit) {
+        return Ok(measure.qty);
+    }
+    let Some(item) = measure.item_id else {
+        return match uom {
+            None => Ok(measure.qty),
+            Some(uom) => Err(Error::validation(format!(
+                "this line is in {uom} and the levy per {unit}: a line without an item is \
+                 charged a levy only in the levy's unit"
+            ))),
+        };
+    };
+    let found: Option<(String, Option<Decimal>)> = sqlx::query_as(
+        "SELECT i.uom, u.factor FROM item i
+         LEFT JOIN item_uom u ON u.item_id = i.id AND u.uom = $2
+         WHERE i.id = $1",
+    )
+    .bind(item)
+    .bind(unit)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (stock_unit, factor) = found.ok_or_else(|| Error::not_found("item"))?;
+    let stock_qty = measure.qty * measure.factor;
+    if stock_unit == unit {
+        return Ok(stock_qty);
+    }
+    match factor {
+        Some(factor) if !factor.is_zero() => Ok((stock_qty / factor).round_dp(6)),
+        _ => Err(Error::validation(format!(
+            "the levy is per {unit}, and the item has no such unit: add {unit} to the item's \
+             units with how many {stock_unit} one is"
+        ))),
+    }
 }
 
 /// The tax of each component on `base`, rounded per component: a
@@ -851,6 +1019,7 @@ async fn work_out(
     components: &[Part],
     direction: Direction,
     base: Decimal,
+    measure: Option<&Measure>,
     source_line_id: Option<Uuid>,
     conversion: Option<&Conversion>,
 ) -> Result<Vec<Tax>> {
@@ -894,9 +1063,51 @@ async fn work_out(
         } else {
             base
         };
+        // A levy per unit: the quantity in its unit, times its amount, in
+        // the document's currency.
+        let levy = match (&part.unit, part.unit_amount, &part.unit_currency) {
+            (Some(unit), Some(unit_amount), Some(unit_currency)) => {
+                let measure = measure.ok_or_else(|| {
+                    Error::validation(format!(
+                        "tax code {} is a levy per {unit}: it is charged on a line with a \
+                         quantity",
+                        part.code
+                    ))
+                })?;
+                let quantity = quantity_in(conn, measure, unit).await?;
+                let base_currency = company::base_currency(conn, company_id).await?;
+                let document_currency =
+                    conversion.map_or(base_currency.as_str(), |c| c.currency.as_str());
+                let charged = quantity * unit_amount;
+                let amount = if *unit_currency == document_currency {
+                    round_money(charged, decimals)
+                } else if *unit_currency == base_currency
+                    && let Some(conversion) = conversion
+                    && !conversion.rate.is_zero()
+                {
+                    round_money(
+                        round_money(charged, base_decimals) / conversion.rate,
+                        decimals,
+                    )
+                } else {
+                    return Err(Error::validation(format!(
+                        "tax code {} is a levy in {unit_currency}: it is charged on documents \
+                         in {unit_currency} or in the accounting currency, not {document_currency}",
+                        part.code
+                    )));
+                };
+                // In the accounting currency it is worth its amount at the
+                // document's rate, as a percent tax is: the receivable takes
+                // it at that rate, and the two must balance.
+                Some((quantity, unit.clone(), unit_amount, amount))
+            }
+            _ => None,
+        };
         // A sale with tax the buyer accounts for charges none.
         let amount = if part.self_assessed && direction == Direction::Collected {
             Decimal::ZERO
+        } else if let Some((.., amount)) = &levy {
+            *amount
         } else {
             round_money(taxed * part.rate / Decimal::ONE_HUNDRED, decimals)
         };
@@ -921,6 +1132,12 @@ async fn work_out(
             }),
             self_assessed: part.self_assessed,
             adjustment: false,
+            // A levy charged at nothing (to a buyer who accounts for it,
+            // or at a zero amount per unit) records no quantity: none was
+            // charged.
+            quantity: levy.as_ref().filter(|_| !amount.is_zero()).map(|l| l.0),
+            unit: levy.as_ref().map(|l| l.1.clone()),
+            unit_amount: levy.as_ref().map(|l| l.2),
         });
         // On a purchase the company owes what it reclaims: the same tax
         // again, collected.
@@ -944,6 +1161,11 @@ async fn work_out(
 /// exactly what it charged. Empty if the invoice recorded no tax on that
 /// line. Changes nothing; record it with [`record`].
 ///
+/// A levy per unit follows the quantity, not the amount: `goods` is the
+/// share of the invoice line's quantity this credit takes back as goods
+/// (1 for all of it), and the levy and its quantity are taken back in that
+/// share. A credit of price only (`goods` zero) takes back none.
+///
 /// For an invoice in a foreign currency `base` and the tax are in its
 /// currency, and `rate` is the rate the credit posts at; the last of an
 /// entry also takes the last of its accounting value.
@@ -952,6 +1174,7 @@ pub async fn credit(
     company_id: Uuid,
     invoice_line_id: Uuid,
     base: Decimal,
+    goods: Decimal,
     source_line_id: Option<Uuid>,
     rate: Decimal,
 ) -> Result<Vec<Tax>> {
@@ -975,6 +1198,10 @@ pub async fn credit(
         txn_amount: Decimal,
         txn_taken_base: Decimal,
         txn_taken: Decimal,
+        quantity: Option<Decimal>,
+        unit: Option<String>,
+        unit_amount: Option<Decimal>,
+        quantity_taken: Decimal,
     }
     // The line's taxes on the invoice's posting that still stands, in the
     // order they were worked out.
@@ -994,7 +1221,10 @@ pub async fn credit(
                 COALESCE((SELECT sum(COALESCE(c.txn_base, c.base)) FROM tax_entry c
                           WHERE c.credits_id = e.id), 0) AS txn_taken_base,
                 COALESCE((SELECT sum(COALESCE(c.txn_amount, c.amount)) FROM tax_entry c
-                          WHERE c.credits_id = e.id), 0) AS txn_taken
+                          WHERE c.credits_id = e.id), 0) AS txn_taken,
+                e.quantity, e.unit, e.unit_amount,
+                COALESCE((SELECT sum(c.quantity) FROM tax_entry c WHERE c.credits_id = e.id), 0)
+                    AS quantity_taken
          FROM tax_entry e
          LEFT JOIN tax_settings s ON s.company_id = e.company_id AND s.tax_code_id = e.tax_code_id
          WHERE e.source_line_id = $1 AND e.company_id = $2 AND e.reverses_id IS NULL
@@ -1029,11 +1259,35 @@ pub async fn credit(
         };
         let left_base = entry.txn_base + entry.txn_taken_base;
         let left = entry.txn_amount + entry.txn_taken;
-        let last = credited >= left_base;
-        let amount = if last {
-            left
-        } else {
-            round_money(credited * entry.rate / Decimal::ONE_HUNDRED, decimals).min(left)
+        // A levy per unit is taken back on the quantity credited as goods,
+        // its share of what is left; the last of the quantity takes the
+        // last of the levy. Anything else, on the base credited.
+        let (last, quantity, amount) = match entry.quantity {
+            Some(quantity) => {
+                let left_quantity = quantity + entry.quantity_taken;
+                let taken = (quantity * goods)
+                    .round_dp(6)
+                    .min(left_quantity)
+                    .max(Decimal::ZERO);
+                let last = !left_quantity.is_zero() && taken >= left_quantity;
+                let amount = if last {
+                    left
+                } else if left_quantity.is_zero() {
+                    Decimal::ZERO
+                } else {
+                    round_money(left * taken / left_quantity, decimals).min(left)
+                };
+                (last, Some(taken), amount)
+            }
+            None => {
+                let last = credited >= left_base;
+                let amount = if last {
+                    left
+                } else {
+                    round_money(credited * entry.rate / Decimal::ONE_HUNDRED, decimals).min(left)
+                };
+                (last, None, amount)
+            }
         };
         // In the accounting currency: at the credit's rate, and the last
         // of the entry takes the last of its value.
@@ -1042,7 +1296,7 @@ pub async fn credit(
             let left_value = entry.amount + entry.taken;
             Converted {
                 currency,
-                base: if last {
+                base: if credited >= left_base {
                     left_value_base
                 } else {
                     round_money(credited * rate, base_decimals).min(left_value_base)
@@ -1086,6 +1340,9 @@ pub async fn credit(
             }),
             self_assessed: entry.self_assessed,
             adjustment: false,
+            quantity: quantity.map(|q| -q),
+            unit: entry.unit,
+            unit_amount: entry.unit_amount,
         });
     }
     Ok(taxes)
@@ -1210,6 +1467,9 @@ pub async fn discount(
             foreign,
             self_assessed: false,
             adjustment: false,
+            quantity: None,
+            unit: None,
+            unit_amount: None,
         });
     }
     Ok(taxes)
@@ -1278,9 +1538,10 @@ pub async fn record(conn: &mut PgConnection, posting: &Posting, taxes: &[Tax]) -
             "INSERT INTO tax_entry (id, company_id, posting_id, line_no, source_line_id,
                 tax_code_id, direction, posting_date, rate, base, amount, credits_id,
                 group_code_id, compound, currency, txn_base, txn_amount, account_id,
-                self_assessed, adjustment, country_code, region, consumer, exemption_id)
+                self_assessed, adjustment, country_code, region, consumer, exemption_id,
+                quantity, unit, unit_amount)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                     $18, $19, $20, $21, $22, $23, $24)",
+                     $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)",
         )
         .bind(new_id())
         .bind(posting.company_id)
@@ -1308,6 +1569,9 @@ pub async fn record(conn: &mut PgConnection, posting: &Posting, taxes: &[Tax]) -
         .bind(&kept.region)
         .bind(kept.consumer)
         .bind(exemptions[index])
+        .bind(tax.quantity)
+        .bind(&tax.unit)
+        .bind(tax.unit_amount)
         .execute(&mut *conn)
         .await?;
     }
@@ -1346,6 +1610,11 @@ struct TaxEntryRow {
     region: Option<String>,
     /// The exemption certificate the sale was exempt under.
     exemption_id: Option<Uuid>,
+    /// For a levy per unit: the quantity charged, its unit and the amount
+    /// per unit.
+    quantity: Option<String>,
+    unit: Option<String>,
+    unit_amount: Option<String>,
 }
 
 #[async_trait]
@@ -1427,7 +1696,9 @@ impl Ledger for TaxLedger {
                 'direction', e.direction, 'rate', e.rate::text,
                 'base', e.base::text, 'amount', e.amount::text,
                 'country_code', e.country_code, 'region', e.region,
-                'exemption_id', e.exemption_id)
+                'exemption_id', e.exemption_id,
+                'quantity', e.quantity::text, 'unit', e.unit,
+                'unit_amount', e.unit_amount::text)
              FROM tax_entry e JOIN tax_code c ON c.id = e.tax_code_id
              WHERE e.posting_id = $1 ORDER BY e.line_no",
         )
@@ -1471,6 +1742,12 @@ struct ReportRow {
     /// Net purchases taxed with this code, and the tax vendors charged.
     paid_base: Decimal,
     paid: Decimal,
+    /// For a levy per unit: the unit, and the quantities the levy was
+    /// collected and paid on (credits and reversals below zero). Null for a
+    /// percent code.
+    unit: Option<String>,
+    collected_quantity: Option<Decimal>,
+    paid_quantity: Option<Decimal>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -1500,7 +1777,8 @@ impl Command for Report {
             "Tax by code for a company over a range of posting dates: the net amount taxed and \
              the tax, separately for tax collected from customers and tax paid to vendors. \
              Reversals count in the period they were posted in. With by_place, a row per code \
-             and place the goods went to. This is the raw material for a tax return, not the \
+             and place the goods went to. For a levy per unit the row also gives the quantities \
+             it was charged on, in its unit. This is the raw material for a tax return, not the \
              return of any country.",
         )
         .report("Tax report")
@@ -1523,7 +1801,14 @@ impl Command for Report {
                     COALESCE(sum(e.base) FILTER (WHERE e.direction = 'collected'), 0) AS collected_base,
                     COALESCE(sum(e.amount) FILTER (WHERE e.direction = 'collected'), 0) AS collected,
                     COALESCE(sum(e.base) FILTER (WHERE e.direction = 'paid'), 0) AS paid_base,
-                    COALESCE(sum(e.amount) FILTER (WHERE e.direction = 'paid'), 0) AS paid
+                    COALESCE(sum(e.amount) FILTER (WHERE e.direction = 'paid'), 0) AS paid,
+                    max(e.unit) AS unit,
+                    CASE WHEN bool_or(e.quantity IS NOT NULL) THEN COALESCE(
+                        sum(e.quantity) FILTER (WHERE e.direction = 'collected'), 0) END
+                        AS collected_quantity,
+                    CASE WHEN bool_or(e.quantity IS NOT NULL) THEN COALESCE(
+                        sum(e.quantity) FILTER (WHERE e.direction = 'paid'), 0) END
+                        AS paid_quantity
              FROM tax_entry e JOIN tax_code c ON c.id = e.tax_code_id
              WHERE e.company_id = $1 AND e.posting_date BETWEEN $2 AND $3
              GROUP BY c.id, 4, 5 ORDER BY c.code, 4, 5"

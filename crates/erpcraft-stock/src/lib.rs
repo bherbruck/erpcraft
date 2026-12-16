@@ -40,6 +40,10 @@ pub mod counts;
 mod locations;
 pub mod lots;
 pub mod units;
+pub mod lot_source;
+pub mod site_cost;
+pub mod hu;
+pub mod lot_status;
 
 pub use locations::{Locations, line_scopes, locations};
 pub use lots::{LineLot, LotQty, Tracking};
@@ -132,6 +136,41 @@ impl Module for StockModule {
                 name: "standard_cost_review",
                 sql: include_str!("../migrations/0015_standard_cost_review.sql"),
             },
+            Migration {
+                version: 16,
+                name: "handling_units",
+                sql: include_str!("../migrations/0016_handling_units.sql"),
+            },
+            Migration {
+                version: 17,
+                name: "lot_status",
+                sql: include_str!("../migrations/0017_lot_status.sql"),
+            },
+            Migration {
+                version: 18,
+                name: "lot_sources",
+                sql: include_str!("../migrations/0018_lot_sources.sql"),
+            },
+            Migration {
+                version: 19,
+                name: "site_standard_cost",
+                sql: include_str!("../migrations/0019_site_standard_cost.sql"),
+            },
+            Migration {
+                version: 20,
+                name: "lot_origin",
+                sql: include_str!("../migrations/0020_lot_origin.sql"),
+            },
+            Migration {
+                version: 21,
+                name: "cost_objects",
+                sql: include_str!("../migrations/0021_cost_objects.sql"),
+            },
+            Migration {
+                version: 22,
+                name: "hu_status_review",
+                sql: include_str!("../migrations/0022_hu_status_review.sql"),
+            },
         ]
     }
 
@@ -173,6 +212,7 @@ impl Module for StockModule {
             .not_approvable(),
             lots::policy(),
             counts::policy(),
+            lot_status::policy(),
         ]
     }
 
@@ -208,6 +248,18 @@ impl Module for StockModule {
                          while the item has no stock anywhere.",
                     ),
                 )
+                .field(FieldMeta::new("shelf_life_days", "Shelf life (days)", FieldType::Int).help(
+                    "A new lot that comes in without an expiry date expires this many days after \
+                     it was made, or else after the day it is created.",
+                ))
+                .field(
+                    FieldMeta::new(
+                        "new_lot_status",
+                        "New lots start",
+                        FieldType::options(&["released", "hold"]),
+                    )
+                    .help("hold: every new lot waits on hold until it is released (quarantine)."),
+                )
                 .field(FieldMeta::new("active", "Active", FieldType::Bool))
                 .field(created())
                 .order_by(&["code"])
@@ -234,6 +286,20 @@ impl Module for StockModule {
                     FieldMeta::new("attributes", "Attributes", FieldType::Json)
                         .help("Free attributes, such as the supplier's own lot number."),
                 )
+                .field(
+                    FieldMeta::new(
+                        "status",
+                        "Status",
+                        FieldType::options(&["released", "hold", "rejected"]),
+                    )
+                    .readonly()
+                    .help("Changed only with stock_lot.set_status, which records why."),
+                )
+                .field(FieldMeta::new("status_reason", "Why", FieldType::Text).readonly())
+                .field(
+                    FieldMeta::new("status_changed_at", "Status changed", FieldType::Timestamp)
+                        .readonly(),
+                )
                 .field(created())
                 .order_by(&["code"])
                 .search(&["code"])
@@ -242,6 +308,7 @@ impl Module for StockModule {
             costing::company_entity(),
             costing::item_entity(),
             costing::standard_entity(),
+            site_cost::entity(),
             EntityMeta::new("item_uom", "Unit of measure")
                 .field(
                     FieldMeta::new("item_id", "Item", FieldType::link("item"))
@@ -329,6 +396,14 @@ impl Module for StockModule {
                          steps of a transfer.",
                     ),
                 )
+                .field(FieldMeta::new("usable", "Usable", FieldType::Bool).help(
+                    "Goods here count as available and may be issued. Not usable: a quality \
+                     hold area; its goods can only be moved, written off or returned.",
+                ))
+                .field(FieldMeta::new("pickable", "Pickable", FieldType::Bool).help(
+                    "Goods here are proposed for picking. Not pickable: bulk reserve, still \
+                     available.",
+                ))
                 .field(FieldMeta::new("active", "Active", FieldType::Bool))
                 .field(created())
                 .order_by(&["code"])
@@ -392,11 +467,19 @@ impl Module for StockModule {
                     "Condition of the rule then",
                     FieldType::Text,
                 ))
+                .field(FieldMeta::new(
+                    "hu_id",
+                    "Handling unit",
+                    FieldType::link("stock_hu"),
+                ))
                 .field(created())
                 .order_by(&["created_at", "id"])
                 .read_only()
                 .company_field("company_id"),
         ]
+        .into_iter()
+        .chain(hu::entities())
+        .collect()
     }
 
     fn ledgers(&self) -> Vec<Arc<dyn Ledger>> {
@@ -411,6 +494,16 @@ impl Module for StockModule {
             command(lots::Proposal),
             command(lots::Trace),
             command(counts::Classify),
+            command(lot_source::RecordSources),
+            command(lot_source::RemoveSource),
+            command(lot_source::Sources),
+            command(lot_source::TraceSource),
+            command(hu::Create),
+            command(hu::Nest),
+            command(hu::Lookup),
+            command(hu::ForDocument),
+            command(lot_status::SetLotStatus),
+            command(lot_status::SetHuStatus),
         ]
     }
 }
@@ -435,6 +528,13 @@ pub struct StockLine {
     /// to the quantity: required for a tracked item, none otherwise
     /// ([`lots::resolve`] makes them from what a document line names).
     pub lots: Vec<LotQty>,
+    /// The handling unit (pallet, case, container) the goods go into or
+    /// come out of; `None` for loose stock. See [`hu`].
+    pub hu_id: Option<Uuid>,
+    /// The cost object the movement is for (a job, a project, a batch): the
+    /// id of a general-ledger dimension value, which the caller checks and
+    /// also states on the movement's ledger lines. `None`: none.
+    pub cost_object_id: Option<Uuid>,
 }
 
 /// A change in the value of what is on hand of an item in a warehouse,
@@ -574,6 +674,10 @@ pub struct StockEntry {
     /// (purchase price variance, production variances, `stock_variance`),
     /// a debit when positive.
     pub std_variance: Decimal,
+    /// The handling unit the goods went into or came out of.
+    pub hu_id: Option<Uuid>,
+    /// The cost object the movement is for, if any.
+    pub cost_object_id: Option<Uuid>,
 }
 
 impl StockEntry {
@@ -587,7 +691,7 @@ impl StockEntry {
 
 const ENTRY_COLUMNS: &str = "id, line_no, source_line_id, item_id, warehouse_id, qty, value, \
                              unit_cost, qty_after, value_after, variance, negative_rule_id, \
-                             std_variance";
+                             std_variance, hu_id, cost_object_id";
 
 // ------------------------------------------------------------- reservations
 
@@ -632,7 +736,10 @@ pub async fn reserve(
             .get(&(need.item_id, need.warehouse_id))
             .copied()
             .unwrap_or_default();
-        let free = (here - others).max(Decimal::ZERO);
+        // Goods held, rejected or where nothing may be used are not set
+        // aside.
+        let blocked = lot_status::blocked(&mut *conn, need.item_id, need.warehouse_id).await?;
+        let free = (here - blocked - others).max(Decimal::ZERO);
         let qty = need.qty.min(free).max(Decimal::ZERO);
         if qty.is_zero() {
             sqlx::query("DELETE FROM stock_reservation WHERE line_id = $1")
@@ -923,6 +1030,9 @@ pub async fn post(
         )
         .await?;
     }
+    // Goods held, rejected, expired or where nothing may be used, as the
+    // company's policy sees them.
+    lot_status::ask_issue(ctx, posting.company_id, posting.posting_date, lines, context).await?;
 
     // Loaded when the first line is short, so that a posting within what
     // is on hand asks nothing.
@@ -961,12 +1071,14 @@ pub async fn post(
     let mut entries: Vec<StockEntry> = sqlx::query_as(&format!(
         "INSERT INTO stock_entry (id, company_id, posting_id, line_no, source_line_id, item_id,
             warehouse_id, posting_date, qty, value, unit_cost, qty_after, value_after,
-            negative_rule_id, negative_facts)
+            negative_rule_id, negative_facts, hu_id, cost_object_id)
          SELECT r.id, $1, $2, r.line_no, r.source_line_id, r.item_id, r.warehouse_id, $3,
-            r.qty, r.value, 0, 0, 0, r.rule_id, r.facts::jsonb
+            r.qty, r.value, 0, 0, 0, r.rule_id, r.facts::jsonb, r.hu_id, r.cost_object_id
          FROM unnest($4::uuid[], $5::int4[], $6::uuid[], $7::uuid[], $8::uuid[],
-                     $9::numeric[], $10::numeric[], $11::uuid[], $12::text[])
-            AS r (id, line_no, source_line_id, item_id, warehouse_id, qty, value, rule_id, facts)
+                     $9::numeric[], $10::numeric[], $11::uuid[], $12::text[], $13::uuid[],
+                     $14::uuid[])
+            AS r (id, line_no, source_line_id, item_id, warehouse_id, qty, value, rule_id, facts,
+                  hu_id, cost_object_id)
          ORDER BY r.line_no
          RETURNING {ENTRY_COLUMNS}"
     ))
@@ -982,6 +1094,8 @@ pub async fn post(
     .bind(&values)
     .bind(&rule_ids)
     .bind(&facts)
+    .bind(lines.iter().map(|l| l.hu_id).collect::<Vec<_>>())
+    .bind(lines.iter().map(|l| l.cost_object_id).collect::<Vec<_>>())
     .fetch_all(&mut *ctx.conn)
     .await?;
     // Returned in the order given, by their numbers.
@@ -1368,6 +1482,10 @@ struct OnHandRow {
     /// Whether the warehouse holds goods in transit.
     transit: bool,
     qty: Decimal,
+    /// Of the quantity, what may not be used: goods of lots or handling
+    /// units on hold or rejected, or everything in a warehouse that is not
+    /// usable.
+    blocked: Decimal,
     /// Absent for a caller from whom the value of stock entries is withheld.
     value: Option<Decimal>,
     /// Value divided by quantity: what the next issue goes out at. For a
@@ -1400,7 +1518,8 @@ impl Command for OnHand {
              still equals the inventory accounts. Values are left out for a caller from whom \
              the value of stock entries is withheld. warehouse_id takes the locations inside \
              the warehouse with it; site_id gives one site's warehouses; transit true gives \
-             the goods on their way between sites.",
+             the goods on their way between sites. blocked is what of the quantity may not \
+             be used: held or rejected lots and handling units, warehouses not usable.",
         )
         .report("Stock on hand")
         .permission("stock_entry:read")
@@ -1424,6 +1543,7 @@ impl Command for OnHand {
                     CASE WHEN $5 THEN i.name END AS item_name, i.uom,
                     l.warehouse_id, CASE WHEN $6 THEN w.code END AS warehouse_code,
                     w.site_id, w.transit, l.qty,
+                    COALESCE(stock_blocked_qty(l.item_id, l.warehouse_id), 0) AS blocked,
                     CASE WHEN $4 THEN l.value END AS value,
                     CASE WHEN $4 THEN round(l.value / l.qty, 6) END AS average_cost
              FROM stock_level l

@@ -138,6 +138,11 @@ impl Module for PurchasingModule {
                 name: "expected_date",
                 sql: include_str!("../migrations/0016_expected_date.sql"),
             },
+            Migration {
+                version: 17,
+                name: "cost_objects",
+                sql: include_str!("../migrations/0017_cost_objects.sql"),
+            },
         ]
     }
 
@@ -1438,6 +1443,10 @@ struct ReceiptLineInput {
     qty: Decimal,
     #[serde(default)]
     lots: Vec<LineLot>,
+    /// The cost object the goods are received for.
+    cost_object_id: Option<Uuid>,
+    /// The handling unit the goods are received into.
+    hu_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -1447,11 +1456,43 @@ struct ReceiptLine {
     order_line_id: Uuid,
     qty: Decimal,
     value: Option<Decimal>,
+    cost_object_id: Option<Uuid>,
+}
+
+/// The cost object goods of an order line were received for: that of its
+/// latest posted receipt (the one its receipts share, when they agree).
+/// Their returns and the price variances of their invoices go to it too.
+pub(crate) async fn received_for(
+    conn: &mut PgConnection,
+    order_line_id: Uuid,
+) -> Result<Option<Uuid>> {
+    let found: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT r.cost_object_id FROM purchase_receipt_line r
+         JOIN document d ON d.id = r.document_id
+         WHERE r.order_line_id = $1 AND d.status = 'posted'
+         ORDER BY d.doc_date DESC, d.created_at DESC, r.line_no DESC
+         LIMIT 1",
+    )
+    .bind(order_line_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(found.flatten())
+}
+
+/// `line` stating the cost object `value`, when there is one.
+pub(crate) fn for_cost_object(line: GlLine, value: Option<Uuid>) -> GlLine {
+    match value {
+        Some(value) => GlLine {
+            dimensions: erpcraft_gl::Dimensions::Stated(vec![value]),
+            ..line
+        },
+        None => line,
+    }
 }
 
 async fn receipt_lines(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<ReceiptLine>> {
     let lines = sqlx::query_as(
-        "SELECT id, line_no, order_line_id, qty, value FROM purchase_receipt_line
+        "SELECT id, line_no, order_line_id, qty, value, cost_object_id FROM purchase_receipt_line
          WHERE document_id = $1 ORDER BY line_no",
     )
     .bind(document_id)
@@ -1773,6 +1814,8 @@ impl DocumentHandler for PurchaseReceipt {
                         .money()
                         .readonly(),
                     lots::field(),
+                    erpcraft_gl::cost_object_field(),
+                    erpcraft_stock::hu::field(),
                 ],
             }],
             states: states(StateMeta::editable("draft", "Draft")),
@@ -1825,6 +1868,22 @@ impl DocumentHandler for PurchaseReceipt {
         state_rate(ctx, "purchase_receipt", doc, body.fx_rate).await?;
         let ids: Vec<Uuid> = body.lines.iter().map(|l| l.order_line_id).collect();
         check_order_lines(ctx, body.purchase_order_id, &ids).await?;
+        for (index, line) in body.lines.iter().enumerate() {
+            if let Some(refusal) = erpcraft_gl::cost_object_refusal(
+                &mut *ctx.conn,
+                doc.company_id,
+                line.cost_object_id,
+            )
+            .await?
+            {
+                return Err(Error::line(
+                    "lines",
+                    index + 1,
+                    Some("cost_object_id"),
+                    &refusal,
+                ));
+            }
+        }
 
         let line_ids = document::line_ids(
             &mut *ctx.conn,
@@ -1841,10 +1900,11 @@ impl DocumentHandler for PurchaseReceipt {
         if !body.lines.is_empty() {
             let line_nos: Vec<i32> = (1..=body.lines.len() as i32).collect();
             sqlx::query(
-                "INSERT INTO purchase_receipt_line (id, document_id, line_no, order_line_id, qty)
-                 SELECT r.id, $1, r.line_no, r.order_line_id, r.qty
-                 FROM unnest($2::uuid[], $3::int4[], $4::uuid[], $5::numeric[])
-                    AS r (id, line_no, order_line_id, qty)",
+                "INSERT INTO purchase_receipt_line (id, document_id, line_no, order_line_id, qty,
+                    cost_object_id)
+                 SELECT r.id, $1, r.line_no, r.order_line_id, r.qty, r.cost_object_id
+                 FROM unnest($2::uuid[], $3::int4[], $4::uuid[], $5::numeric[], $6::uuid[])
+                    AS r (id, line_no, order_line_id, qty, cost_object_id)",
             )
             .bind(doc.id)
             .bind(&line_ids)
@@ -1856,6 +1916,12 @@ impl DocumentHandler for PurchaseReceipt {
                     .collect::<Vec<_>>(),
             )
             .bind(body.lines.iter().map(|line| line.qty).collect::<Vec<_>>())
+            .bind(
+                body.lines
+                    .iter()
+                    .map(|line| line.cost_object_id)
+                    .collect::<Vec<_>>(),
+            )
             .execute(&mut *ctx.conn)
             .await?;
         }
@@ -1865,6 +1931,26 @@ impl DocumentHandler for PurchaseReceipt {
             .map(|(id, line)| (*id, line.lots.as_slice()))
             .collect();
         lots::save(&mut *ctx.conn, doc.id, &named).await?;
+        let hus: Vec<(Uuid, erpcraft_stock::hu::LineHu)> = line_ids
+            .iter()
+            .zip(&body.lines)
+            .map(|(id, line)| {
+                (
+                    *id,
+                    erpcraft_stock::hu::LineHu {
+                        hu_id: line.hu_id,
+                        to_hu_id: None,
+                    },
+                )
+            })
+            .collect();
+        erpcraft_stock::hu::check(
+            &mut *ctx.conn,
+            doc.company_id,
+            &hus.iter().map(|(_, h)| *h).collect::<Vec<_>>(),
+        )
+        .await?;
+        erpcraft_stock::hu::save(&mut *ctx.conn, doc.id, &hus).await?;
         Ok(())
     }
 
@@ -1901,6 +1987,7 @@ impl DocumentHandler for PurchaseReceipt {
             "lines": receipt_lines(conn, doc.id).await?,
         });
         lots::attach(conn, doc.id, &mut body, "lines").await?;
+        erpcraft_stock::hu::attach(conn, doc.id, &mut body, "lines", false).await?;
         Ok(body)
     }
 }
@@ -1986,6 +2073,7 @@ impl Command for PostReceipt {
         .fetch_one(&mut *ctx.conn)
         .await?;
         let named = lots::of_document(&mut *ctx.conn, doc.id).await?;
+        let hus = erpcraft_stock::hu::of_document(&mut *ctx.conn, doc.id).await?;
         let mut movements = vec![];
         // The inventory account of each line, by what is received where.
         let mut inventory = vec![];
@@ -2008,8 +2096,8 @@ impl Command for PostReceipt {
             );
             // Over the order by no more than the company's tolerance is
             // accepted without asking whether it may be.
-            let received_before = ordered.qty_received
-                + taken.get(&line.order_line_id).copied().unwrap_or_default();
+            let received_before =
+                ordered.qty_received + taken.get(&line.order_line_id).copied().unwrap_or_default();
             *taken.entry(line.order_line_id).or_default() += line.qty;
             let over_by = policy::over_by(ordered.qty, received_before, line.qty);
             let tolerated = if over_by > Decimal::ZERO {
@@ -2094,6 +2182,8 @@ impl Command for PostReceipt {
                 cost: Some(cost),
                 source_line_id: Some(line.id),
                 lots,
+                hu_id: hus.get(&line.id).and_then(|h| h.hu_id),
+                cost_object_id: line.cost_object_id,
             });
         }
 
@@ -2110,6 +2200,15 @@ impl Command for PostReceipt {
         let mut gl = vec![];
         let mut values = vec![];
         for ((line, entry), inventory) in lines.iter().zip(&entries).zip(inventory) {
+            // The stock-value side carries the line's cost object; what is
+            // owed to the vendor does not.
+            let for_cost_object = |gl_line: GlLine| match line.cost_object_id {
+                Some(value) => GlLine {
+                    dimensions: erpcraft_gl::Dimensions::Stated(vec![value]),
+                    ..gl_line
+                },
+                None => gl_line,
+            };
             // What the goods cost is owed, whatever part of it became
             // stock value.
             let cost = entry.cost();
@@ -2138,7 +2237,12 @@ impl Command for PostReceipt {
                 ));
             }
             if !entry.value.is_zero() {
-                gl.push(gl_line(inventory, entry.value, Decimal::ZERO, line.id));
+                gl.push(for_cost_object(gl_line(
+                    inventory,
+                    entry.value,
+                    Decimal::ZERO,
+                    line.id,
+                )));
             }
             // Goods that arrived on stock below zero: the part of their
             // cost that differs from what the missing goods left for.
@@ -2150,12 +2254,12 @@ impl Command for PostReceipt {
                     &[("item", entry.item_id), ("warehouse", entry.warehouse_id)],
                 )
                 .await?;
-                gl.push(gl_line(
+                gl.push(for_cost_object(gl_line(
                     account,
                     entry.variance.max(Decimal::ZERO),
                     (-entry.variance).max(Decimal::ZERO),
                     line.id,
-                ));
+                )));
             }
             if !owed.is_zero() {
                 gl.push(gl_line(
@@ -2787,18 +2891,22 @@ impl DocumentHandler for VendorInvoice {
             let on_line = match (uuid(&line["tax_code_id"]), decimal(&line["tax_amount"])) {
                 (None, _) => Some(Decimal::ZERO),
                 (Some(_), Some(recorded)) => Some(recorded),
-                (Some(code), None) if doc.status == "draft" => erpcraft_tax::estimate(
-                    &mut *conn,
-                    doc.company_id,
-                    code,
-                    Direction::Paid,
-                    charged,
-                    line_id,
-                    conversion.as_ref(),
-                )
-                .await
-                .ok()
-                .map(|taxes| erpcraft_tax::Tax::total(&taxes)),
+                (Some(code), None) if doc.status == "draft" => {
+                    let measure = body_line_measure(&mut *conn, line).await?;
+                    erpcraft_tax::estimate_measured(
+                        &mut *conn,
+                        doc.company_id,
+                        code,
+                        Direction::Paid,
+                        charged,
+                        Some(&measure),
+                        line_id,
+                        conversion.as_ref(),
+                    )
+                    .await
+                    .ok()
+                    .map(|taxes| erpcraft_tax::Tax::total(&taxes))
+                }
                 (Some(_), None) => None,
             };
             tax = match (tax, on_line) {
@@ -3280,14 +3388,19 @@ impl Command for PostInvoice {
                             ));
                         }
                         // The vendor charged more than the goods were
-                        // received for: a cost. Less: a gain.
+                        // received for: a cost. Less: a gain. It goes to
+                        // the cost object they were received for.
                         let variance = charged_value - value;
                         if !variance.is_zero() {
-                            gl.push(gl_line(
-                                accounts.price_variance_account_id,
-                                variance.max(Decimal::ZERO),
-                                (-variance).max(Decimal::ZERO),
-                                line.id,
+                            let cost_object = received_for(&mut *ctx.conn, order_line_id).await?;
+                            gl.push(for_cost_object(
+                                gl_line(
+                                    accounts.price_variance_account_id,
+                                    variance.max(Decimal::ZERO),
+                                    (-variance).max(Decimal::ZERO),
+                                    line.id,
+                                ),
+                                cost_object,
                             ));
                         }
                     } else {
@@ -3345,17 +3458,34 @@ impl Command for PostInvoice {
             owed_value += charged_value;
             // Tax comes on top of the net amount and is owed with it.
             if let Some(code) = line.tax_code_id {
+                // What the line is a quantity of, for a levy per unit.
+                let measure = match line.order_line_id.and_then(|id| order_lines.get(&id)) {
+                    Some(ordered) => erpcraft_tax::Measure {
+                        qty: line.qty,
+                        uom: ordered.uom.clone(),
+                        factor: ordered.factor,
+                        item_id: ordered.item_id,
+                    },
+                    None => erpcraft_tax::Measure {
+                        qty: line.qty,
+                        uom: None,
+                        factor: Decimal::ONE,
+                        item_id: None,
+                    },
+                };
                 // One tax per component of a group, each to its own account.
-                let line_taxes = erpcraft_tax::quote(
+                let line_taxes = erpcraft_tax::quote_measured(
                     ctx,
                     doc.company_id,
                     code,
                     Direction::Paid,
                     charged,
+                    Some(&measure),
                     Some(line.id),
                     conversion.as_ref(),
                 )
-                .await?;
+                .await
+                .map_err(|e| e.with_line("lines", line.line_no as usize))?;
                 tax_amounts.push(Some(erpcraft_tax::Tax::total(&line_taxes)));
                 for tax in line_taxes {
                     if tax.self_assessed {
@@ -3612,15 +3742,17 @@ pub(crate) async fn fill_draft_lines(
                 net
             }
         };
+        let measure = body_line_measure(&mut *conn, line).await?;
         if let Some(direction) = direction
             && line["tax_amount"].is_null()
             && let Some(code) = uuid(&line["tax_code_id"])
-            && let Ok(taxes) = erpcraft_tax::estimate(
+            && let Ok(taxes) = erpcraft_tax::estimate_measured(
                 &mut *conn,
                 doc.company_id,
                 code,
                 direction,
                 net,
+                Some(&measure),
                 uuid(&line["id"]),
                 conversion.as_ref(),
             )
@@ -3630,4 +3762,38 @@ pub(crate) async fn fill_draft_lines(
         }
     }
     Ok(())
+}
+
+/// What a line of a body is a quantity of, for a levy per unit: its
+/// quantity, in the unit of the order line it follows when it follows one.
+pub(crate) async fn body_line_measure(
+    conn: &mut PgConnection,
+    line: &Value,
+) -> Result<erpcraft_tax::Measure> {
+    use document::body::{decimal, uuid};
+    let qty = decimal(&line["qty"]).unwrap_or_default();
+    let ordered: Option<(Option<Uuid>, Option<String>, Decimal)> =
+        match uuid(&line["order_line_id"]) {
+            Some(id) => {
+                sqlx::query_as("SELECT item_id, uom, factor FROM purchase_order_line WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+            }
+            None => None,
+        };
+    Ok(match ordered {
+        Some((item_id, uom, factor)) => erpcraft_tax::Measure {
+            qty,
+            uom,
+            factor,
+            item_id,
+        },
+        None => erpcraft_tax::Measure {
+            qty,
+            uom: None,
+            factor: Decimal::ONE,
+            item_id: None,
+        },
+    })
 }

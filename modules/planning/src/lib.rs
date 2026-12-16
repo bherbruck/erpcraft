@@ -265,7 +265,9 @@ pub struct AvailabilityRow {
     pub warehouse_id: Uuid,
     /// Absent for a caller who may not read warehouses.
     pub warehouse_code: Option<String>,
-    /// In the warehouse now.
+    /// In the warehouse now and usable: goods of lots or handling units on
+    /// hold or rejected, and goods in a warehouse that is not usable, are
+    /// left out.
     pub on_hand: Decimal,
     /// Of what is on hand, what is set aside for particular open sales
     /// order lines and released production orders (stock reservations).
@@ -359,7 +361,9 @@ pub async fn availability(
         ctx.require(right, company)?;
     }
     let on_hand: Vec<(Uuid, Uuid, Decimal)> = sqlx::query_as(
-        "SELECT l.item_id, l.warehouse_id, l.qty FROM stock_level l
+        "SELECT l.item_id, l.warehouse_id,
+                l.qty - COALESCE(stock_blocked_qty(l.item_id, l.warehouse_id), 0)
+         FROM stock_level l
          JOIN warehouse w ON w.id = l.warehouse_id
          WHERE l.company_id = $1 AND l.qty <> 0 AND NOT w.transit",
     )

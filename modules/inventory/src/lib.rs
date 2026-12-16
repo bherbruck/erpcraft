@@ -25,6 +25,7 @@ const STOCK_ADJUSTMENT: &str = "stock_adjustment";
 const STOCK_TRANSFER: &str = "stock_transfer";
 
 mod count;
+mod hu;
 mod transit;
 
 pub use transit::{InTransit, in_transit};
@@ -81,6 +82,16 @@ impl Module for InventoryModule {
                 name: "units",
                 sql: include_str!("../migrations/0007_units.sql"),
             },
+            Migration {
+                version: 8,
+                name: "cost_objects",
+                sql: include_str!("../migrations/0008_cost_objects.sql"),
+            },
+            Migration {
+                version: 9,
+                name: "handling_units",
+                sql: include_str!("../migrations/0009_handling_units.sql"),
+            },
         ]
     }
 
@@ -94,6 +105,7 @@ impl Module for InventoryModule {
             Arc::new(StockTransfer),
             Arc::new(transit::TransferReceipt),
             Arc::new(count::StockCount),
+            Arc::new(hu::HuMovement),
         ]
     }
 
@@ -129,6 +141,9 @@ impl Module for InventoryModule {
             command(count::Post),
             command(count::Cancel),
             command(count::Propose),
+            command(hu::Pack),
+            command(hu::Unpack),
+            command(hu::Move),
         ]
     }
 }
@@ -158,6 +173,10 @@ struct LineInput {
     uom: Option<String>,
     #[serde(default)]
     lots: Vec<LineLot>,
+    /// The cost object the stock is issued to or received from.
+    cost_object_id: Option<Uuid>,
+    /// The handling unit the goods come out of or go into.
+    hu_id: Option<Uuid>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -171,6 +190,7 @@ struct Line {
     unit_cost: Option<Decimal>,
     uom: Option<String>,
     factor: Decimal,
+    cost_object_id: Option<Uuid>,
 }
 
 impl Line {
@@ -185,6 +205,7 @@ impl Line {
             "unit_cost": self.unit_cost,
             "uom": self.uom,
             "factor": self.factor,
+            "cost_object_id": self.cost_object_id,
         })
     }
 }
@@ -205,7 +226,7 @@ async fn load_header(conn: &mut PgConnection, document_id: Uuid) -> Result<Heade
 
 async fn load_lines(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<Line>> {
     let lines = sqlx::query_as(
-        "SELECT id, line_no, item_id, warehouse_id, qty, unit_cost, uom, factor
+        "SELECT id, line_no, item_id, warehouse_id, qty, unit_cost, uom, factor, cost_object_id
          FROM stock_adjustment_line WHERE document_id = $1 ORDER BY line_no",
     )
     .bind(document_id)
@@ -246,6 +267,8 @@ impl DocumentHandler for StockAdjustment {
                     uom_field(),
                     factor_field(),
                     lots::field(),
+                    erpcraft_gl::cost_object_field(),
+                    erpcraft_stock::hu::field(),
                 ],
             }],
             states: vec![
@@ -315,6 +338,12 @@ impl DocumentHandler for StockAdjustment {
                 "the offset account must belong to the document's company",
             ));
         }
+        check_cost_objects(
+            ctx,
+            doc,
+            body.lines.iter().map(|l| l.cost_object_id).collect(),
+        )
+        .await?;
 
         sqlx::query(
             "INSERT INTO stock_adjustment (document_id, offset_account_id)
@@ -342,12 +371,13 @@ impl DocumentHandler for StockAdjustment {
             let line_nos: Vec<i32> = (1..=body.lines.len() as i32).collect();
             sqlx::query(
                 "INSERT INTO stock_adjustment_line (id, document_id, line_no, item_id, warehouse_id, qty,
-                    unit_cost, uom, factor)
+                    unit_cost, uom, factor, cost_object_id)
                  SELECT r.id, $1, r.line_no, r.item_id, r.warehouse_id, r.qty, r.unit_cost, r.uom,
-                    r.factor
+                    r.factor, r.cost_object_id
                  FROM unnest($2::uuid[], $3::int4[], $4::uuid[], $5::uuid[], $6::numeric[], $7::numeric[],
-                             $8::text[], $9::numeric[])
-                    AS r (id, line_no, item_id, warehouse_id, qty, unit_cost, uom, factor)",
+                             $8::text[], $9::numeric[], $10::uuid[])
+                    AS r (id, line_no, item_id, warehouse_id, qty, unit_cost, uom, factor,
+                          cost_object_id)",
             )
             .bind(doc.id)
             .bind(&ids)
@@ -358,6 +388,7 @@ impl DocumentHandler for StockAdjustment {
             .bind(body.lines.iter().map(|line| line.unit_cost).collect::<Vec<_>>())
             .bind(units.iter().map(|u| u.uom.clone()).collect::<Vec<_>>())
             .bind(units.iter().map(|u| u.factor).collect::<Vec<_>>())
+            .bind(body.lines.iter().map(|line| line.cost_object_id).collect::<Vec<_>>())
             .execute(&mut *ctx.conn)
             .await?;
         }
@@ -367,6 +398,26 @@ impl DocumentHandler for StockAdjustment {
             .map(|(id, line)| (*id, line.lots.as_slice()))
             .collect();
         lots::save(&mut *ctx.conn, doc.id, &named).await?;
+        let hus: Vec<(Uuid, erpcraft_stock::hu::LineHu)> = ids
+            .iter()
+            .zip(&body.lines)
+            .map(|(id, line)| {
+                (
+                    *id,
+                    erpcraft_stock::hu::LineHu {
+                        hu_id: line.hu_id,
+                        to_hu_id: None,
+                    },
+                )
+            })
+            .collect();
+        erpcraft_stock::hu::check(
+            &mut *ctx.conn,
+            doc.company_id,
+            &hus.iter().map(|(_, h)| *h).collect::<Vec<_>>(),
+        )
+        .await?;
+        erpcraft_stock::hu::save(&mut *ctx.conn, doc.id, &hus).await?;
         Ok(())
     }
 
@@ -389,8 +440,41 @@ impl DocumentHandler for StockAdjustment {
             "lines": lines,
         });
         lots::attach(conn, doc.id, &mut body, "lines").await?;
+        erpcraft_stock::hu::attach(conn, doc.id, &mut body, "lines", false).await?;
         Ok(body)
     }
+}
+
+/// Check the cost objects lines name: each an active dimension value of
+/// the document's company.
+async fn check_cost_objects(
+    ctx: &mut Ctx<'_>,
+    doc: &Document,
+    cost_objects: Vec<Option<Uuid>>,
+) -> Result<()> {
+    for (index, cost_object) in cost_objects.into_iter().enumerate() {
+        if let Some(refusal) =
+            erpcraft_gl::cost_object_refusal(&mut *ctx.conn, doc.company_id, cost_object).await?
+        {
+            return Err(Error::line(
+                "lines",
+                index + 1,
+                Some("cost_object_id"),
+                &refusal,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The cost object of each document line, from the stock entries it moved.
+fn cost_objects_of(
+    entries: &[erpcraft_stock::StockEntry],
+) -> std::collections::HashMap<Uuid, Uuid> {
+    entries
+        .iter()
+        .filter_map(|e| Some((e.source_line_id?, e.cost_object_id?)))
+        .collect()
 }
 
 /// The unit field of a line: a unit of its item, the stock unit by default.
@@ -528,6 +612,10 @@ async fn inventory_account(
 /// different accounts or with other dimension values (another site);
 /// a variance where the destination stood below zero goes to
 /// `stock_variance`. Returns the value that moved.
+///
+/// `cost_object` is what the goods arrive for: it goes on the arriving
+/// movement and its ledger lines, and makes the value move in the general
+/// ledger even on one account.
 #[allow(clippy::too_many_arguments)]
 async fn move_stock(
     ctx: &mut Ctx<'_>,
@@ -539,6 +627,8 @@ async fn move_stock(
     qty: Decimal,
     lots: &[LotQty],
     (from, to): (Uuid, Uuid),
+    cost_object: Option<Uuid>,
+    hus: erpcraft_stock::hu::LineHu,
     gl: &mut Vec<GlLine>,
 ) -> Result<Decimal> {
     let leaves = inventory_account(ctx, doc, item_id, from).await?;
@@ -553,33 +643,49 @@ async fn move_stock(
         scopes.push(("account", account));
         scopes
     };
-    let leaves_dims = erpcraft_gl::dimension_for(
+    let leaves_dims = erpcraft_gl::dimension_for_on(
         &mut *ctx.conn,
         doc.company_id,
         &with_account(&from_scopes, leaves),
+        posting.posting_date,
     )
     .await?;
-    let arrives_dims = erpcraft_gl::dimension_for(
+    let arrives_dims = erpcraft_gl::dimension_for_on(
         &mut *ctx.conn,
         doc.company_id,
         &with_account(&to_scopes, arrives),
+        posting.posting_date,
     )
     .await?;
-    let movement = |warehouse_id, qty, cost| StockLine {
+    let movement = |warehouse_id, qty, cost, cost_object_id, hu_id| StockLine {
         item_id,
         warehouse_id,
         qty,
         cost,
         source_line_id: Some(source_line_id),
         lots: lots.to_vec(),
+        hu_id,
+        cost_object_id,
     };
-    let out = erpcraft_stock::post(ctx, posting, &[movement(from, -qty, None)], "transfer").await?;
+    let out = erpcraft_stock::post(
+        ctx,
+        posting,
+        &[movement(from, -qty, None, None, hus.hu_id)],
+        "transfer",
+    )
+    .await?;
     // What left is what arrives, to the cent.
     let value = -out[0].value;
     let arrived = erpcraft_stock::post(
         ctx,
         posting,
-        &[movement(to, qty, Some(Cost::Total(value)))],
+        &[movement(
+            to,
+            qty,
+            Some(Cost::Total(value)),
+            cost_object,
+            hus.to_hu_id,
+        )],
         "transfer",
     )
     .await?;
@@ -589,15 +695,28 @@ async fn move_stock(
     // beyond the destination's standard.
     let variance = arrived[0].variance + arrived[0].std_variance;
     let source = Some(source_line_id);
-    if leaves != arrives || leaves_dims != arrives_dims {
-        gl.extend(signed(arrives, arrived[0].value, source).map(|l| l.about(&to_scopes)));
+    // The arriving side's lines carry the cost object.
+    let for_cost_object = |line: GlLine| match cost_object {
+        Some(value) => GlLine {
+            dimensions: erpcraft_gl::Dimensions::Stated(vec![value]),
+            ..line
+        },
+        None => line,
+    };
+    if leaves != arrives || leaves_dims != arrives_dims || cost_object.is_some() {
+        gl.extend(
+            signed(arrives, arrived[0].value, source)
+                .map(|l| for_cost_object(l.about(&to_scopes))),
+        );
         gl.extend(signed(leaves, -value, source).map(|l| l.about(&from_scopes)));
     } else {
         gl.extend(signed(arrives, -variance, source).map(|l| l.about(&to_scopes)));
     }
     if !variance.is_zero() {
         let account = variance_account(ctx, doc, item_id, to).await?;
-        gl.extend(signed(account, variance, source).map(|l| l.about(&to_scopes)));
+        gl.extend(
+            signed(account, variance, source).map(|l| for_cost_object(l.about(&to_scopes))),
+        );
     }
     Ok(value)
 }
@@ -656,15 +775,25 @@ impl Command for PostAdjustment {
             ));
         }
         let named = lots::of_document(&mut *ctx.conn, doc.id).await?;
+        let hus = erpcraft_stock::hu::of_document(&mut *ctx.conn, doc.id).await?;
         let decimals = company::currency_decimals(&mut *ctx.conn, doc.company_id).await?;
         let mut movements: Vec<StockLine> = vec![];
         for line in &lines {
+            let hu_id = hus.get(&line.id).and_then(|h| h.hu_id);
+            // Going out of an HU, a tracked item's lots default to its own.
+            let given = named.get(&line.id).map_or(&[][..], Vec::as_slice);
+            let given = if line.qty.is_sign_negative() {
+                erpcraft_stock::hu::default_lots(&mut *ctx.conn, hu_id, line.item_id, line.qty, given)
+                    .await?
+            } else {
+                given.to_vec()
+            };
             let lots = lots::resolve(
                 &mut *ctx.conn,
                 doc.company_id,
                 line.item_id,
                 line.qty,
-                named.get(&line.id).map_or(&[][..], Vec::as_slice),
+                &given,
                 lots::At {
                     collection: "lines",
                     line_no: line.line_no as usize,
@@ -688,6 +817,8 @@ impl Command for PostAdjustment {
                 cost,
                 source_line_id: Some(line.id),
                 lots,
+                hu_id,
+                cost_object_id: line.cost_object_id,
             });
         }
 
@@ -718,6 +849,7 @@ impl Command for PostAdjustment {
         if !gl.is_empty() {
             let scopes = erpcraft_stock::line_scopes(&mut *ctx.conn, &entries).await?;
             erpcraft_gl::add_scopes(&mut gl, &scopes, &[]);
+            erpcraft_gl::add_cost_objects(&mut gl, &cost_objects_of(&entries));
             erpcraft_gl::post(ctx, &posting, &gl).await?;
         }
 
@@ -807,6 +939,12 @@ struct TransferLineInput {
     uom: Option<String>,
     #[serde(default)]
     lots: Vec<LineLot>,
+    /// The cost object the goods arrive for.
+    cost_object_id: Option<Uuid>,
+    /// The handling unit the goods leave.
+    hu_id: Option<Uuid>,
+    /// The handling unit the goods arrive in.
+    to_hu_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -815,6 +953,7 @@ struct TransferLine {
     line_no: i32,
     item_id: Uuid,
     qty: Decimal,
+    cost_object_id: Option<Uuid>,
 }
 
 /// The source, the destination and the transit warehouse of a transfer.
@@ -837,7 +976,7 @@ async fn load_transfer_lines(
     document_id: Uuid,
 ) -> Result<Vec<TransferLine>> {
     let lines = sqlx::query_as(
-        "SELECT id, line_no, item_id, qty FROM stock_transfer_line
+        "SELECT id, line_no, item_id, qty, cost_object_id FROM stock_transfer_line
          WHERE document_id = $1 ORDER BY line_no",
     )
     .bind(document_id)
@@ -904,6 +1043,9 @@ impl DocumentHandler for StockTransfer {
                     uom_field(),
                     factor_field(),
                     lots::field(),
+                    erpcraft_gl::cost_object_field(),
+                    erpcraft_stock::hu::field(),
+                    erpcraft_stock::hu::to_field(),
                 ],
             }],
             states: vec![
@@ -970,6 +1112,15 @@ impl DocumentHandler for StockTransfer {
                     "the quantity must be more than zero",
                 ));
             }
+            if body.transit_warehouse_id.is_some() && line.to_hu_id.is_some() {
+                return Err(Error::line(
+                    "lines",
+                    index + 1,
+                    Some("to_hu_id"),
+                    "goods shipped through a transit warehouse travel loose: leave out the \
+                     handling unit they go into, and pack them where they arrive",
+                ));
+            }
             lots::check("lines", index + 1, &line.lots)?;
         }
         let units = line_units(
@@ -993,6 +1144,12 @@ impl DocumentHandler for StockTransfer {
             &body.from_warehouse_id,
             &body.to_warehouse_id,
             body.transit_warehouse_id,
+        )
+        .await?;
+        check_cost_objects(
+            ctx,
+            doc,
+            body.lines.iter().map(|l| l.cost_object_id).collect(),
         )
         .await?;
 
@@ -1027,11 +1184,11 @@ impl DocumentHandler for StockTransfer {
             let line_nos: Vec<i32> = (1..=body.lines.len() as i32).collect();
             sqlx::query(
                 "INSERT INTO stock_transfer_line (id, document_id, line_no, item_id, qty, uom,
-                    factor)
-                 SELECT r.id, $1, r.line_no, r.item_id, r.qty, r.uom, r.factor
+                    factor, cost_object_id)
+                 SELECT r.id, $1, r.line_no, r.item_id, r.qty, r.uom, r.factor, r.cost_object_id
                  FROM unnest($2::uuid[], $3::int4[], $4::uuid[], $5::numeric[], $6::text[],
-                             $7::numeric[])
-                    AS r (id, line_no, item_id, qty, uom, factor)",
+                             $7::numeric[], $8::uuid[])
+                    AS r (id, line_no, item_id, qty, uom, factor, cost_object_id)",
             )
             .bind(doc.id)
             .bind(&ids)
@@ -1045,6 +1202,7 @@ impl DocumentHandler for StockTransfer {
             .bind(units.iter().map(|u| u.stock_qty).collect::<Vec<_>>())
             .bind(units.iter().map(|u| u.uom.clone()).collect::<Vec<_>>())
             .bind(units.iter().map(|u| u.factor).collect::<Vec<_>>())
+            .bind(body.lines.iter().map(|line| line.cost_object_id).collect::<Vec<_>>())
             .execute(&mut *ctx.conn)
             .await?;
         }
@@ -1054,6 +1212,26 @@ impl DocumentHandler for StockTransfer {
             .map(|(id, line)| (*id, line.lots.as_slice()))
             .collect();
         lots::save(&mut *ctx.conn, doc.id, &named).await?;
+        let hus: Vec<(Uuid, erpcraft_stock::hu::LineHu)> = ids
+            .iter()
+            .zip(&body.lines)
+            .map(|(id, line)| {
+                (
+                    *id,
+                    erpcraft_stock::hu::LineHu {
+                        hu_id: line.hu_id,
+                        to_hu_id: line.to_hu_id,
+                    },
+                )
+            })
+            .collect();
+        erpcraft_stock::hu::check(
+            &mut *ctx.conn,
+            doc.company_id,
+            &hus.iter().map(|(_, h)| *h).collect::<Vec<_>>(),
+        )
+        .await?;
+        erpcraft_stock::hu::save(&mut *ctx.conn, doc.id, &hus).await?;
         Ok(())
     }
 
@@ -1089,6 +1267,7 @@ impl DocumentHandler for StockTransfer {
             "lines": transit::lines_with_progress(conn, doc.id).await?,
         });
         lots::attach(conn, doc.id, &mut body, "lines").await?;
+        erpcraft_stock::hu::attach(conn, doc.id, &mut body, "lines", true).await?;
         Ok(body)
     }
 }
@@ -1161,18 +1340,57 @@ impl Command for PostTransfer {
         let places = erpcraft_stock::locations(&mut *ctx.conn, [from, to]).await?;
 
         let named = lots::of_document(&mut *ctx.conn, doc.id).await?;
+        let hus = erpcraft_stock::hu::of_document(&mut *ctx.conn, doc.id).await?;
         let mut gl = vec![];
         for line in &lines {
+            let line_hu = hus.get(&line.id).copied().unwrap_or_default();
+            // Shipped: the goods travel loose, and arrive as the receipt
+            // says; a handling unit to arrive in is not kept on the way.
+            if through.is_some() && line_hu.to_hu_id.is_some() {
+                return Err(Error::line(
+                    "lines",
+                    line.line_no as usize,
+                    Some("to_hu_id"),
+                    "goods shipped through a transit warehouse travel loose: leave out the \
+                     handling unit they go into, and pack them where they arrive",
+                ));
+            }
+            let given = erpcraft_stock::hu::default_lots(
+                &mut *ctx.conn,
+                line_hu.hu_id,
+                line.item_id,
+                line.qty,
+                named.get(&line.id).map_or(&[][..], Vec::as_slice),
+            )
+            .await?;
             let lots = lots::resolve(
                 &mut *ctx.conn,
                 doc.company_id,
                 line.item_id,
                 -line.qty,
-                named.get(&line.id).map_or(&[][..], Vec::as_slice),
+                &given,
                 lots::At {
                     collection: "lines",
                     line_no: line.line_no as usize,
                 },
+            )
+            .await?;
+            // Goods do not shed a hold on the way: out of a handling unit
+            // on hold only into one held as strictly, out of a warehouse
+            // that is not usable only to another that is not, unless the
+            // company's policy allows it.
+            erpcraft_stock::lot_status::ask_leaving(
+                ctx,
+                doc.company_id,
+                &[erpcraft_stock::lot_status::Leaving {
+                    item_id: line.item_id,
+                    from_warehouse_id: from,
+                    to_warehouse_id: to,
+                    hu_id: line_hu.hu_id,
+                    to_hu_id: line_hu.to_hu_id,
+                    lots: &lots,
+                }],
+                "transfer",
             )
             .await?;
             move_stock(
@@ -1185,6 +1403,9 @@ impl Command for PostTransfer {
                 line.qty,
                 &lots,
                 (from, to),
+                // Shipped: the goods arrive for the cost object when received.
+                line.cost_object_id.filter(|_| through.is_none()),
+                line_hu,
                 &mut gl,
             )
             .await?;

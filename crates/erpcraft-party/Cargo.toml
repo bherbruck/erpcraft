@@ -9,6 +9,9 @@ build = "../erpcraft-kernel/catalogues_build.rs"
 
 [dependencies]
 erpcraft-kernel.workspace = true
+erpcraft-gl.workspace = true
+erpcraft-openitems.workspace = true
+chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

@@ -20,6 +20,8 @@
 //! around them. Printing and e-invoices read through [`load`],
 //! [`load_readable`] and the command `document.parties`.
 
+mod netting;
+
 use std::sync::Arc;
 
 use erpcraft_kernel::authz::Target;
@@ -43,7 +45,7 @@ impl Module for PartyModule {
     }
 
     fn depends_on(&self) -> Vec<&'static str> {
-        vec!["gl", "sales", "purchasing"]
+        vec!["gl", "open_items", "sales", "purchasing"]
     }
 
     fn migrations(&self) -> Vec<Migration> {
@@ -78,12 +80,92 @@ impl Module for PartyModule {
                 name: "us_ca_individuals",
                 sql: include_str!("../migrations/0006_us_ca_individuals.sql"),
             },
+            Migration {
+                version: 7,
+                name: "legal_party",
+                sql: include_str!("../migrations/0007_legal_party.sql"),
+            },
+            Migration {
+                version: 8,
+                name: "netting",
+                sql: include_str!("../migrations/0008_netting.sql"),
+            },
         ]
     }
 
-    fn commands(&self) -> Vec<Arc<dyn DynCommand>> {
-        vec![command(Get), command(Set), command(Parties)]
+    fn entities(&self) -> Vec<erpcraft_kernel::EntityMeta> {
+        legal_party_entities()
     }
+
+    fn policies(&self) -> Vec<erpcraft_kernel::PolicyPoint> {
+        netting::policies()
+    }
+
+    fn doc_types(&self) -> Vec<Arc<dyn document::DocumentHandler>> {
+        vec![Arc::new(netting::Netting)]
+    }
+
+    fn commands(&self) -> Vec<Arc<dyn DynCommand>> {
+        vec![
+            command(Get),
+            command(Set),
+            command(Parties),
+            command(netting::DraftNetting),
+            command(netting::PostNetting),
+            command(netting::ReverseNetting),
+            command(netting::Proposal),
+            command(netting::Statement),
+        ]
+    }
+}
+
+pub use netting::POST_NETTING;
+
+/// A legal party groups the customer and vendor records of one business,
+/// so that both sides can be seen and netted together.
+fn legal_party_entities() -> Vec<erpcraft_kernel::EntityMeta> {
+    use erpcraft_kernel::{EntityMeta, FieldMeta, FieldType};
+    let created = || FieldMeta::new("created_at", "Created", FieldType::Timestamp).readonly();
+    vec![
+        EntityMeta::new("legal_party", "Legal party")
+            .field(FieldMeta::new("code", "Code", FieldType::Text).required())
+            .field(FieldMeta::new("name", "Name", FieldType::Text).required())
+            .field(created())
+            .order_by(&["code"])
+            .search(&["code", "name"]),
+        EntityMeta::new("legal_party_member", "Legal party member")
+            .field(
+                FieldMeta::new(
+                    "legal_party_id",
+                    "Legal party",
+                    FieldType::link("legal_party"),
+                )
+                .required(),
+            )
+            .field(
+                FieldMeta::new(
+                    "party_type",
+                    "Record",
+                    FieldType::labelled(&[("customer", "Customer"), ("vendor", "Vendor")]),
+                )
+                .required()
+                .immutable(),
+            )
+            .field(
+                FieldMeta::new(
+                    "party_id",
+                    "Customer or vendor",
+                    FieldType::entity_named_by("party_type"),
+                )
+                .required()
+                .immutable()
+                .help("A customer or vendor record of the business, in one legal party at most."),
+            )
+            .field(created())
+            .order_by(&["legal_party_id", "party_type"])
+            .written_together(&["party_type", "party_id"])
+            .child_of("legal_party", "legal_party_id"),
+    ]
 }
 
 /// The kind of party: the entity that owns the record.

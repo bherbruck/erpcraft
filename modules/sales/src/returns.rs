@@ -431,6 +431,8 @@ impl Command for PostReturn {
                 cost: Some(Cost::Total(cost)),
                 source_line_id: Some(line.id),
                 lots,
+                hu_id: None,
+                cost_object_id: None,
             });
         }
 
@@ -738,6 +740,40 @@ async fn credit_lines(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<
     .fetch_all(&mut *conn)
     .await?;
     Ok(lines)
+}
+
+/// The share of an invoice line's quantity `qty` of it is.
+fn goods_share(qty: Decimal, invoice_qty: Decimal) -> Decimal {
+    if invoice_qty.is_zero() {
+        Decimal::ZERO
+    } else {
+        (qty / invoice_qty).min(Decimal::ONE).max(Decimal::ZERO)
+    }
+}
+
+/// The share of the invoice line `invoice_line_id` that crediting `qty` of
+/// it takes back as goods, as posting works it out: of stock, no more than
+/// what came back and is not yet credited (the rest is a credit of price);
+/// of a line that is not stock, all of it.
+async fn goods_of(conn: &mut PgConnection, invoice_line_id: Uuid, qty: Decimal) -> Result<Decimal> {
+    let found: Option<(Decimal, bool, Decimal)> = sqlx::query_as(
+        "SELECT i.qty, o.item_id IS NOT NULL,
+                COALESCE(p.qty_returned - p.qty_credited, 0)
+         FROM sales_invoice_line i
+         LEFT JOIN sales_order_line o ON o.id = i.order_line_id
+         LEFT JOIN sales_order_progress p ON p.line_id = o.id
+         WHERE i.id = $1",
+    )
+    .bind(invoice_line_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match found {
+        Some((invoice_qty, true, returned)) => {
+            goods_share(qty.min(returned.max(Decimal::ZERO)), invoice_qty)
+        }
+        Some((invoice_qty, false, _)) => goods_share(qty, invoice_qty),
+        None => Decimal::ZERO,
+    })
 }
 
 async fn credit_refs(conn: &mut PgConnection, document_id: Uuid) -> Result<(Uuid, Option<Uuid>)> {
@@ -1162,17 +1198,22 @@ impl DocumentHandler for SalesCreditNote {
                 Some(recorded) => Some(recorded),
                 None if uuid(&line["tax_code_id"]).is_none() => Some(Decimal::ZERO),
                 None => match uuid(&line["invoice_line_id"]) {
-                    Some(invoice_line) => erpcraft_tax::credit(
-                        &mut *conn,
-                        doc.company_id,
-                        invoice_line,
-                        credited,
-                        uuid(&line["id"]),
-                        decimal(&body["fx_rate"]).unwrap_or(Decimal::ONE),
-                    )
-                    .await
-                    .ok()
-                    .map(|taxes| -erpcraft_tax::Tax::total(&taxes)),
+                    Some(invoice_line) => {
+                        let qty = document::body::amount(&line["qty"]);
+                        let goods = goods_of(&mut *conn, invoice_line, qty).await?;
+                        erpcraft_tax::credit(
+                            &mut *conn,
+                            doc.company_id,
+                            invoice_line,
+                            credited,
+                            goods,
+                            uuid(&line["id"]),
+                            decimal(&body["fx_rate"]).unwrap_or(Decimal::ONE),
+                        )
+                        .await
+                        .ok()
+                        .map(|taxes| -erpcraft_tax::Tax::total(&taxes))
+                    }
                     None => None,
                 },
             };
@@ -1254,11 +1295,14 @@ impl DocumentHandler for SalesCreditNote {
                         continue;
                     };
                     let credited = erpcraft_tax::lines::body_line_net(line, decimals);
+                    let qty = document::body::amount(&line["qty"]);
+                    let goods = goods_of(&mut *conn, invoice_line, qty).await?;
                     if let Ok(taxes) = erpcraft_tax::credit(
                         &mut *conn,
                         doc.company_id,
                         invoice_line,
                         credited,
+                        goods,
                         uuid(&line["id"]),
                         rate,
                     )
@@ -1361,6 +1405,12 @@ impl Command for PostCreditNote {
         let mut taxes = vec![];
         let mut gl = vec![];
         let (mut set_returned, mut set_tax, mut set_net) = (vec![], vec![], vec![]);
+        // The freight per unit the invoice lines charged.
+        let followed: Vec<(Uuid, Option<Uuid>)> = lines
+            .iter()
+            .map(|l| (l.invoice_line_id, l.order_line_id))
+            .collect();
+        let freight = crate::invoice_freight(&mut *ctx.conn, &followed).await?;
         for line in &lines {
             let credited_before = credited_on(&mut *ctx.conn, line.invoice_line_id, doc.id).await?;
             let left = line.invoice_qty - credited_before;
@@ -1378,6 +1428,10 @@ impl Command for PostCreditNote {
             }
             // Goods that came back are credited first. A line that is not
             // stock (a charge, a service) has nothing to come back.
+            let is_stock = line
+                .order_line_id
+                .and_then(|id| order_lines.get(&id))
+                .is_some_and(|o| o.item_id.is_some());
             let stock = line
                 .order_line_id
                 .and_then(|id| order_lines.get_mut(&id))
@@ -1456,11 +1510,19 @@ impl Command for PostCreditNote {
             if line.tax_code_id.is_some() {
                 // Each tax the invoice charged on the line, each back to
                 // its own account.
+                // Of stock, the goods that came back are credited as
+                // goods, the rest as price; a line that is not stock is
+                // credited as goods.
+                let goods = goods_share(
+                    if is_stock { with_return } else { line.qty },
+                    line.invoice_qty,
+                );
                 for tax in erpcraft_tax::credit(
                     &mut *ctx.conn,
                     doc.company_id,
                     line.invoice_line_id,
                     paid,
+                    goods,
                     Some(line.id),
                     rate,
                 )
@@ -1496,9 +1558,44 @@ impl Command for PostCreditNote {
                     line.account_id,
                 )
                 .await?;
-                gl.push(in_currency(
-                    gl_line(revenue, credited, Decimal::ZERO, line.id),
+                // Freight revenue is taken back in the share the invoice
+                // line charged it: what is credited so far, in total, takes
+                // that share of it, so that crediting the whole line takes
+                // back exactly its freight.
+                let invoice_freight = match freight.get(&line.invoice_line_id) {
+                    Some(per_unit) if !charged.is_zero() => erpcraft_pricing::freight_amount(
+                        line.invoice_qty,
+                        *per_unit,
+                        charged,
+                        decimals,
+                    ),
+                    _ => Decimal::ZERO,
+                };
+                let freight_back = if invoice_freight.is_zero() {
+                    Decimal::ZERO
+                } else {
+                    let before = charged - left_to_credit;
+                    let share =
+                        |net: Decimal| round_money(net * invoice_freight / charged, decimals);
+                    share(before + credited) - share(before)
+                };
+                let freight_account = if freight_back.is_zero() {
+                    None
+                } else {
+                    let item = line
+                        .order_line_id
+                        .and_then(|id| order_lines.get(&id))
+                        .and_then(|o| o.item_id);
+                    crate::freight_revenue_account(&mut *ctx.conn, doc.company_id, item).await
+                };
+                gl.extend(crate::revenue_lines(
+                    revenue,
+                    freight_account.map(|account| (account, freight_back)),
+                    credited,
                     conversion.as_ref(),
+                    base_decimals,
+                    line.id,
+                    true,
                 ));
                 if !paid.is_zero() {
                     gl.push(in_currency(

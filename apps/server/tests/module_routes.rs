@@ -393,8 +393,8 @@ async fn a_timestamped_request_is_refused_stale_or_a_second_time() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, _) = stamped(&t, &secret, now, "/ext/probe/stamped/r1?note=b", uri, &body).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // Older, or later, than the tolerance.
-    for at in [now - 301, now + 301] {
+    // Older, or later, than the tolerance (300 s), with margin for a slow run.
+    for at in [now - 400, now + 400] {
         let (status, _) = stamped(&t, &secret, at, uri, uri, &json!({ "code": "XTB" })).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }

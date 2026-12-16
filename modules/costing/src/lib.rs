@@ -23,6 +23,7 @@ use erpcraft_kernel::{
     command, company, new_id, schemars,
 };
 use erpcraft_stock::costing::{self, Method, Standard};
+use erpcraft_stock::site_cost;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -55,6 +56,16 @@ impl Module for CostingModule {
             version: 1,
             name: "costing",
             sql: include_str!("../migrations/0001_costing.sql"),
+        },
+        Migration {
+            version: 2,
+            name: "site_standards",
+            sql: include_str!("../migrations/0002_site_standards.sql"),
+        },
+        Migration {
+            version: 3,
+            name: "clear_site",
+            sql: include_str!("../migrations/0003_clear_site.sql"),
         }]
     }
 
@@ -199,6 +210,9 @@ struct LineInput {
     overhead_cost: Decimal,
     #[serde(default)]
     switch_to_standard: bool,
+    site_id: Option<Uuid>,
+    #[serde(default)]
+    clear_site: bool,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -212,6 +226,10 @@ struct Line {
     overhead_cost: Decimal,
     rolled_up: bool,
     switch_to_standard: bool,
+    /// The site the standard is for; the company's when empty.
+    site_id: Option<Uuid>,
+    /// Remove the item's standard at the site rather than set one.
+    clear_site: bool,
 }
 
 impl Line {
@@ -228,7 +246,7 @@ impl Line {
 async fn lines(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Line>> {
     Ok(sqlx::query_as(
         "SELECT id, line_no, item_id, unit_cost, material_cost, labour_cost, overhead_cost,
-                rolled_up, switch_to_standard
+                rolled_up, switch_to_standard, site_id, clear_site
          FROM cost_version_line WHERE document_id = $1 ORDER BY line_no",
     )
     .bind(id)
@@ -245,8 +263,9 @@ async fn write_lines(conn: &mut PgConnection, id: Uuid, rows: &[Line]) -> Result
     for (n, line) in rows.iter().enumerate() {
         sqlx::query(
             "INSERT INTO cost_version_line (id, document_id, line_no, item_id, unit_cost,
-                 material_cost, labour_cost, overhead_cost, rolled_up, switch_to_standard)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                 material_cost, labour_cost, overhead_cost, rolled_up, switch_to_standard, site_id,
+                 clear_site)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(line.id)
         .bind(id)
@@ -258,6 +277,8 @@ async fn write_lines(conn: &mut PgConnection, id: Uuid, rows: &[Line]) -> Result
         .bind(line.overhead_cost)
         .bind(line.rolled_up)
         .bind(line.switch_to_standard)
+        .bind(line.site_id)
+        .bind(line.clear_site)
         .execute(&mut *conn)
         .await
         .map_err(|e| match Error::from(e) {
@@ -265,7 +286,7 @@ async fn write_lines(conn: &mut PgConnection, id: Uuid, rows: &[Line]) -> Result
                 "lines",
                 n + 1,
                 Some("item_id"),
-                "the item is in the version twice",
+                "the item is in the version twice for the same site",
             ),
             other => other,
         })?;
@@ -304,6 +325,15 @@ impl DocumentHandler for CostVersion {
                     FieldMeta::new("rolled_up", "Rolled up", FieldType::Bool)
                         .readonly()
                         .help("Worked out from the item's bill of materials and routing."),
+                    FieldMeta::new("site_id", "Site", FieldType::link("site")).help(
+                        "The site this standard is for: stock in the site's warehouses is \
+                         valued at it. Empty for the company's standard, which applies \
+                         wherever a site has none of its own.",
+                    ),
+                    FieldMeta::new("clear_site", "Clear site standard", FieldType::Bool).help(
+                        "With a site: remove the item's standard at the site, which then takes \
+                         the company's (its stock there revalued to it). No costs are given.",
+                    ),
                     FieldMeta::new("switch_to_standard", "Switch to standard", FieldType::Bool)
                         .help(
                             "Value the item at standard from activation on (its stock on hand \
@@ -350,6 +380,36 @@ impl DocumentHandler for CostVersion {
                     ));
                 }
             }
+            if line.clear_site
+                && (line.site_id.is_none()
+                    || line.unit_cost.is_some()
+                    || !parts.is_zero()
+                    || line.switch_to_standard)
+            {
+                return Err(Error::line(
+                    "lines",
+                    index + 1,
+                    Some("clear_site"),
+                    "a line that clears a site's standard names the site and gives no costs",
+                ));
+            }
+            if let Some(site) = line.site_id {
+                let ours: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM site WHERE id = $1 AND company_id = $2)",
+                )
+                .bind(site)
+                .bind(doc.company_id)
+                .fetch_one(&mut *ctx.conn)
+                .await?;
+                if !ours {
+                    return Err(Error::line(
+                        "lines",
+                        index + 1,
+                        Some("site_id"),
+                        "the site is not one of the company's",
+                    ));
+                }
+            }
             rows.push(Line {
                 id,
                 line_no: index as i32 + 1,
@@ -360,6 +420,8 @@ impl DocumentHandler for CostVersion {
                 overhead_cost: line.overhead_cost,
                 rolled_up: false,
                 switch_to_standard: line.switch_to_standard,
+                site_id: line.site_id,
+                clear_site: line.clear_site,
             });
         }
         write_lines(&mut *ctx.conn, doc.id, &rows).await
@@ -613,7 +675,7 @@ impl Command for Rollup {
         let mut rows = lines(&mut *ctx.conn, doc.id).await?;
         let given: HashMap<Uuid, Standard> = rows
             .iter()
-            .filter(|l| !l.rolled_up)
+            .filter(|l| !l.rolled_up && l.site_id.is_none())
             .map(|l| (l.item_id, l.standard()))
             .collect();
         let mut roller = Roller {
@@ -635,7 +697,10 @@ impl Command for Rollup {
             if !made {
                 continue;
             }
-            match rows.iter_mut().find(|l| l.item_id == *item) {
+            match rows
+                .iter_mut()
+                .find(|l| l.item_id == *item && l.site_id.is_none())
+            {
                 Some(line) => {
                     line.unit_cost = standard.unit_cost;
                     line.material_cost = standard.material_cost;
@@ -653,6 +718,8 @@ impl Command for Rollup {
                     overhead_cost: standard.overhead_cost,
                     rolled_up: true,
                     switch_to_standard: false,
+                    site_id: None,
+                    clear_site: false,
                 }),
             }
         }
@@ -691,9 +758,13 @@ impl Command for Activate {
         CommandSpec::action(
             "cost_version.activate",
             "Activate a cost version: its lines become the items' standard costs in the \
-             company, items marked switch_to_standard move to standard cost, and the stock on \
-             hand of every item kept at standard is revalued to its new standard, level by \
-             level, in one posting on the activation date: the inventory account (or the one \
+             company, or at the site a line names (stock in that site's warehouses is valued \
+             at the site's standard, elsewhere at the company's; a line with clear_site \
+             removes the item's standard at its site, which then takes the company's), \
+             items marked \
+             switch_to_standard move to standard cost, and the stock on hand of every item \
+             kept at standard is revalued to the standard that applies to its warehouse, \
+             level by level, in one posting on the activation date: the inventory account (or the one \
              for goods in transit) against the account rule standard_cost_revaluation. Final: \
              a later version replaces it.",
         )
@@ -728,7 +799,9 @@ impl Command for Activate {
             .execute(&mut *ctx.conn)
             .await?;
         costing::begin_activation(&mut *ctx.conn).await?;
-        let mut revaluations = vec![];
+        // Every standard first, the company's and the sites', then each
+        // item's stock revalued level by level to the standard that now
+        // applies to its warehouse.
         for line in &rows {
             if line.switch_to_standard {
                 costing::set_method(
@@ -739,27 +812,47 @@ impl Command for Activate {
                 )
                 .await?;
             }
-            costing::set_standard(
-                &mut *ctx.conn,
-                doc.company_id,
-                line.item_id,
-                &line.standard(),
-                doc.id,
-                date,
-            )
-            .await?;
-            if costing::method(&mut *ctx.conn, doc.company_id, line.item_id).await?
-                == Method::Standard
-            {
-                revaluations.extend(
-                    costing::levels_to_revalue(
+            match line.site_id {
+                Some(site) if line.clear_site => {
+                    site_cost::clear_site_standard(
                         &mut *ctx.conn,
                         doc.company_id,
                         line.item_id,
-                        line.unit_cost,
-                        decimals,
+                        site,
                     )
-                    .await?,
+                    .await?;
+                }
+                None => {
+                    costing::set_standard(
+                        &mut *ctx.conn,
+                        doc.company_id,
+                        line.item_id,
+                        &line.standard(),
+                        doc.id,
+                        date,
+                    )
+                    .await?
+                }
+                Some(site) => {
+                    site_cost::set_site_standard(
+                        &mut *ctx.conn,
+                        doc.company_id,
+                        line.item_id,
+                        site,
+                        &line.standard(),
+                        doc.id,
+                        date,
+                    )
+                    .await?
+                }
+            }
+        }
+        let mut revaluations = vec![];
+        for item in &items {
+            if costing::method(&mut *ctx.conn, doc.company_id, *item).await? == Method::Standard {
+                revaluations.extend(
+                    site_cost::levels_to_revalue(&mut *ctx.conn, doc.company_id, *item, decimals)
+                        .await?,
                 );
             }
         }

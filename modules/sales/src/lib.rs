@@ -14,7 +14,7 @@
 //!
 //! Uses only the public module API of the kernel and the two ledgers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use chrono::NaiveDate;
@@ -350,6 +350,12 @@ struct OrderLine {
     /// shown when the order is read.
     #[sqlx(default)]
     net_amount: Option<Decimal>,
+    /// The freight part of the unit price, and the rest (the goods), per
+    /// unit: shown when the order is read.
+    #[sqlx(default)]
+    freight_unit_price: Option<Decimal>,
+    #[sqlx(default)]
+    product_unit_price: Option<Decimal>,
 }
 
 impl OrderLine {
@@ -937,6 +943,89 @@ fn gl_line(account_id: Uuid, debit: Decimal, credit: Decimal, source: Uuid) -> G
     }
 }
 
+/// The ledger lines for `total` of revenue in the document's currency,
+/// `freight` of it to `freight_account` and the rest to `revenue`: credits,
+/// or debits when `back` (a credit note taking revenue back). Without a
+/// freight part it is one line in the document's currency. With one, in a
+/// foreign currency, both parts are booked at their accounting value, so
+/// that together they are worth exactly what the whole is (what the
+/// control account takes for it): the freight at its own value and the
+/// goods at the rest.
+pub(crate) fn revenue_lines(
+    revenue: Uuid,
+    freight: Option<(Uuid, Decimal)>,
+    total: Decimal,
+    conversion: Option<&erpcraft_tax::Conversion>,
+    base_decimals: u32,
+    source: Uuid,
+    back: bool,
+) -> Vec<GlLine> {
+    let line = |account: Uuid, amount: Decimal| {
+        if back {
+            gl_line(account, amount, Decimal::ZERO, source)
+        } else {
+            gl_line(account, Decimal::ZERO, amount, source)
+        }
+    };
+    let mut lines = vec![];
+    let Some((freight_account, part)) = freight.filter(|(_, part)| !part.is_zero()) else {
+        if !total.is_zero() {
+            lines.push(in_currency(line(revenue, total), conversion));
+        }
+        return lines;
+    };
+    let (part, goods) = match conversion {
+        None => (part, total - part),
+        Some(conversion) => {
+            let whole = round_money(total * conversion.rate, base_decimals);
+            let part = round_money(part * conversion.rate, base_decimals);
+            (part, whole - part)
+        }
+    };
+    if !part.is_zero() {
+        lines.push(line(freight_account, part));
+    }
+    if !goods.is_zero() {
+        lines.push(line(revenue, goods));
+    }
+    lines
+}
+
+/// The account freight revenue goes to for `item`, when the company has
+/// one: otherwise freight is revenue like the rest.
+pub(crate) async fn freight_revenue_account(
+    conn: &mut PgConnection,
+    company_id: Uuid,
+    item: Option<Uuid>,
+) -> Option<Uuid> {
+    let scopes: Vec<(&'static str, Uuid)> = item.map(|item| ("item", item)).into_iter().collect();
+    erpcraft_gl::account_for(conn, company_id, "freight_revenue", &scopes)
+        .await
+        .ok()
+}
+
+/// The freight per unit of invoice lines: kept on the invoice when it was
+/// posted, else (a draft, or one posted before invoices kept it) that of
+/// the order line it follows. By invoice line id.
+pub(crate) async fn invoice_freight(
+    conn: &mut PgConnection,
+    lines: &[(Uuid, Option<Uuid>)],
+) -> Result<HashMap<Uuid, Decimal>> {
+    let ids: Vec<Uuid> = lines
+        .iter()
+        .flat_map(|(id, order_line)| std::iter::once(*id).chain(*order_line))
+        .collect();
+    let kept = erpcraft_pricing::freight_of(conn, &ids).await?;
+    Ok(lines
+        .iter()
+        .filter_map(|(id, order_line)| {
+            kept.get(id)
+                .or_else(|| order_line.and_then(|o| kept.get(&o)))
+                .map(|f| (*id, *f))
+        })
+        .collect())
+}
+
 fn trim(qty: Decimal) -> Decimal {
     qty.normalize()
 }
@@ -990,6 +1079,9 @@ struct OrderLineInput {
     unit_price: Option<Decimal>,
     discount_percent: Option<Decimal>,
     discount_amount: Option<Decimal>,
+    /// The part of the unit price that is freight, per unit. Left out:
+    /// what the price list says, when the line takes its price from one.
+    freight_unit_price: Option<Decimal>,
 }
 
 /// The item lines of an order as the price check reads them.
@@ -1100,6 +1192,19 @@ impl DocumentHandler for SalesOrder {
                         .unit_price()
                         .currency_of_document("currency")
                         .help("Left out on an item line: what the price lists propose."),
+                    FieldMeta::new("freight_unit_price", "Freight per unit", FieldType::Decimal)
+                        .unit_price()
+                        .currency_of_document("currency")
+                        .help(
+                            "The part of the unit price that is freight. Left out: what the \
+                             price list says when the line takes its price from one. Invoices \
+                             post it to the account for freight_revenue, when there is one.",
+                        ),
+                    FieldMeta::new("product_unit_price", "Goods per unit", FieldType::Decimal)
+                        .unit_price()
+                        .currency_of_document("currency")
+                        .readonly()
+                        .help("The unit price less the freight."),
                 ])
                 .chain(erpcraft_tax::lines::discount_fields())
                 .chain([
@@ -1206,11 +1311,26 @@ impl DocumentHandler for SalesOrder {
                 ),
             });
         }
+        // Where the goods go: the address named, else the customer's
+        // default shipping address. Lists for it come first.
+        let ship_to: Option<Uuid> = match body.shipping_address_id {
+            Some(address) => Some(address),
+            None => {
+                sqlx::query_scalar(
+                    "SELECT id FROM party_address
+                 WHERE party_type = 'customer' AND party_id = $1 AND kind = 'shipping'
+                 ORDER BY is_default DESC, created_at LIMIT 1",
+                )
+                .bind(body.customer_id)
+                .fetch_optional(&mut *ctx.conn)
+                .await?
+            }
+        };
         let mut proposals = vec![];
         for (index, line) in body.lines.iter_mut().enumerate() {
             let proposal = match line.item_id {
                 Some(item) => {
-                    erpcraft_pricing::propose(
+                    erpcraft_pricing::propose_for(
                         &mut *ctx.conn,
                         &erpcraft_pricing::Query {
                             company_id: doc.company_id,
@@ -1223,6 +1343,7 @@ impl DocumentHandler for SalesOrder {
                             currency: order_currency.clone(),
                             date: doc.doc_date,
                         },
+                        ship_to,
                     )
                     .await?
                 }
@@ -1233,6 +1354,20 @@ impl DocumentHandler for SalesOrder {
                 if line.unit_price.is_some() && line.discount_percent.is_none() {
                     line.discount_percent = proposal.as_ref().and_then(|p| p.discount_percent);
                 }
+                if line.unit_price.is_some() && line.freight_unit_price.is_none() {
+                    line.freight_unit_price = proposal.as_ref().and_then(|p| p.freight);
+                }
+            }
+            if let Some(freight) = line.freight_unit_price
+                && (freight.is_sign_negative()
+                    || line.unit_price.is_some_and(|price| freight > price))
+            {
+                return Err(Error::line(
+                    "lines",
+                    index + 1,
+                    Some("freight_unit_price"),
+                    "the freight is part of the unit price: between 0 and the unit price",
+                ));
             }
             if line.unit_price.is_none() {
                 return Err(Error::line(
@@ -1337,6 +1472,12 @@ impl DocumentHandler for SalesOrder {
             .filter_map(|(id, p)| p.map(|p| (*id, p)))
             .collect();
         erpcraft_pricing::keep(&mut *ctx.conn, doc.id, &kept).await?;
+        let freight: Vec<(Uuid, Decimal)> = line_ids
+            .iter()
+            .zip(&body.lines)
+            .filter_map(|(id, l)| l.freight_unit_price.map(|f| (*id, f)))
+            .collect();
+        erpcraft_pricing::keep_freight(&mut *ctx.conn, doc.id, &freight).await?;
         // One statement for all lines.
         if !body.lines.is_empty() {
             let line_nos: Vec<i32> = (1..=body.lines.len() as i32).collect();
@@ -1439,6 +1580,8 @@ impl DocumentHandler for SalesOrder {
         .await?;
         let decimals = erpcraft_gl::currency_decimals(conn, &currency).await?;
         let mut lines = order_lines(conn, doc.id).await?;
+        let ids: Vec<Uuid> = lines.iter().map(|l| l.id).collect();
+        let freight = erpcraft_pricing::freight_of(conn, &ids).await?;
         for line in &mut lines {
             line.net_amount = erpcraft_tax::line_net(
                 line.qty,
@@ -1447,6 +1590,10 @@ impl DocumentHandler for SalesOrder {
                 line.discount_amount,
                 decimals,
             );
+            if let Some(freight) = freight.get(&line.id) {
+                line.freight_unit_price = Some(*freight);
+                line.product_unit_price = Some(line.unit_price - freight);
+            }
         }
         Ok(json!({
             "customer_id": customer,
@@ -1713,6 +1860,8 @@ struct DeliveryLineInput {
     qty: Decimal,
     #[serde(default)]
     lots: Vec<LineLot>,
+    /// The handling unit the goods are shipped out of.
+    hu_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -1774,6 +1923,7 @@ impl DocumentHandler for SalesDelivery {
                         .money()
                         .readonly(),
                     lots::field(),
+                    erpcraft_stock::hu::field(),
                 ],
             }],
             states: states(StateMeta::editable("draft", "Draft")),
@@ -1875,6 +2025,26 @@ impl DocumentHandler for SalesDelivery {
             .map(|(id, line)| (*id, line.lots.as_slice()))
             .collect();
         lots::save(&mut *ctx.conn, doc.id, &named).await?;
+        let hus: Vec<(Uuid, erpcraft_stock::hu::LineHu)> = line_ids
+            .iter()
+            .zip(&body.lines)
+            .map(|(id, line)| {
+                (
+                    *id,
+                    erpcraft_stock::hu::LineHu {
+                        hu_id: line.hu_id,
+                        to_hu_id: None,
+                    },
+                )
+            })
+            .collect();
+        erpcraft_stock::hu::check(
+            &mut *ctx.conn,
+            doc.company_id,
+            &hus.iter().map(|(_, h)| *h).collect::<Vec<_>>(),
+        )
+        .await?;
+        erpcraft_stock::hu::save(&mut *ctx.conn, doc.id, &hus).await?;
         Ok(())
     }
 
@@ -1909,6 +2079,7 @@ impl DocumentHandler for SalesDelivery {
             "lines": delivery_lines(conn, doc.id).await?,
         });
         lots::attach(conn, doc.id, &mut body, "lines").await?;
+        erpcraft_stock::hu::attach(conn, doc.id, &mut body, "lines", false).await?;
         Ok(body)
     }
 }
@@ -1970,6 +2141,7 @@ impl Command for PostDelivery {
 
         let over_delivery = ctx.policy(policy::OVER_DELIVERY, doc.company_id).await?;
         let named = lots::of_document(&mut *ctx.conn, doc.id).await?;
+        let hus = erpcraft_stock::hu::of_document(&mut *ctx.conn, doc.id).await?;
         let mut movements = vec![];
         // The inventory account of each line, by what is delivered from where.
         let mut inventory = vec![];
@@ -2006,12 +2178,22 @@ impl Command for PostDelivery {
                 ));
             }
             let stock_qty = ordered.in_stock_units(line.qty, line.line_no)?;
+            // Shipped out of an HU, a tracked item's lots default to its own.
+            let hu_id = hus.get(&line.id).and_then(|h| h.hu_id);
+            let given = erpcraft_stock::hu::default_lots(
+                &mut *ctx.conn,
+                hu_id,
+                item_id,
+                stock_qty,
+                named.get(&line.id).map_or(&[][..], Vec::as_slice),
+            )
+            .await?;
             let lots = lots::resolve(
                 &mut *ctx.conn,
                 doc.company_id,
                 item_id,
                 -stock_qty,
-                named.get(&line.id).map_or(&[][..], Vec::as_slice),
+                &given,
                 lots::At {
                     collection: "lines",
                     line_no: line.line_no as usize,
@@ -2026,6 +2208,8 @@ impl Command for PostDelivery {
                 cost: None,
                 source_line_id: Some(line.id),
                 lots,
+                hu_id,
+                cost_object_id: None,
             });
         }
 
@@ -2388,6 +2572,14 @@ impl DocumentHandler for SalesInvoice {
                         .money()
                         .currency_of_document("currency")
                         .readonly(),
+                    FieldMeta::new("freight_amount", "Of it freight", FieldType::Decimal)
+                        .money()
+                        .currency_of_document("currency")
+                        .readonly()
+                        .help(
+                            "The freight part of the net amount, by the order line's freight \
+                             per unit; the rest is the goods.",
+                        ),
                     FieldMeta::new("tax_amount", "Tax", FieldType::Decimal)
                         .money()
                         .currency_of_document("currency")
@@ -2724,18 +2916,22 @@ impl DocumentHandler for SalesInvoice {
             let on_line = match (uuid(&line["tax_code_id"]), decimal(&line["tax_amount"])) {
                 (None, _) => Some(Decimal::ZERO),
                 (Some(_), Some(recorded)) => Some(recorded),
-                (Some(code), None) if doc.status == "draft" => erpcraft_tax::estimate(
-                    &mut *conn,
-                    doc.company_id,
-                    code,
-                    Direction::Collected,
-                    charged,
-                    line_id,
-                    conversion.as_ref(),
-                )
-                .await
-                .ok()
-                .map(|taxes| erpcraft_tax::Tax::total(&taxes)),
+                (Some(code), None) if doc.status == "draft" => {
+                    let measure = body_line_measure(&mut *conn, line).await?;
+                    erpcraft_tax::estimate_measured(
+                        &mut *conn,
+                        doc.company_id,
+                        code,
+                        Direction::Collected,
+                        charged,
+                        Some(&measure),
+                        line_id,
+                        conversion.as_ref(),
+                    )
+                    .await
+                    .ok()
+                    .map(|taxes| erpcraft_tax::Tax::total(&taxes))
+                }
                 (Some(_), None) => None,
             };
             tax = match (tax, on_line) {
@@ -2806,6 +3002,31 @@ impl DocumentHandler for SalesInvoice {
             "lines": invoice_lines(conn, doc.id).await?,
         });
         fill_draft_lines(conn, doc, &mut body, Some(Direction::Collected)).await?;
+        // The freight part of each line: as the invoice kept it when it was
+        // posted, else by its order line's freight.
+        let decimals = erpcraft_gl::currency_decimals(conn, &currency).await?;
+        let followed: Vec<(Uuid, Option<Uuid>)> = document::body::lines(&body, "lines")
+            .iter()
+            .filter_map(|l| {
+                document::body::uuid(&l["id"])
+                    .map(|id| (id, document::body::uuid(&l["order_line_id"])))
+            })
+            .collect();
+        let freight = invoice_freight(conn, &followed).await?;
+        if let Some(lines) = body["lines"].as_array_mut() {
+            for line in lines {
+                let Some(per_unit) =
+                    document::body::uuid(&line["id"]).and_then(|id| freight.get(&id))
+                else {
+                    continue;
+                };
+                let qty = document::body::amount(&line["qty"]);
+                let net = document::body::amount(&line["net_amount"]);
+                line["freight_amount"] = json!(erpcraft_pricing::freight_amount(
+                    qty, *per_unit, net, decimals
+                ));
+            }
+        }
         Ok(body)
     }
 }
@@ -2991,6 +3212,10 @@ impl Command for PostInvoice {
         let mut net_amounts = vec![];
         let mut taxes = vec![];
         let mut gl = vec![];
+        // The freight part of the order lines' prices.
+        let followed: Vec<Uuid> = lines.iter().filter_map(|l| l.order_line_id).collect();
+        let freight = erpcraft_pricing::freight_of(&mut *ctx.conn, &followed).await?;
+        let mut kept_freight = vec![];
         for line in &lines {
             let charged = erpcraft_tax::line_net(
                 line.qty,
@@ -3066,17 +3291,34 @@ impl Command for PostInvoice {
             owed_value += round_money(charged * rate, base_decimals);
             // Tax comes on top of the net amount and is owed with it.
             if let Some(code) = line.tax_code_id {
+                // What the line is a quantity of, for a levy per unit.
+                let measure = match line.order_line_id.and_then(|id| order_lines.get(&id)) {
+                    Some(ordered) => erpcraft_tax::Measure {
+                        qty: line.qty,
+                        uom: ordered.uom.clone(),
+                        factor: ordered.factor,
+                        item_id: ordered.item_id,
+                    },
+                    None => erpcraft_tax::Measure {
+                        qty: line.qty,
+                        uom: None,
+                        factor: Decimal::ONE,
+                        item_id: None,
+                    },
+                };
                 // One tax per component of a group, each to its own account.
-                let line_taxes = erpcraft_tax::quote(
+                let line_taxes = erpcraft_tax::quote_measured(
                     ctx,
                     doc.company_id,
                     code,
                     Direction::Collected,
                     charged,
+                    Some(&measure),
                     Some(line.id),
                     conversion.as_ref(),
                 )
-                .await?;
+                .await
+                .map_err(|e| e.with_line("lines", line.line_no as usize))?;
                 tax_amounts.push(Some(erpcraft_tax::Tax::total(&line_taxes)));
                 for tax in line_taxes {
                     if !tax.amount.is_zero() {
@@ -3109,10 +3351,38 @@ impl Command for PostInvoice {
                     ),
                     conversion.as_ref(),
                 ));
-                gl.push(in_currency(
-                    gl_line(revenue, Decimal::ZERO, charged, line.id),
+                // The freight part goes to the freight account when the
+                // company has one; the rest is revenue of the goods.
+                let per_unit = line.order_line_id.and_then(|id| freight.get(&id)).copied();
+                let freight_part = match per_unit {
+                    Some(per_unit) => {
+                        erpcraft_pricing::freight_amount(line.qty, per_unit, charged, decimals)
+                    }
+                    None => Decimal::ZERO,
+                };
+                let item = line
+                    .order_line_id
+                    .and_then(|id| order_lines.get(&id))
+                    .and_then(|o| o.item_id);
+                let freight_account = if freight_part.is_zero() {
+                    None
+                } else {
+                    freight_revenue_account(&mut *ctx.conn, doc.company_id, item).await
+                };
+                gl.extend(revenue_lines(
+                    revenue,
+                    freight_account.map(|account| (account, freight_part)),
+                    charged,
                     conversion.as_ref(),
+                    base_decimals,
+                    line.id,
+                    false,
                 ));
+            }
+            // The invoice keeps the freight it charged, whatever becomes of
+            // the order later: its view and its credit notes read it.
+            if let Some(per_unit) = line.order_line_id.and_then(|id| freight.get(&id)) {
+                kept_freight.push((line.id, *per_unit));
             }
         }
         let ids: Vec<Uuid> = lines.iter().map(|l| l.id).collect();
@@ -3123,6 +3393,7 @@ impl Command for PostInvoice {
             &[("tax_amount", &tax_amounts), ("net_amount", &net_amounts)],
         )
         .await?;
+        erpcraft_pricing::keep_freight(&mut *ctx.conn, doc.id, &kept_freight).await?;
 
         let posting = document::create_posting(ctx, &doc, doc.doc_date, doc.memo.clone()).await?;
         if !gl.is_empty() {
@@ -3283,6 +3554,40 @@ impl Command for ReverseInvoice {
     }
 }
 
+/// What a line of a body is a quantity of, for a levy per unit: its
+/// quantity, in the unit of the order line it follows when it follows one.
+pub(crate) async fn body_line_measure(
+    conn: &mut PgConnection,
+    line: &Value,
+) -> Result<erpcraft_tax::Measure> {
+    use document::body::{decimal, uuid};
+    let qty = decimal(&line["qty"]).unwrap_or_default();
+    let ordered: Option<(Option<Uuid>, Option<String>, Decimal)> =
+        match uuid(&line["order_line_id"]) {
+            Some(id) => {
+                sqlx::query_as("SELECT item_id, uom, factor FROM sales_order_line WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+            }
+            None => None,
+        };
+    Ok(match ordered {
+        Some((item_id, uom, factor)) => erpcraft_tax::Measure {
+            qty,
+            uom,
+            factor,
+            item_id,
+        },
+        None => erpcraft_tax::Measure {
+            qty,
+            uom: None,
+            factor: Decimal::ONE,
+            item_id: None,
+        },
+    })
+}
+
 /// A draft's line figures as posting will work them out, for its view and
 /// a preview: each line's net amount where it has none yet, and with
 /// `direction` the tax its code puts on it. A posted document keeps what
@@ -3318,15 +3623,17 @@ pub(crate) async fn fill_draft_lines(
                 net
             }
         };
+        let measure = body_line_measure(&mut *conn, line).await?;
         if let Some(direction) = direction
             && line["tax_amount"].is_null()
             && let Some(code) = uuid(&line["tax_code_id"])
-            && let Ok(taxes) = erpcraft_tax::estimate(
+            && let Ok(taxes) = erpcraft_tax::estimate_measured(
                 &mut *conn,
                 doc.company_id,
                 code,
                 direction,
                 net,
+                Some(&measure),
                 uuid(&line["id"]),
                 conversion.as_ref(),
             )

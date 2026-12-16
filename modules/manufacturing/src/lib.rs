@@ -80,6 +80,11 @@ impl Module for ManufacturingModule {
                 name: "dates",
                 sql: include_str!("../migrations/0006_dates.sql"),
             },
+            Migration {
+                version: 7,
+                name: "cost_objects",
+                sql: include_str!("../migrations/0007_cost_objects.sql"),
+            },
         ]
     }
 
@@ -321,6 +326,8 @@ struct Body {
     /// When the product is due in stock; the order's date plus its bill's
     /// lead time when omitted.
     due_date: Option<NaiveDate>,
+    /// The cost object the order runs for.
+    cost_object_id: Option<Uuid>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -334,6 +341,7 @@ struct Order {
     due_date: Option<NaiveDate>,
     /// The product, from the bill.
     item_id: Uuid,
+    cost_object_id: Option<Uuid>,
 }
 
 /// One activity of a released order: how much of it, at what rate.
@@ -412,9 +420,12 @@ async fn standard_variances(
     if std_variance.is_zero() {
         return Ok(vec![]);
     }
-    let standard = erpcraft_stock::costing::standard(conn, company_id, order.item_id)
-        .await?
-        .unwrap_or_default();
+    // The standard of the warehouse the product is made into: its site's,
+    // else the company's.
+    let standard =
+        erpcraft_stock::site_cost::standard_at(conn, company_id, order.item_id, order.warehouse_id)
+            .await?
+            .unwrap_or_default();
     let parts = standard.material_cost + standard.labour_cost + standard.overhead_cost;
     if parts.is_zero() || parts != standard.unit_cost {
         return Ok(vec![("production_variance", std_variance)]);
@@ -476,7 +487,8 @@ async fn carries_stock(
 
 async fn load_order(conn: &mut PgConnection, document_id: Uuid) -> Result<Order> {
     let order = sqlx::query_as(
-        "SELECT o.bom_id, o.qty, o.uom, o.factor, o.warehouse_id, o.due_date, b.item_id
+        "SELECT o.bom_id, o.qty, o.uom, o.factor, o.warehouse_id, o.due_date, b.item_id,
+                o.cost_object_id
          FROM production_order o JOIN bom b ON b.id = o.bom_id
          WHERE o.document_id = $1",
     )
@@ -501,6 +513,11 @@ struct ProductionOrder;
 
 #[async_trait]
 impl DocumentHandler for ProductionOrder {
+    /// The components an order consumes go into the product it makes.
+    fn transforms_lots(&self) -> bool {
+        true
+    }
+
     fn meta(&self) -> DocTypeMeta {
         DocTypeMeta {
             name: PRODUCTION_ORDER.into(),
@@ -528,6 +545,11 @@ impl DocumentHandler for ProductionOrder {
                      by the order's date plus its bill's lead time.",
                 ),
                 FieldMeta::new("item_id", "Product", FieldType::link("item")).readonly(),
+                erpcraft_gl::cost_object_field().help(
+                    "The job, batch or other cost object the order runs for: a dimension value. \
+                     It goes on the components consumed, the product made and their \
+                     general-ledger entries.",
+                ),
             ],
             collections: vec![
                 CollectionMeta {
@@ -670,18 +692,25 @@ impl DocumentHandler for ProductionOrder {
                     .with_field("warehouse_id"),
             );
         }
+        if let Some(refusal) =
+            erpcraft_gl::cost_object_refusal(&mut *ctx.conn, doc.company_id, body.cost_object_id)
+                .await?
+        {
+            return Err(Error::validation(refusal).with_field("cost_object_id"));
+        }
 
         sqlx::query(
             "INSERT INTO production_order (document_id, bom_id, qty, warehouse_id, uom, factor,
-                 due_date)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 due_date, cost_object_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (document_id) DO UPDATE SET
                 bom_id = EXCLUDED.bom_id,
                 qty = EXCLUDED.qty,
                 warehouse_id = EXCLUDED.warehouse_id,
                 uom = EXCLUDED.uom,
                 factor = EXCLUDED.factor,
-                due_date = EXCLUDED.due_date",
+                due_date = EXCLUDED.due_date,
+                cost_object_id = EXCLUDED.cost_object_id",
         )
         .bind(doc.id)
         .bind(body.bom_id)
@@ -690,6 +719,7 @@ impl DocumentHandler for ProductionOrder {
         .bind(uom)
         .bind(factor)
         .bind(body.due_date)
+        .bind(body.cost_object_id)
         .execute(&mut *ctx.conn)
         .await?;
         Ok(())
@@ -722,6 +752,7 @@ impl DocumentHandler for ProductionOrder {
             "warehouse_id": order.warehouse_id,
             "due_date": order.due_date,
             "item_id": order.item_id,
+            "cost_object_id": order.cost_object_id,
             "components": load_components(conn, doc.id).await?,
             "activities": load_activities(conn, doc.id).await?,
             "operations": routing::operations(conn, doc.id).await?,
@@ -1083,6 +1114,8 @@ impl Command for Complete {
                 cost: None,
                 source_line_id: Some(component.id),
                 lots,
+                hu_id: None,
+                cost_object_id: order.cost_object_id,
             });
         }
         let consumed = erpcraft_stock::post(ctx, &posting, &issues, "production").await?;
@@ -1222,6 +1255,8 @@ impl Command for Complete {
                 cost: Some(Cost::Total(total)),
                 source_line_id: None,
                 lots: product_lots,
+                hu_id: None,
+                cost_object_id: order.cost_object_id,
             }],
             "production",
         )
@@ -1257,10 +1292,11 @@ impl Command for Complete {
             scopes.push(("account", account));
             scopes
         };
-        let product_dims = erpcraft_gl::dimension_for(
+        let product_dims = erpcraft_gl::dimension_for_on(
             &mut *ctx.conn,
             doc.company_id,
             &dims_of(&product_scopes, product_account),
+            posting.posting_date,
         )
         .await?;
         let mut gl: Vec<GlLine> = vec![];
@@ -1274,10 +1310,11 @@ impl Command for Complete {
                     .and_then(|id| component_scopes.get(&id))
                     .cloned()
                     .unwrap_or_default();
-                let dims = erpcraft_gl::dimension_for(
+                let dims = erpcraft_gl::dimension_for_on(
                     &mut *ctx.conn,
                     doc.company_id,
                     &dims_of(&scopes, *account),
+                    posting.posting_date,
                 )
                 .await?;
                 if dims == product_dims {
@@ -1382,6 +1419,9 @@ impl Command for Complete {
                 match line.source_line_id.and_then(|id| scopes.get(&id)) {
                     Some(about) => line.scopes.extend_from_slice(about),
                     None => line.scopes.extend_from_slice(&product),
+                }
+                if let Some(value) = order.cost_object_id {
+                    line.dimensions = erpcraft_gl::Dimensions::Stated(vec![value]);
                 }
             }
             erpcraft_gl::post(ctx, &posting, &gl).await?;

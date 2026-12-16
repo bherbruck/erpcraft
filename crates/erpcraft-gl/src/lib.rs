@@ -20,15 +20,19 @@ use uuid::Uuid;
 
 mod blockers;
 mod cash_flow;
+mod cost_objects;
 mod dimensions;
 mod reports;
+mod statistics;
 pub use reports::check_dimensions;
 mod rules;
 
 pub use dimensions::{
-    DIMENSIONS, Dimensions, dimension_for, dimension_set, set_values, values_refusal,
+    DIMENSIONS, Dimensions, VALUE_DATES, dimension_for, dimension_for_on, dimension_set,
+    set_values, values_refusal,
 };
 pub use rules::account_for;
+pub use statistics::{StatLine, post_statistics, statistic_basis};
 
 pub struct GlModule;
 
@@ -106,6 +110,16 @@ impl Module for GlModule {
                 version: 12,
                 name: "cash_flow",
                 sql: include_str!("../migrations/0012_cash_flow.sql"),
+            },
+            Migration {
+                version: 13,
+                name: "cost_objects",
+                sql: include_str!("../migrations/0013_cost_objects.sql"),
+            },
+            Migration {
+                version: 14,
+                name: "statistics",
+                sql: include_str!("../migrations/0014_statistics.sql"),
             },
         ]
     }
@@ -287,7 +301,12 @@ impl Module for GlModule {
                 .company_field("company_id"),
         ];
         entities.extend(dimensions::entities());
+        entities.extend(statistics::entities());
         entities
+    }
+
+    fn doc_types(&self) -> Vec<Arc<dyn erpcraft_kernel::document::DocumentHandler>> {
+        vec![Arc::new(statistics::StatisticalJournal)]
     }
 
     fn blocker_checks(&self) -> Vec<Arc<dyn erpcraft_kernel::blockers::BlockerCheck>> {
@@ -320,11 +339,15 @@ impl Module for GlModule {
             .as_percent()
             .refusal("the stated exchange rate differs too much from the rate on record"),
             dimensions::policy(),
+            dimensions::dates_policy(),
         ]
     }
 
     fn ledgers(&self) -> Vec<Arc<dyn Ledger>> {
-        vec![Arc::new(GeneralLedger)]
+        vec![
+            Arc::new(GeneralLedger),
+            Arc::new(statistics::StatisticalLedger),
+        ]
     }
 
     fn commands(&self) -> Vec<Arc<dyn DynCommand>> {
@@ -347,6 +370,13 @@ impl Module for GlModule {
                 from: &["open"],
             }),
             command(SplitPeriod),
+            command(cost_objects::CloseValue),
+            command(cost_objects::ReopenValue),
+            command(cost_objects::CostObjects),
+            command(cost_objects::CostObjectEntries),
+            command(statistics::Statistics),
+            command(statistics::PostStatisticalJournal),
+            command(statistics::ReverseStatisticalJournal),
             command(SetPeriodStatus {
                 name: "fiscal_period.reopen",
                 description: "Reopen a closed fiscal period for posting.",
@@ -404,6 +434,55 @@ pub fn add_scopes(
             line.scopes.extend_from_slice(scopes);
         }
         line.scopes.extend_from_slice(common);
+    }
+}
+
+/// State the cost object of the document line each ledger line comes
+/// from (`by_source`: source line id to dimension value id) on that ledger
+/// line, beside any values it already states. Lines that carry an exact
+/// set are left as they are.
+pub fn add_cost_objects(lines: &mut [GlLine], by_source: &std::collections::HashMap<Uuid, Uuid>) {
+    for line in lines {
+        let Some(value) = line.source_line_id.and_then(|id| by_source.get(&id)) else {
+            continue;
+        };
+        match &mut line.dimensions {
+            Dimensions::Defaults => line.dimensions = Dimensions::Stated(vec![*value]),
+            Dimensions::Stated(values) => {
+                if !values.contains(value) {
+                    values.push(*value);
+                }
+            }
+            Dimensions::Exact(_) => {}
+        }
+    }
+}
+
+/// The field of a document line that names its cost object.
+pub fn cost_object_field() -> FieldMeta {
+    FieldMeta::new(
+        "cost_object_id",
+        "Cost object",
+        FieldType::link("dimension_value"),
+    )
+    .help(
+        "The job, project, batch or other cost object the line is for: a dimension value. It \
+         goes on the stock movement and on the line's general-ledger entries.",
+    )
+}
+
+/// Why a document line cannot name this cost object, or `None` when it
+/// can (or names none): it must be an active value of an active dimension
+/// of the company. Whether the posting date is within its life is decided
+/// when the document posts.
+pub async fn cost_object_refusal(
+    conn: &mut PgConnection,
+    company_id: Uuid,
+    cost_object_id: Option<Uuid>,
+) -> Result<Option<String>> {
+    match cost_object_id {
+        Some(id) => values_refusal(conn, company_id, &[id]).await,
+        None => Ok(None),
     }
 }
 

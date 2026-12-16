@@ -188,7 +188,9 @@ async fn collect(ctx: &mut Ctx<'_>, company: Uuid, as_of: NaiveDate) -> Result<G
         .into_iter()
         .collect();
     let on_hand: Vec<(Uuid, Uuid, Decimal)> = sqlx::query_as(
-        "SELECT l.item_id, l.warehouse_id, l.qty FROM stock_level l
+        "SELECT l.item_id, l.warehouse_id,
+                l.qty - COALESCE(stock_blocked_qty(l.item_id, l.warehouse_id), 0)
+         FROM stock_level l
          JOIN warehouse w ON w.id = l.warehouse_id
          WHERE l.company_id = $1 AND l.item_id = ANY($2) AND NOT w.transit AND l.qty > 0",
     )
