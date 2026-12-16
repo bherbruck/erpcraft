@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod report_views;
 mod blockers;
 mod credit;
 mod policy;
@@ -137,6 +138,11 @@ impl Module for SalesModule {
                 version: 16,
                 name: "salespeople",
                 sql: include_str!("../migrations/0016_salespeople.sql"),
+            },
+            Migration {
+                version: 17,
+                name: "report_views",
+                sql: include_str!("../migrations/0017_report_views.sql"),
             },
         ]
     }
@@ -273,6 +279,10 @@ impl Module for SalesModule {
             command(credit::PostCredit),
             command(credit::ReverseCredit),
         ]
+    }
+
+    fn report_views(&self) -> Vec<erpcraft_kernel::report_view::ReportView> {
+        report_views::views()
     }
 }
 

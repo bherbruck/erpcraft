@@ -114,7 +114,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Kind::Text => "text",
             Kind::Number => "number",
@@ -127,7 +127,7 @@ impl Kind {
         }
     }
 
-    fn parse(text: &str) -> Option<Kind> {
+    pub(crate) fn parse(text: &str) -> Option<Kind> {
         Some(match text {
             "text" => Kind::Text,
             "number" => Kind::Number,
@@ -614,6 +614,9 @@ pub async fn add_columns(kernel: &Kernel) -> Result<Vec<String>> {
 
 /// The table a resource's values are in: an entity's own, or `document`.
 fn table_of(registry: &Registry, resource: &str) -> Option<String> {
+    if crate::record_type::is_type_name(resource) {
+        return Some(crate::record_type::TABLE.to_owned());
+    }
     if let Ok(entity) = registry.entity(resource) {
         return Some(entity.table.clone());
     }
@@ -683,7 +686,21 @@ pub async fn sync_indexes(kernel: &Kernel) -> Result<IndexSync> {
         let Some(table) = table_of(registry, &def.resource) else {
             continue;
         };
-        let (definition, partial) = if table == "document" {
+        let (definition, partial) = if table == crate::record_type::TABLE {
+            // The name of a record type is checked when it is defined and
+            // by the table: `x_` names, letters, digits, `_` and one dot.
+            if !crate::record_type::is_type_name(&def.resource) {
+                continue;
+            }
+            (
+                format!(
+                    "ON {table} ({}) WHERE type = '{}'",
+                    def.index_sql(),
+                    def.resource
+                ),
+                true,
+            )
+        } else if table == "document" {
             // The type is an identifier: checked when the field is defined
             // and by the table.
             if !is_ident(&def.resource) {
@@ -998,6 +1015,9 @@ async fn readable(ctx: &mut Ctx<'_>, target: &str, ids: &[Uuid]) -> Result<BTree
     if registry.entity(target).is_ok() {
         return crate::entity::readable_ids(ctx, target, ids).await;
     }
+    if crate::record_type::is_type_name(target) {
+        return crate::record_type::reachable(ctx, target, "read", ids).await;
+    }
     if registry.doc_type(target).is_ok() {
         // Of the type the field links to, and readable.
         let of_type: Vec<Uuid> =
@@ -1228,6 +1248,16 @@ pub(crate) async fn prepare(
         }
     }
     Ok(Some(merged))
+}
+
+/// A value as a field of `kind` with `settings` stores it, or why it cannot
+/// be: what a record type checks when a field changes kind.
+pub(crate) fn normalize_kind(
+    kind: Kind,
+    settings: &Settings,
+    value: &Value,
+) -> std::result::Result<Value, String> {
+    normalize_as(kind, settings, value)
 }
 
 /// A value as it is stored, or why it cannot be.
@@ -1554,7 +1584,7 @@ pub struct CustomFieldAccess {
 }
 
 impl CustomField {
-    fn of(def: &FieldDef, registry: &Registry) -> CustomField {
+    pub(crate) fn of(def: &FieldDef, registry: &Registry) -> CustomField {
         CustomField {
             id: def.id,
             resource: def.resource.clone(),
@@ -1719,6 +1749,19 @@ async fn check(ctx: &mut Ctx<'_>, p: &Proposed<'_>) -> Result<()> {
                 ));
             }
         }
+    } else if crate::record_type::is_type_name(resource) {
+        if !crate::record_type::exists(&mut *ctx.conn, resource).await? {
+            return Err(Error::field(
+                "resource",
+                format_args!("there is no record type '{resource}'"),
+            ));
+        }
+        if p.collection.is_some() {
+            return Err(Error::field(
+                "collection",
+                "is for the lines of a document type; a record type has none",
+            ));
+        }
     } else {
         return Err(Error::field(
             "resource",
@@ -1872,15 +1915,26 @@ async fn check_settings(ctx: &mut Ctx<'_>, p: &Proposed<'_>) -> Result<()> {
         Kind::Link => {
             only(&["target"])?;
             let registry = ctx.kernel.registry();
+            let record_type = match s.target.as_deref() {
+                Some(target) if crate::record_type::is_type_name(target) => {
+                    crate::record_type::exists(&mut *ctx.conn, target).await?
+                }
+                _ => false,
+            };
             match s.target.as_deref() {
                 Some(target)
-                    if registry.entity(target).is_ok() || registry.doc_type(target).is_ok() =>
+                    if record_type
+                        || registry.entity(target).is_ok()
+                        || registry.doc_type(target).is_ok() =>
                 {
                     Ok(())
                 }
                 Some(target) => Err(Error::field(
                     "settings",
-                    format_args!("the target '{target}' is neither an entity nor a document type"),
+                    format_args!(
+                        "the target '{target}' is neither an entity, a document type nor a \
+                         record type"
+                    ),
                 )),
                 None => Err(Error::field(
                     "settings",
@@ -1993,92 +2047,102 @@ impl Command for Create {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: CreateInput) -> Result<CustomField> {
         ctx.actor.require_global(MANAGE)?;
-        let name = input.name.trim().to_owned();
-        if !is_ident(&name) || name.len() > 40 {
-            return Err(Error::field(
-                "name",
-                "must be lowercase letters, digits and underscores, starting with a letter, at \
-                 most 40 characters",
-            ));
-        }
-        let label = input.label.trim().to_owned();
-        if label.is_empty() {
-            return Err(Error::field("label", "is required"));
-        }
-        let collection = clean(input.collection);
-        let validation = clean(input.validation);
-        let read_permission = clean(input.read_permission);
-        let write_permission = clean(input.write_permission);
-        let default = input.default.filter(|v| !v.is_null());
-        check(
-            ctx,
-            &Proposed {
-                resource: &input.resource,
-                collection: collection.as_deref(),
-                kind: input.kind,
-                settings: &input.settings,
-                required: input.required,
-                default: default.as_ref(),
-                validation: validation.as_deref(),
-                read_permission: read_permission.as_deref(),
-                write_permission: write_permission.as_deref(),
-                indexed: input.indexed,
-            },
-        )
-        .await?;
-        let taken: Option<bool> = sqlx::query_scalar(
-            "SELECT hidden FROM custom_field
-             WHERE resource = $1 AND coalesce(collection, '') = coalesce($2, '') AND name = $3",
-        )
-        .bind(&input.resource)
-        .bind(&collection)
-        .bind(&name)
-        .fetch_optional(&mut *ctx.conn)
-        .await?;
-        if let Some(hidden) = taken {
-            return Err(Error::duplicate(if hidden {
-                format!(
-                    "the field '{name}' was removed and its values kept; show it again with \
-                     custom_field.update and hidden false"
-                )
-            } else {
-                format!("'{}' already has a custom field '{name}'", input.resource)
-            })
-            .with_field("name"));
-        }
-        let default = default
-            .map(|v| normalize_as(input.kind, &input.settings, &v))
-            .transpose()
-            .map_err(|why| Error::field("default", why))?;
-        let row: Row = sqlx::query_as(&format!(
-            "INSERT INTO custom_field (id, resource, collection, name, label, kind, settings,
-                 required, default_value, help, validation, validation_message, read_permission,
-                 write_permission, indexed, position, created_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-             RETURNING {COLUMNS}"
-        ))
-        .bind(new_id())
-        .bind(&input.resource)
-        .bind(&collection)
-        .bind(&name)
-        .bind(&label)
-        .bind(input.kind.as_str())
-        .bind(serde_json::to_value(&input.settings).map_err(Error::internal)?)
-        .bind(input.required)
-        .bind(default)
-        .bind(clean(input.help))
-        .bind(&validation)
-        .bind(clean(input.validation_message))
-        .bind(&read_permission)
-        .bind(&write_permission)
-        .bind(input.indexed)
-        .bind(input.position.unwrap_or(0))
-        .bind(ctx.actor.user_id)
-        .fetch_one(&mut *ctx.conn)
-        .await?;
-        ctx.kernel.custom_fields().invalidate();
-        Ok(output(ctx, row))
+        create(ctx, input).await
     }
+}
+
+/// Define a field from the input of `custom_field.create`, for a caller
+/// whose right to was checked: a record type defines its fields so.
+pub(crate) async fn create_field(ctx: &mut Ctx<'_>, input: Value) -> Result<CustomField> {
+    create(ctx, crate::input::parse(input, "input")?).await
+}
+
+async fn create(ctx: &mut Ctx<'_>, input: CreateInput) -> Result<CustomField> {
+    let name = input.name.trim().to_owned();
+    if !is_ident(&name) || name.len() > 40 {
+        return Err(Error::field(
+            "name",
+            "must be lowercase letters, digits and underscores, starting with a letter, at \
+             most 40 characters",
+        ));
+    }
+    let label = input.label.trim().to_owned();
+    if label.is_empty() {
+        return Err(Error::field("label", "is required"));
+    }
+    let collection = clean(input.collection);
+    let validation = clean(input.validation);
+    let read_permission = clean(input.read_permission);
+    let write_permission = clean(input.write_permission);
+    let default = input.default.filter(|v| !v.is_null());
+    check(
+        ctx,
+        &Proposed {
+            resource: &input.resource,
+            collection: collection.as_deref(),
+            kind: input.kind,
+            settings: &input.settings,
+            required: input.required,
+            default: default.as_ref(),
+            validation: validation.as_deref(),
+            read_permission: read_permission.as_deref(),
+            write_permission: write_permission.as_deref(),
+            indexed: input.indexed,
+        },
+    )
+    .await?;
+    let taken: Option<bool> = sqlx::query_scalar(
+        "SELECT hidden FROM custom_field
+         WHERE resource = $1 AND coalesce(collection, '') = coalesce($2, '') AND name = $3",
+    )
+    .bind(&input.resource)
+    .bind(&collection)
+    .bind(&name)
+    .fetch_optional(&mut *ctx.conn)
+    .await?;
+    if let Some(hidden) = taken {
+        return Err(Error::duplicate(if hidden {
+            format!(
+                "the field '{name}' was removed and its values kept; show it again with \
+                 custom_field.update and hidden false"
+            )
+        } else {
+            format!("'{}' already has a custom field '{name}'", input.resource)
+        })
+        .with_field("name"));
+    }
+    let default = default
+        .map(|v| normalize_as(input.kind, &input.settings, &v))
+        .transpose()
+        .map_err(|why| Error::field("default", why))?;
+    let row: Row = sqlx::query_as(&format!(
+        "INSERT INTO custom_field (id, resource, collection, name, label, kind, settings,
+             required, default_value, help, validation, validation_message, read_permission,
+             write_permission, indexed, position, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+         RETURNING {COLUMNS}"
+    ))
+    .bind(new_id())
+    .bind(&input.resource)
+    .bind(&collection)
+    .bind(&name)
+    .bind(&label)
+    .bind(input.kind.as_str())
+    .bind(serde_json::to_value(&input.settings).map_err(Error::internal)?)
+    .bind(input.required)
+    .bind(default)
+    .bind(clean(input.help))
+    .bind(&validation)
+    .bind(clean(input.validation_message))
+    .bind(&read_permission)
+    .bind(&write_permission)
+    .bind(input.indexed)
+    .bind(input.position.unwrap_or(0))
+    .bind(ctx.actor.user_id)
+    .fetch_one(&mut *ctx.conn)
+    .await?;
+    ctx.kernel.custom_fields().invalidate();
+    Ok(output(ctx, row))
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -2150,87 +2214,124 @@ impl Command for Update {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: UpdateInput) -> Result<CustomField> {
         ctx.actor.require_global(MANAGE)?;
-        let row = stored(ctx, input.id).await?;
-        let kind = Kind::parse(&row.kind).unwrap_or(Kind::Text);
-        let current: Settings = serde_json::from_value(row.settings.clone()).unwrap_or_default();
-        let settings = match input.settings {
-            Some(mut settings) => {
-                if kind == Kind::Link && settings.target != current.target {
-                    return Err(Error::field(
-                        "settings",
-                        "the target of a link cannot change: the values name records of it",
-                    ));
-                }
-                settings.target = current.target.clone();
-                settings
-            }
-            None => current,
-        };
-        let label = match input.label {
-            Some(label) if label.trim().is_empty() => {
-                return Err(Error::field("label", "is required"));
-            }
-            Some(label) => label.trim().to_owned(),
-            None => row.label.clone(),
-        };
-        let default = match input.default {
-            Some(value) => value.filter(|v| !v.is_null()),
-            None => row.default_value.clone(),
-        };
-        let validation = replace(row.validation.clone(), input.validation);
-        let read_permission = replace(row.read_permission.clone(), input.read_permission);
-        let write_permission = replace(row.write_permission.clone(), input.write_permission);
-        let required = input.required.unwrap_or(row.required);
-        let indexed = input.indexed.unwrap_or(row.indexed);
-        check(
-            ctx,
-            &Proposed {
-                resource: &row.resource,
-                collection: row.collection.as_deref(),
-                kind,
-                settings: &settings,
-                required,
-                default: default.as_ref(),
-                validation: validation.as_deref(),
-                read_permission: read_permission.as_deref(),
-                write_permission: write_permission.as_deref(),
-                indexed,
-            },
-        )
-        .await?;
-        let default = default
-            .map(|v| normalize_as(kind, &settings, &v))
-            .transpose()
-            .map_err(|why| Error::field("default", why))?;
-        let row: Row = sqlx::query_as(&format!(
-            "UPDATE custom_field SET label = $2, settings = $3, required = $4,
-                 default_value = $5, help = $6, validation = $7, validation_message = $8,
-                 read_permission = $9, write_permission = $10, indexed = $11, position = $12,
-                 hidden = $13, updated_at = now(),
-                 index_error = NULL, index_failures = 0, index_retry_at = NULL
-             WHERE id = $1 RETURNING {COLUMNS}"
-        ))
-        .bind(row.id)
-        .bind(&label)
-        .bind(serde_json::to_value(&settings).map_err(Error::internal)?)
-        .bind(required)
-        .bind(default)
-        .bind(replace(row.help.clone(), input.help))
-        .bind(&validation)
-        .bind(replace(
-            row.validation_message.clone(),
-            input.validation_message,
-        ))
-        .bind(&read_permission)
-        .bind(&write_permission)
-        .bind(indexed)
-        .bind(input.position.unwrap_or(row.position))
-        .bind(input.hidden.unwrap_or(row.hidden))
-        .fetch_one(&mut *ctx.conn)
-        .await?;
-        ctx.kernel.custom_fields().invalidate();
-        Ok(output(ctx, row))
+        update(ctx, input).await
     }
+}
+
+/// Change a field with the input of `custom_field.update`, for a caller
+/// whose right to was checked.
+pub(crate) async fn update_field(ctx: &mut Ctx<'_>, input: Value) -> Result<CustomField> {
+    update(ctx, crate::input::parse(input, "input")?).await
+}
+
+async fn update(ctx: &mut Ctx<'_>, input: UpdateInput) -> Result<CustomField> {
+    let row = stored(ctx, input.id).await?;
+    let kind = Kind::parse(&row.kind).unwrap_or(Kind::Text);
+    let current: Settings = serde_json::from_value(row.settings.clone()).unwrap_or_default();
+    let settings = match input.settings {
+        Some(mut settings) => {
+            if kind == Kind::Link && settings.target != current.target {
+                return Err(Error::field(
+                    "settings",
+                    "the target of a link cannot change: the values name records of it",
+                ));
+            }
+            settings.target = current.target.clone();
+            settings
+        }
+        None => current,
+    };
+    let label = match input.label {
+        Some(label) if label.trim().is_empty() => {
+            return Err(Error::field("label", "is required"));
+        }
+        Some(label) => label.trim().to_owned(),
+        None => row.label.clone(),
+    };
+    let default = match input.default {
+        Some(value) => value.filter(|v| !v.is_null()),
+        None => row.default_value.clone(),
+    };
+    let validation = replace(row.validation.clone(), input.validation);
+    let read_permission = replace(row.read_permission.clone(), input.read_permission);
+    let write_permission = replace(row.write_permission.clone(), input.write_permission);
+    let required = input.required.unwrap_or(row.required);
+    let indexed = input.indexed.unwrap_or(row.indexed);
+    check(
+        ctx,
+        &Proposed {
+            resource: &row.resource,
+            collection: row.collection.as_deref(),
+            kind,
+            settings: &settings,
+            required,
+            default: default.as_ref(),
+            validation: validation.as_deref(),
+            read_permission: read_permission.as_deref(),
+            write_permission: write_permission.as_deref(),
+            indexed,
+        },
+    )
+    .await?;
+    let default = default
+        .map(|v| normalize_as(kind, &settings, &v))
+        .transpose()
+        .map_err(|why| Error::field("default", why))?;
+    let row: Row = sqlx::query_as(&format!(
+        "UPDATE custom_field SET label = $2, settings = $3, required = $4,
+             default_value = $5, help = $6, validation = $7, validation_message = $8,
+             read_permission = $9, write_permission = $10, indexed = $11, position = $12,
+             hidden = $13, updated_at = now(),
+             index_error = NULL, index_failures = 0, index_retry_at = NULL
+         WHERE id = $1 RETURNING {COLUMNS}"
+    ))
+    .bind(row.id)
+    .bind(&label)
+    .bind(serde_json::to_value(&settings).map_err(Error::internal)?)
+    .bind(required)
+    .bind(default)
+    .bind(replace(row.help.clone(), input.help))
+    .bind(&validation)
+    .bind(replace(
+        row.validation_message.clone(),
+        input.validation_message,
+    ))
+    .bind(&read_permission)
+    .bind(&write_permission)
+    .bind(indexed)
+    .bind(input.position.unwrap_or(row.position))
+    .bind(input.hidden.unwrap_or(row.hidden))
+    .fetch_one(&mut *ctx.conn)
+    .await?;
+    ctx.kernel.custom_fields().invalidate();
+    Ok(output(ctx, row))
+}
+
+/// Change the kind (and settings) of a field whose stored values were
+/// converted to it: see `record_type.update`. Its index, built over the
+/// old kind, is dropped here and built again by the index job.
+pub(crate) async fn change_kind(
+    ctx: &mut Ctx<'_>,
+    id: Uuid,
+    kind: Kind,
+    settings: &Settings,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE custom_field SET kind = $2, settings = $3, updated_at = now(),
+             index_error = NULL, index_failures = 0, index_retry_at = NULL
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(kind.as_str())
+    .bind(serde_json::to_value(settings).map_err(Error::internal)?)
+    .execute(&mut *ctx.conn)
+    .await?;
+    // The name is made from the id; no text a user entered.
+    sqlx::query(&format!("DROP INDEX IF EXISTS erp_cf_{}", id.simple()))
+        .execute(&mut *ctx.conn)
+        .await?;
+    ctx.kernel.custom_fields().invalidate();
+    Ok(())
 }
 
 #[derive(Deserialize, JsonSchema)]

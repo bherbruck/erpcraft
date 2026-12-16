@@ -1176,6 +1176,10 @@ impl<'a> Ctx<'a> {
         let Some((resource, _)) = point.split_once('.') else {
             return Ok(json!({}));
         };
+        // A record of a type defined at runtime: the one the command touched.
+        if resource == crate::record_type::RESOURCE {
+            return crate::record_type::policy_custom(self).await;
+        }
         let defs = crate::custom_field::defs(self.kernel, &mut *self.conn).await?;
         if defs.shown(resource, None).is_empty() {
             return Ok(json!({}));

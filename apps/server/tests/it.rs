@@ -268,6 +268,16 @@ mod ship_to_prices;
 mod handling_units;
 #[path = "lot_status.rs"]
 mod lot_status;
+#[path = "import.rs"]
+mod import;
+#[path = "reporting.rs"]
+mod reporting;
+#[path = "production_operations.rs"]
+mod production_operations;
+#[path = "record_types.rs"]
+mod record_types;
+#[path = "bundles.rs"]
+mod bundles;
 
 /// Every file in tests/ is either a module here or a `[[test]]` of its own,
 /// so a new test file cannot be left out without anyone noticing.

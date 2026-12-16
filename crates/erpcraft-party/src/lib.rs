@@ -20,6 +20,7 @@
 //! around them. Printing and e-invoices read through [`load`],
 //! [`load_readable`] and the command `document.parties`.
 
+mod report_views;
 mod netting;
 
 use std::sync::Arc;
@@ -90,6 +91,11 @@ impl Module for PartyModule {
                 name: "netting",
                 sql: include_str!("../migrations/0008_netting.sql"),
             },
+            Migration {
+                version: 9,
+                name: "report_views",
+                sql: include_str!("../migrations/0009_report_views.sql"),
+            },
         ]
     }
 
@@ -116,6 +122,10 @@ impl Module for PartyModule {
             command(netting::Proposal),
             command(netting::Statement),
         ]
+    }
+
+    fn report_views(&self) -> Vec<erpcraft_kernel::report_view::ReportView> {
+        report_views::views()
     }
 }
 

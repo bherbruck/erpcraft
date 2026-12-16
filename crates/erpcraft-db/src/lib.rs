@@ -17,11 +17,64 @@ pub async fn connect(url: &str) -> Result<PgPool> {
 }
 
 /// One SQL script. Versions are per module and applied in ascending order.
+///
+/// A script that needs another module's migration says so in its leading
+/// comment, one line per migration it needs:
+///
+/// ```sql
+/// -- erpcraft:requires kernel 34
+/// ```
+///
+/// Until that module's migration of at least that version has run, the
+/// script and the rest of its module's migrations wait: they run at the
+/// end of the same migration run, once the other module has caught up. A
+/// database whose modules are ahead of its kernel gets its migrations in
+/// an order that works, without the scripts knowing about it.
 #[derive(Debug, Clone)]
 pub struct Migration {
     pub version: i32,
     pub name: &'static str,
     pub sql: &'static str,
+}
+
+/// How a migration's leading comment names a migration it needs.
+const REQUIRES: &str = "-- erpcraft:requires ";
+
+impl Migration {
+    /// The migrations of other modules this one needs, as (module, least
+    /// version), from the `-- erpcraft:requires <module> <version>` lines
+    /// of its leading comment.
+    pub fn requires(&self) -> Result<Vec<(String, i32)>> {
+        let mut needs = vec![];
+        for line in self.sql.lines().map(str::trim) {
+            if line.is_empty() {
+                continue;
+            }
+            if !line.starts_with("--") {
+                break;
+            }
+            let Some(rest) = line.strip_prefix(REQUIRES) else {
+                continue;
+            };
+            let mut words = rest.split_whitespace();
+            match (
+                words.next(),
+                words.next().and_then(|v| v.parse::<i32>().ok()),
+                words.next(),
+            ) {
+                (Some(module), Some(version), None) if version > 0 => {
+                    needs.push((module.to_owned(), version));
+                }
+                _ => {
+                    return Err(Error::Internal(format!(
+                        "migration {} ({}): '{line}' is not '{REQUIRES}<module> <version>'",
+                        self.version, self.name
+                    )));
+                }
+            }
+        }
+        Ok(needs)
+    }
 }
 
 /// The migrations one module owns.
@@ -212,35 +265,159 @@ async fn run(conn: &mut PgConnection, sets: &[MigrationSet]) -> Result<usize> {
     .execute(&mut *conn)
     .await?;
 
+    // Every module a migration needs must be one the binary has.
+    for set in sets {
+        for migration in &set.migrations {
+            for (module, _) in migration.requires()? {
+                if module == set.module || !sets.iter().any(|s| s.module == module) {
+                    return Err(Error::Internal(format!(
+                        "migration {} {} ({}) requires the module '{module}', which is {}",
+                        set.module,
+                        migration.version,
+                        migration.name,
+                        if module == set.module {
+                            "its own"
+                        } else {
+                            "not registered"
+                        }
+                    )));
+                }
+            }
+        }
+    }
+
     let mut applied = 0;
+    // The sets whose next migration needs one that has not run yet, with
+    // the migrations they have left. They run after the others.
+    let mut waiting: Vec<(&MigrationSet, Vec<Migration>)> = vec![];
     for set in sets {
         let mut migrations = set.migrations.clone();
         migrations.sort_by_key(|m| m.version);
-        for migration in migrations {
-            let done: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM erpcraft_migration WHERE module = $1 AND version = $2)",
+        let left = apply_set(conn, &set.module, migrations, &mut applied).await?;
+        if !left.is_empty() {
+            waiting.push((set, left));
+        }
+    }
+    while !waiting.is_empty() {
+        let mut progressed = false;
+        let mut still = vec![];
+        for (set, left) in waiting {
+            let before = left.len();
+            let left = apply_set(conn, &set.module, left, &mut applied).await?;
+            progressed |= left.len() < before;
+            if !left.is_empty() {
+                still.push((set, left));
+            }
+        }
+        waiting = still;
+        if !progressed {
+            break;
+        }
+    }
+    // What still waits needs a migration this run was not given (a run
+    // over some modules' older versions): it stays pending for the next.
+    for (set, left) in &waiting {
+        let first = &left[0];
+        tracing::warn!(
+            module = %set.module,
+            version = first.version,
+            name = first.name,
+            "migration waits for a migration of another module that has not run"
+        );
+    }
+    Ok(applied)
+}
+
+/// Apply a module's migrations in order, those not recorded yet, until one
+/// needs another module's migration that has not run. Returns the
+/// migrations left from that one on.
+async fn apply_set(
+    conn: &mut PgConnection,
+    module: &str,
+    migrations: Vec<Migration>,
+    applied: &mut usize,
+) -> Result<Vec<Migration>> {
+    for (at, migration) in migrations.iter().enumerate() {
+        let done: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM erpcraft_migration WHERE module = $1 AND version = $2)",
+        )
+        .bind(module)
+        .bind(migration.version)
+        .fetch_one(&mut *conn)
+        .await?;
+        if done {
+            continue;
+        }
+        for (needed, version) in migration.requires()? {
+            let ready: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM erpcraft_migration
+                                WHERE module = $1 AND version >= $2)",
             )
-            .bind(&set.module)
-            .bind(migration.version)
+            .bind(&needed)
+            .bind(version)
             .fetch_one(&mut *conn)
             .await?;
-            if done {
-                continue;
+            if !ready {
+                return Ok(migrations[at..].to_vec());
             }
-            let mut tx = conn.begin().await?;
-            sqlx::raw_sql(migration.sql).execute(&mut *tx).await?;
-            sqlx::query(
-                "INSERT INTO erpcraft_migration (module, version, name) VALUES ($1, $2, $3)",
-            )
-            .bind(&set.module)
+        }
+        let mut tx = conn.begin().await?;
+        sqlx::raw_sql(migration.sql).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO erpcraft_migration (module, version, name) VALUES ($1, $2, $3)")
+            .bind(module)
             .bind(migration.version)
             .bind(migration.name)
             .execute(&mut *tx)
             .await?;
-            tx.commit().await?;
-            tracing::info!(module = %set.module, version = migration.version, name = migration.name, "applied migration");
-            applied += 1;
+        tx.commit().await?;
+        tracing::info!(
+            module,
+            version = migration.version,
+            name = migration.name,
+            "applied migration"
+        );
+        *applied += 1;
+    }
+    Ok(vec![])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn migration(sql: &'static str) -> Migration {
+        Migration {
+            version: 3,
+            name: "views",
+            sql,
         }
     }
-    Ok(applied)
+
+    #[test]
+    fn a_migration_names_what_it_requires_in_its_leading_comment() {
+        let m = migration(
+            "-- Views.\n--\n-- erpcraft:requires kernel 34\n-- erpcraft:requires gl 2\n\nCREATE VIEW v AS SELECT 1;\n-- erpcraft:requires late 9\n",
+        );
+        assert_eq!(
+            m.requires().unwrap(),
+            vec![("kernel".to_owned(), 34), ("gl".to_owned(), 2)]
+        );
+        assert!(
+            migration("CREATE TABLE t ();")
+                .requires()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(migration("-- erpcraft:requires kernel").requires().is_err());
+        assert!(
+            migration("-- erpcraft:requires kernel x")
+                .requires()
+                .is_err()
+        );
+        assert!(
+            migration("-- erpcraft:requires kernel 3 4")
+                .requires()
+                .is_err()
+        );
+    }
 }

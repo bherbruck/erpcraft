@@ -24,6 +24,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+mod operations;
+mod report;
+mod report_views;
 mod routing;
 
 const PRODUCTION_ORDER: &str = "production_order";
@@ -85,6 +88,31 @@ impl Module for ManufacturingModule {
                 name: "cost_objects",
                 sql: include_str!("../migrations/0007_cost_objects.sql"),
             },
+            Migration {
+                version: 8,
+                name: "work_center_rates",
+                sql: include_str!("../migrations/0008_work_center_rates.sql"),
+            },
+            Migration {
+                version: 9,
+                name: "routings",
+                sql: include_str!("../migrations/0009_routings.sql"),
+            },
+            Migration {
+                version: 10,
+                name: "operation_progress",
+                sql: include_str!("../migrations/0010_operation_progress.sql"),
+            },
+            Migration {
+                version: 11,
+                name: "report_views",
+                sql: include_str!("../migrations/0011_report_views.sql"),
+            },
+            Migration {
+                version: 12,
+                name: "report_wip_account",
+                sql: include_str!("../migrations/0012_report_wip_account.sql"),
+            },
         ]
     }
 
@@ -113,6 +141,40 @@ impl Module for ManufacturingModule {
             .boolean("active", "Whether the work center is active")
             .refuse_when("!facts.active")
             .refusal("the work center is inactive"),
+            PolicyPoint::new(
+                operations::OVER_REPORT,
+                "Asked when a production report, or the reversal of one, would bring an \
+                 operation more units (good plus scrap) than the operation before it passed on \
+                 and did not receive (the order's quantity for the first operation), or when a \
+                 report would receive more than the order still holds (what it started less \
+                 what was received and scrapped). Refused unless configured \
+                 otherwise; a company that makes extra at the first operation allows it, for \
+                 example with `facts.first_operation`.",
+            )
+            .number("operation_seq", "The step of the operation")
+            .number("qty", "Good plus scrap the operation would have")
+            .number(
+                "available",
+                "What the operation before passed on and did not receive, less what was \
+                 reported; for a receipt, what the order still holds",
+            )
+            .boolean(
+                "first_operation",
+                "Whether it is the order's first operation",
+            )
+            .refuse_when("facts.qty > facts.available")
+            .refusal("an operation cannot take more than the one before it passed on"),
+            PolicyPoint::new(
+                operations::EARLY_OUTPUT,
+                "Asked when a production report receives output into stock at an operation \
+                 before the last. Refused unless configured otherwise; a company whose last \
+                 operations are packing or inspection that does not hold stock back allows it, \
+                 for example with `facts.operation_seq >= 20`.",
+            )
+            .number("operation_seq", "The step of the operation")
+            .text("work_center_code", "The code of the work center")
+            .refuse_by_default()
+            .refusal("output is received at the last operation"),
         ]
     }
 
@@ -178,6 +240,23 @@ impl Module for ManufacturingModule {
                         .quantity()
                         .readonly()
                         .help("How many of the component's stock unit one of the line's unit is."),
+                )
+                .field(
+                    FieldMeta::new("operation_seq", "Consumed at operation", FieldType::Int).help(
+                        "For orders tracked by operation: the step of the routing that consumes \
+                         it; the first when left out.",
+                    ),
+                )
+                .field(
+                    FieldMeta::new(
+                        "issue_method",
+                        "Issue",
+                        FieldType::options(&["backflush", "manual"]),
+                    )
+                    .help(
+                        "For orders tracked by operation: backflush takes it in proportion to \
+                         the units reported; manual only as a report names it.",
+                    ),
                 )
                 .field(created())
                 .order_by(&["bom_id", "created_at", "id"])
@@ -251,22 +330,38 @@ impl Module for ManufacturingModule {
                 .validator(validate_bom_line),
         ];
         all.extend(routing::entities());
+        all.extend(operations::entities());
         all
     }
 
     fn doc_types(&self) -> Vec<Arc<dyn DocumentHandler>> {
-        vec![Arc::new(ProductionOrder)]
+        vec![
+            Arc::new(ProductionOrder),
+            Arc::new(report::ProductionReport),
+        ]
     }
 
     fn commands(&self) -> Vec<Arc<dyn DynCommand>> {
-        vec![
+        let mut all = vec![
             command(Release),
             command(Cancel),
             command(Complete),
             command(Reverse),
             command(routing::RecordTime),
             command(routing::Load),
-        ]
+            command(operations::Close),
+            command(operations::ProgressQuery),
+            command(operations::Queue),
+            command(operations::OperationLoad),
+            command(report::Post),
+            command(report::Reverse),
+        ];
+        all.extend(operations::step_commands().into_iter().map(command));
+        all
+    }
+
+    fn report_views(&self) -> Vec<erpcraft_kernel::report_view::ReportView> {
+        report_views::views()
     }
 }
 
@@ -331,7 +426,7 @@ struct Body {
 }
 
 #[derive(Debug, sqlx::FromRow)]
-struct Order {
+pub(crate) struct Order {
     bom_id: Uuid,
     /// In stock units.
     qty: Decimal,
@@ -342,6 +437,8 @@ struct Order {
     /// The product, from the bill.
     item_id: Uuid,
     cost_object_id: Option<Uuid>,
+    /// The routing it follows when tracked by operation.
+    routing_id: Option<Uuid>,
 }
 
 /// One activity of a released order: how much of it, at what rate.
@@ -380,8 +477,14 @@ pub async fn released(
     conn: &mut PgConnection,
     company_id: Uuid,
 ) -> Result<(Vec<(Uuid, Uuid, Decimal)>, Vec<(Uuid, Uuid, Decimal)>)> {
+    // An order tracked by operation has already consumed what its posted
+    // reports took, and brought in what they received.
     let needs = sqlx::query_as(
-        "SELECT c.item_id, o.warehouse_id, sum(c.qty)
+        "SELECT c.item_id, o.warehouse_id,
+                sum(GREATEST(c.qty - COALESCE((
+                    SELECT sum(rc.qty) FROM production_report_component rc
+                    JOIN document rd ON rd.id = rc.document_id AND rd.status = 'posted'
+                    WHERE rc.component_id = c.id), 0), 0))
          FROM production_order_component c
          JOIN production_order o ON o.document_id = c.document_id
          JOIN document d ON d.id = c.document_id
@@ -392,7 +495,11 @@ pub async fn released(
     .fetch_all(&mut *conn)
     .await?;
     let makes = sqlx::query_as(
-        "SELECT b.item_id, o.warehouse_id, sum(o.qty)
+        "SELECT b.item_id, o.warehouse_id,
+                sum(GREATEST(o.qty - COALESCE((
+                    SELECT sum(r.output_qty) FROM production_report r
+                    JOIN document rd ON rd.id = r.document_id AND rd.status = 'posted'
+                    WHERE r.order_id = o.document_id), 0), 0))
          FROM production_order o
          JOIN bom b ON b.id = o.bom_id
          JOIN document d ON d.id = o.document_id
@@ -465,7 +572,7 @@ async fn production_variance_account(
 /// Whether an account carries stock: the product's or a component's
 /// inventory account, or any account an inventory account rule of the
 /// company names.
-async fn carries_stock(
+pub(crate) async fn carries_stock(
     conn: &mut PgConnection,
     company_id: Uuid,
     account: Uuid,
@@ -485,10 +592,10 @@ async fn carries_stock(
     .await?)
 }
 
-async fn load_order(conn: &mut PgConnection, document_id: Uuid) -> Result<Order> {
+pub(crate) async fn load_order(conn: &mut PgConnection, document_id: Uuid) -> Result<Order> {
     let order = sqlx::query_as(
         "SELECT o.bom_id, o.qty, o.uom, o.factor, o.warehouse_id, o.due_date, b.item_id,
-                o.cost_object_id
+                o.cost_object_id, o.routing_id
          FROM production_order o JOIN bom b ON b.id = o.bom_id
          WHERE o.document_id = $1",
     )
@@ -545,6 +652,12 @@ impl DocumentHandler for ProductionOrder {
                      by the order's date plus its bill's lead time.",
                 ),
                 FieldMeta::new("item_id", "Product", FieldType::link("item")).readonly(),
+                FieldMeta::new("routing_id", "Routing", FieldType::link("routing"))
+                    .readonly()
+                    .help(
+                        "The routing the order follows, set when it is released if its bill has \
+                         a routing valid on its date: the order is then tracked by operation.",
+                    ),
                 erpcraft_gl::cost_object_field().help(
                     "The job, batch or other cost object the order runs for: a dimension value. \
                      It goes on the components consumed, the product made and their \
@@ -614,6 +727,7 @@ impl DocumentHandler for ProductionOrder {
                 StateMeta::locked("completed", "Completed"),
                 StateMeta::locked("reversed", "Reversed"),
                 StateMeta::locked("cancelled", "Cancelled").unnumbered(),
+                StateMeta::locked("closed", "Closed"),
             ],
             initial_state: "draft".into(),
             transitions: vec![
@@ -622,6 +736,7 @@ impl DocumentHandler for ProductionOrder {
                 ("released".into(), "cancelled".into()),
                 ("released".into(), "completed".into()),
                 ("completed".into(), "reversed".into()),
+                ("released".into(), "closed".into()),
             ],
             summary: vec![
                 FieldMeta::new("item_id", "Product", FieldType::link("item")).readonly(),
@@ -753,6 +868,7 @@ impl DocumentHandler for ProductionOrder {
             "due_date": order.due_date,
             "item_id": order.item_id,
             "cost_object_id": order.cost_object_id,
+            "routing_id": order.routing_id,
             "components": load_components(conn, doc.id).await?,
             "activities": load_activities(conn, doc.id).await?,
             "operations": routing::operations(conn, doc.id).await?,
@@ -782,7 +898,11 @@ impl Command for Release {
             "Release a draft production order. It receives its number, can no longer be \
              changed, and takes its components from the bill of materials as the bill is now, \
              scaled to the quantity to make. Later changes to the bill do not change the order. \
-             Releasing an order that is already released returns it unchanged.",
+             If the bill has a routing valid on the order's date, the order is tracked by \
+             operation: the routing is copied onto it, and its conversion cost is absorbed \
+             through production reports at the work centers' rates, so the bill's activities \
+             are not copied. Otherwise the bill's activities and simple routing are absorbed \
+             at completion. Releasing an order that is already released returns it unchanged.",
         )
         .from_states(&["draft"])
         .permission("production_order:release")
@@ -883,45 +1003,52 @@ impl Command for Release {
         .bind(&quantities)
         .execute(&mut *ctx.conn)
         .await?;
-        // The labor and overhead it will absorb, at the company's rates now.
-        let activities: Vec<(Uuid, String, Decimal, Option<Decimal>)> = sqlx::query_as(
-            "SELECT a.activity_id, c.code, a.qty, r.rate
-             FROM bom_activity a JOIN cost_activity c ON c.id = a.activity_id
-             LEFT JOIN cost_activity_rate r ON r.activity_id = a.activity_id
-                                           AND r.company_id = $2
-             WHERE a.bom_id = $1 ORDER BY a.created_at, a.id",
-        )
-        .bind(order.bom_id)
-        .bind(doc.company_id)
-        .fetch_all(&mut *ctx.conn)
-        .await?;
-        for (index, (activity, code, per_run, rate)) in activities.iter().enumerate() {
-            let Some(rate) = rate else {
-                return Err(Error::validation(format!(
-                    "this company has no rate for activity {code}: add a cost_activity_rate"
-                )));
-            };
-            let qty = scaled(*per_run)?.round_dp(6);
-            if qty.is_zero() {
-                continue;
-            }
-            sqlx::query(
-                "INSERT INTO production_order_activity (id, document_id, line_no, activity_id,
-                     qty, rate)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+        // Its routing, at the company's work centers and rates now: a
+        // versioned routing valid on the order's date makes it tracked by
+        // operation; otherwise the bill's activities and simple routing are
+        // absorbed at completion, as before. An order tracked by operation
+        // absorbs its conversion cost through its reports, at the work
+        // centers' rates: the bill's activities are not copied onto it, so
+        // it shows no cost it will not absorb.
+        if !operations::release(ctx, &doc, &order, output_factor).await? {
+            // The labor and overhead it will absorb, at the company's rates now.
+            let activities: Vec<(Uuid, String, Decimal, Option<Decimal>)> = sqlx::query_as(
+                "SELECT a.activity_id, c.code, a.qty, r.rate
+                 FROM bom_activity a JOIN cost_activity c ON c.id = a.activity_id
+                 LEFT JOIN cost_activity_rate r ON r.activity_id = a.activity_id
+                                               AND r.company_id = $2
+                 WHERE a.bom_id = $1 ORDER BY a.created_at, a.id",
             )
-            .bind(new_id())
-            .bind(doc.id)
-            .bind(index as i32 + 1)
-            .bind(activity)
-            .bind(qty)
-            .bind(rate)
-            .execute(&mut *ctx.conn)
+            .bind(order.bom_id)
+            .bind(doc.company_id)
+            .fetch_all(&mut *ctx.conn)
             .await?;
+            for (index, (activity, code, per_run, rate)) in activities.iter().enumerate() {
+                let Some(rate) = rate else {
+                    return Err(Error::validation(format!(
+                        "this company has no rate for activity {code}: add a cost_activity_rate"
+                    )));
+                };
+                let qty = scaled(*per_run)?.round_dp(6);
+                if qty.is_zero() {
+                    continue;
+                }
+                sqlx::query(
+                    "INSERT INTO production_order_activity (id, document_id, line_no, activity_id,
+                         qty, rate)
+                     VALUES ($1, $2, $3, $4, $5, $6)",
+                )
+                .bind(new_id())
+                .bind(doc.id)
+                .bind(index as i32 + 1)
+                .bind(activity)
+                .bind(qty)
+                .bind(rate)
+                .execute(&mut *ctx.conn)
+                .await?;
+            }
+            routing::release(ctx, doc.company_id, doc.id, order.bom_id, made).await?;
         }
-
-        // Its routing, at the company's work centers and rates now.
-        routing::release(ctx, doc.company_id, doc.id, order.bom_id, made).await?;
         // The components are set aside for it, as far as free stock goes.
         let needs: Vec<erpcraft_stock::Need> = load_components(&mut *ctx.conn, doc.id)
             .await?
@@ -968,6 +1095,11 @@ impl Command for Cancel {
                 "a {} production order cannot be cancelled",
                 doc.status
             )));
+        }
+        if operations::has_posted_reports(&mut *ctx.conn, doc.id).await? {
+            return Err(Error::state(
+                "this production order has posted reports: reverse them, or close the order",
+            ));
         }
         erpcraft_stock::release(&mut *ctx.conn, doc.id).await?;
         document::transition(ctx, &mut doc, "cancelled").await?;
@@ -1042,6 +1174,12 @@ impl Command for Complete {
             )));
         }
         let order = load_order(&mut *ctx.conn, doc.id).await?;
+        if order.routing_id.is_some() {
+            return Err(Error::state(
+                "this production order is tracked by operation: post production reports on its \
+                 operations and close it with production_order.close",
+            ));
+        }
         let components = load_components(&mut *ctx.conn, doc.id).await?;
         if components.is_empty() {
             return Err(Error::internal(

@@ -72,6 +72,10 @@ pub async fn history(
         entity::get(ctx, resource, id).await.map(drop)
     } else if registry.doc_type(resource).is_ok() {
         document::header(ctx, resource, id).await.map(drop)
+    } else if crate::record_type::is_type_name(resource) {
+        crate::record_type::read_company(ctx, resource, id)
+            .await
+            .map(drop)
     } else {
         ctx.actor.require_global(READ)
     };

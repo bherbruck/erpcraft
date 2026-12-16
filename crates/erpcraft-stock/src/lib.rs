@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod report_views;
 pub mod costing;
 pub mod counts;
 mod locations;
@@ -170,6 +171,11 @@ impl Module for StockModule {
                 version: 22,
                 name: "hu_status_review",
                 sql: include_str!("../migrations/0022_hu_status_review.sql"),
+            },
+            Migration {
+                version: 23,
+                name: "report_views",
+                sql: include_str!("../migrations/0023_report_views.sql"),
             },
         ]
     }
@@ -505,6 +511,10 @@ impl Module for StockModule {
             command(lot_status::SetLotStatus),
             command(lot_status::SetHuStatus),
         ]
+    }
+
+    fn report_views(&self) -> Vec<erpcraft_kernel::report_view::ReportView> {
+        report_views::views()
     }
 }
 

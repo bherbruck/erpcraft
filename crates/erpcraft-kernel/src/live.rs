@@ -255,6 +255,8 @@ pub async fn visible(
                     .fetch_all(&mut *ctx.conn)
                     .await?;
             crate::document::reachable(&mut ctx, "read", &typed).await?
+        } else if crate::record_type::is_type_name(resource) {
+            crate::record_type::reachable(&mut ctx, resource, "read", &ids).await?
         } else {
             // Not a record anyone reads as such: an attachment, a payload.
             BTreeSet::new()

@@ -158,7 +158,8 @@ async fn a_bulk_lot_from_many_sources_is_traced_both_ways() {
     let t = TestApp::start().await;
     let p = plant(&t).await;
 
-    // Production is the registered lot-transforming document type.
+    // Production orders and their progress reports are the registered
+    // lot-transforming document types.
     let transforming: Vec<String> = t
         .kernel
         .registry()
@@ -166,7 +167,10 @@ async fn a_bulk_lot_from_many_sources_is_traced_both_ways() {
         .filter(|d| d.handler.transforms_lots())
         .map(|d| d.meta.name.clone())
         .collect();
-    assert_eq!(transforming, vec!["production_order".to_owned()]);
+    assert_eq!(
+        transforming,
+        vec!["production_order".to_owned(), "production_report".to_owned()]
+    );
 
     // Two deliveries of raw material, one per supplier, and a bulk lot
     // TANK-1 filled from them over a morning (a stock adjustment stands

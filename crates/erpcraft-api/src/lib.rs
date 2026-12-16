@@ -19,6 +19,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use erpcraft_kernel::authz::{Permit, Refusal};
 use erpcraft_kernel::command::{self, Options, Origin, Outcome, View};
+use erpcraft_kernel::tabular::{self, Format};
 use erpcraft_kernel::{Actor, Error, Kernel};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -513,6 +514,9 @@ struct CommandQuery {
     /// summary only, without body, postings and links.
     #[serde(default)]
     view: View,
+    /// `csv` or `xlsx`: return the rows of the result as a file; the same
+    /// as `format` in the body.
+    format: Option<String>,
 }
 
 async fn run_command(
@@ -543,8 +547,19 @@ async fn run_command(
         view: query.view,
         origin: Origin::Api,
     };
-    let outcome =
-        command::execute_with(&kernel, &actor, &name, parse_body(&body)?, options).await?;
+    let mut input = parse_body(&body)?;
+    if let (Some(format), Some(object)) = (&query.format, input.as_object_mut()) {
+        object.entry("format").or_insert(json!(format));
+    }
+    let meta = &kernel.registry().command(&name)?.meta;
+    let format = tabular::take_format(meta, &mut input)?;
+    if format.is_some() && query.preview {
+        return Err(Error::field("format", "a preview is not returned as a file").into());
+    }
+    let outcome = command::execute_with(&kernel, &actor, &name, input, options).await?;
+    if let Some(format) = format {
+        return file(tabular::render(meta, &outcome.output, format)?);
+    }
     let found = outcome.existing;
     let mut output = outcome.output;
     if query.view == View::Header
@@ -571,20 +586,63 @@ async fn entity_list(
     State(kernel): State<Kernel>,
     Auth(actor, _permit): Auth,
     Path(entity): Path<String>,
-    Query(query): Query<Vec<(String, String)>>,
+    Query(mut query): Query<Vec<(String, String)>>,
     headers: HeaderMap,
 ) -> ApiResult {
+    let format = take_query_format(&mut query)?;
     let (mut input, filters) = paging(query)?;
     input.insert("entity".into(), json!(entity));
     input.insert("filters".into(), Value::Object(filters));
-    ok(run(
+    list_answer(
         &kernel,
-        &actor,
         "entity.list",
-        Value::Object(input),
-        &headers,
+        run(
+            &kernel,
+            &actor,
+            "entity.list",
+            Value::Object(input),
+            &headers,
+        )
+        .await?,
+        format,
     )
-    .await?)
+}
+
+/// Take `format` out of a list's query string.
+fn take_query_format(query: &mut Vec<(String, String)>) -> Result<Option<Format>, Error> {
+    let Some(at) = query.iter().position(|(key, _)| key == "format") else {
+        return Ok(None);
+    };
+    let (_, value) = query.remove(at);
+    Format::parse(&json!(value)).map(Some)
+}
+
+/// A list's rows as JSON, or as a file in the format asked for.
+fn list_answer(kernel: &Kernel, command: &str, output: Value, format: Option<Format>) -> ApiResult {
+    match format {
+        None => ok(output),
+        Some(format) => file(tabular::render(
+            &kernel.registry().command(command)?.meta,
+            &output,
+            format,
+        )?),
+    }
+}
+
+/// A report written as a file, to download.
+fn file(rendered: tabular::Rendered) -> ApiResult {
+    use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+    Ok((
+        [
+            (CONTENT_TYPE, rendered.content_type.to_owned()),
+            (
+                CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", rendered.filename),
+            ),
+        ],
+        rendered.bytes,
+    )
+        .into_response())
 }
 
 async fn entity_create(
@@ -657,9 +715,10 @@ async fn document_list(
     State(kernel): State<Kernel>,
     Auth(actor, _permit): Auth,
     Path(doc_type): Path<String>,
-    Query(query): Query<Vec<(String, String)>>,
+    Query(mut query): Query<Vec<(String, String)>>,
     headers: HeaderMap,
 ) -> ApiResult {
+    let format = take_query_format(&mut query)?;
     let (mut input, filters) = paging(query)?;
     // `summary.vendor_id=...` filters by a field of the type's summary.
     // `custom.priority=high` by a custom field of the header.
@@ -677,14 +736,19 @@ async fn document_list(
     input.insert("summary".into(), Value::Object(summary));
     input.insert("custom".into(), Value::Object(custom));
     input.insert("doc_type".into(), json!(doc_type));
-    ok(run(
+    list_answer(
         &kernel,
-        &actor,
         "document.list",
-        Value::Object(input),
-        &headers,
+        run(
+            &kernel,
+            &actor,
+            "document.list",
+            Value::Object(input),
+            &headers,
+        )
+        .await?,
+        format,
     )
-    .await?)
 }
 
 async fn document_create(

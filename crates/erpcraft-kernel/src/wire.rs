@@ -505,7 +505,9 @@ fn checkable(kernel: &Kernel, subjects: &[(String, Uuid)]) -> Vec<(String, Uuid)
     subjects
         .iter()
         .filter(|(resource, _)| {
-            registry.entity(resource).is_ok() || registry.doc_type(resource).is_ok()
+            registry.entity(resource).is_ok()
+                || registry.doc_type(resource).is_ok()
+                || crate::record_type::is_type_name(resource)
         })
         .cloned()
         .collect()
@@ -999,7 +1001,9 @@ impl Draft {
         }
         self.topic = self.topic.trim().to_owned();
         let registry = ctx.kernel.registry();
-        if !registry.is_event(&self.topic) {
+        if !registry.is_event(&self.topic)
+            && !crate::record_type::is_event(&mut *ctx.conn, &self.topic).await?
+        {
             return Err(Error::field(
                 "topic",
                 "must be an event: a command that changes something, or an event a module \

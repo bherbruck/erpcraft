@@ -153,6 +153,13 @@ pub trait Module: Send + Sync + 'static {
     fn owned_resources(&self) -> Vec<OwnedResource> {
         vec![]
     }
+
+    /// The views the module publishes in the reporting contract's schemas
+    /// (`report_v1`), created by its migrations: listed in `meta.describe`
+    /// with their columns. See [`crate::report_view`].
+    fn report_views(&self) -> Vec<crate::report_view::ReportView> {
+        vec![]
+    }
 }
 
 /// See [`Module::owned_resources`]: a table of the module's own, and the
@@ -1145,6 +1152,10 @@ pub struct Description {
     /// The HTTP routes modules answer under `/ext/<module>`, with who may
     /// call each. See [`crate::route`].
     pub routes: Vec<crate::route::RouteMeta>,
+    /// The views of the reporting contract (`report_v1.*`) that reporting
+    /// tools read with the database role `erpcraft_report`, with their
+    /// columns. See [`crate::report_view`].
+    pub report_views: Vec<crate::report_view::ReportView>,
 }
 
 /// A ledger as an interface sees it.
@@ -1185,6 +1196,8 @@ pub struct Registry {
     /// The modules' own tables that are not entities, by resource name,
     /// with the module of each.
     owned_resources: BTreeMap<&'static str, (&'static str, OwnedResource)>,
+    /// The views of the reporting contract, by qualified name.
+    report_views: BTreeMap<String, crate::report_view::ReportView>,
 }
 
 pub(crate) fn is_ident(s: &str) -> bool {
@@ -1221,6 +1234,7 @@ impl Registry {
             events: vec![],
             routes: vec![],
             owned_resources: BTreeMap::new(),
+            report_views: BTreeMap::new(),
         };
         let mut seen = BTreeSet::new();
 
@@ -1437,6 +1451,18 @@ impl Registry {
                     )));
                 }
                 reg.authenticator = Some(authenticator);
+            }
+            for mut view in module.report_views() {
+                view.check()
+                    .map_err(|why| bad(format!("module '{name}': {why}")))?;
+                if reg.report_views.contains_key(&view.qualified_name) {
+                    return Err(bad(format!(
+                        "report view '{}' is declared twice",
+                        view.qualified_name
+                    )));
+                }
+                view.module = name.into();
+                reg.report_views.insert(view.qualified_name.clone(), view);
             }
         }
 
@@ -1930,7 +1956,18 @@ impl Registry {
                 .filter(|(m, _)| keep(m))
                 .map(|(m, r)| r.meta(m))
                 .collect(),
+            report_views: self
+                .report_views
+                .values()
+                .filter(|v| keep(&v.module))
+                .cloned()
+                .collect(),
         }
+    }
+
+    /// The views of the reporting contract, by qualified name.
+    pub fn report_views(&self) -> impl Iterator<Item = &crate::report_view::ReportView> {
+        self.report_views.values()
     }
 
     /// The modules' HTTP routes, with the module of each.

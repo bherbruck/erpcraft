@@ -58,6 +58,13 @@ ammonia = "4.2"
 argon2 = "0.5"
 # Used only by erpcraft-banking, to read bank statement exports.
 csv = "1.4"
+# Used only by erpcraft-kernel, to read XLSX files for imports (reading only).
+calamine = { version = "0.38", default-features = false }
+# Already a dependency of calamine: the kernel reads an XLSX file's zip directory
+# to refuse one that unpacks to too much before calamine reads it (MIT).
+zip = { version = "9", default-features = false }
+# Writing XLSX files: report commands with format "xlsx" (MIT OR Apache-2.0).
+rust_xlsxwriter = { version = "0.106", default-features = false }
 async-trait = "0.1"
 # In tests only, to make signing keys for a stand-in identity provider.
 aws-lc-rs = "1"

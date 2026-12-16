@@ -351,6 +351,22 @@ pub(crate) fn definition(kernel: &Kernel, meta: &CommandMeta, speaking: Speaking
                 );
             }
         }
+        if meta.rows.is_some() {
+            let properties = object.entry("properties").or_insert_with(|| json!({}));
+            if let Some(properties) = properties.as_object_mut() {
+                properties.insert(
+                    "format".into(),
+                    json!({
+                        "type": "string",
+                        "enum": ["csv", "xlsx"],
+                        "title": "Format",
+                        "description": "csv or xlsx: also return the rows as a file, attached \
+                            to the result as an embedded resource. Leave it out when you only \
+                            need to read the rows.",
+                    }),
+                );
+            }
+        }
         if !meta.read_only {
             let properties = object.entry("properties").or_insert_with(|| json!({}));
             if let Some(properties) = properties.as_object_mut() {
@@ -421,6 +437,34 @@ pub(crate) fn result(structured: Value, is_error: bool) -> Value {
     })
 }
 
+/// A tool result with a report file attached: the structured content as
+/// always, a line that names the file, and the file as an embedded resource
+/// (base64), which a client saves or hands on instead of reading it.
+fn with_file(structured: Value, file: &erpcraft_kernel::tabular::Rendered) -> Value {
+    let mut answer = result(structured, false);
+    if let Some(content) = answer.get_mut("content").and_then(Value::as_array_mut) {
+        content.push(json!({
+            "type": "text",
+            "text": format!(
+                "Attached {} ({} rows, {} bytes, {}).",
+                file.filename,
+                file.rows,
+                file.bytes.len(),
+                file.content_type
+            ),
+        }));
+        content.push(json!({
+            "type": "resource",
+            "resource": {
+                "uri": format!("erpcraft://report/{}", file.filename),
+                "mimeType": file.content_type,
+                "blob": file.base64(),
+            },
+        }));
+    }
+    answer
+}
+
 /// A tool that failed: the same error object as over HTTP, with the field,
 /// line and reason when they are known. The model reads it and corrects
 /// itself, which it could not do with a protocol error.
@@ -473,6 +517,10 @@ pub(crate) async fn call(request: &Request<'_>) -> Answer {
             .and_then(|v| v.as_str().map(str::to_owned))
             .filter(|k| !k.is_empty());
     }
+    let format = match erpcraft_kernel::tabular::take_format(&entry.meta, &mut arguments) {
+        Ok(format) => format,
+        Err(err) => return Ok(failed(&err, name)),
+    };
     let preview = options.preview;
     let outcome = command::execute_with(
         request.kernel,
@@ -483,6 +531,13 @@ pub(crate) async fn call(request: &Request<'_>) -> Answer {
     )
     .await;
     Ok(match outcome {
+        Ok(outcome) if format.is_some() => {
+            let format = format.unwrap_or(erpcraft_kernel::tabular::Format::Csv);
+            match erpcraft_kernel::tabular::render_encoded(&entry.meta, &outcome.output, format) {
+                Ok(file) => with_file(structured(outcome.output, preview), &file),
+                Err(err) => failed(&err, name),
+            }
+        }
         Ok(outcome) => {
             let mut content = structured(outcome.output, preview);
             // A create whose `$external_key` named a record that exists

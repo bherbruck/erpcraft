@@ -66,10 +66,16 @@ pub async fn is_off(
     module: &str,
     company: Uuid,
 ) -> Result<bool> {
-    if registry.zone_of(module) != Some(Zone::Silo) {
+    if registry.zone_of(module) != Some(Zone::Silo) && !crate::record_type::is_namespace(module) {
         return Ok(false);
     }
     is_disabled(conn, module, company).await
+}
+
+/// Whether `module` can be turned off: a silo-zone module, or a namespace
+/// of record types (`x_quality`), which is a silo of its own.
+fn is_silo(registry: &Registry, module: &str) -> bool {
+    registry.zone_of(module) == Some(Zone::Silo) || crate::record_type::is_namespace(module)
 }
 
 /// The module that owns the kernel's generic commands (`entity.create`,
@@ -87,6 +93,15 @@ pub fn owner<'a>(registry: &'a Registry, meta: &'a CommandMeta, input: &'a Value
     if meta.module != KERNEL {
         return &meta.module;
     }
+    // The generic record commands write the records of a type, whose
+    // namespace is the silo they belong to.
+    if meta.resource == crate::record_type::RESOURCE
+        && let Some(ns) = input["type"]
+            .as_str()
+            .and_then(crate::record_type::namespace_of)
+    {
+        return ns;
+    }
     for name in [&input["entity"], &input["doc_type"], &input["resource"]] {
         let Some(name) = name.as_str() else {
             continue;
@@ -96,6 +111,9 @@ pub fn owner<'a>(registry: &'a Registry, meta: &'a CommandMeta, input: &'a Value
         }
         if let Ok(entry) = registry.doc_type(name) {
             return &entry.meta.module;
+        }
+        if let Some(ns) = crate::record_type::namespace_of(name) {
+            return ns;
         }
     }
     &meta.module
@@ -139,7 +157,7 @@ pub(crate) async fn check_write(
     }
     let registry = ctx.kernel.registry();
     let module = owner(registry, meta, input);
-    if registry.zone_of(module) != Some(Zone::Silo) {
+    if !is_silo(registry, module) {
         return Ok(());
     }
     let off: Vec<Uuid> =
@@ -189,7 +207,12 @@ async fn record_company(ctx: &mut Ctx<'_>, meta: &CommandMeta, input: &Value) ->
     let named = input["entity"]
         .as_str()
         .or_else(|| input["doc_type"].as_str())
-        .or_else(|| input["resource"].as_str());
+        .or_else(|| input["resource"].as_str())
+        .or_else(|| {
+            input["type"]
+                .as_str()
+                .filter(|t| crate::record_type::is_type_name(t))
+        });
     let mut candidates: Vec<(&str, Uuid)> = vec![];
     if meta.module == KERNEL {
         if let Some(id) = uuid_at(&input["id"]).or_else(|| uuid_at(&input["record_id"])) {
@@ -216,6 +239,15 @@ async fn record_company(ctx: &mut Ctx<'_>, meta: &CommandMeta, input: &Value) ->
 /// module owns.
 async fn company_of_record(ctx: &mut Ctx<'_>, resource: &str, id: Uuid) -> Result<Found> {
     let registry = ctx.kernel.registry();
+    if crate::record_type::is_type_name(resource) {
+        return Ok(
+            match crate::record_type::company_of(&mut *ctx.conn, resource, id).await? {
+                Some(Some(company)) => Found::Company(company),
+                Some(None) => Found::NoCompany,
+                None => Found::Unknown,
+            },
+        );
+    }
     let (table, column) = if registry.doc_type(resource).is_ok() {
         ("document".to_owned(), "company_id".to_owned())
     } else if let Ok(entity) = registry.entity(resource) {
@@ -279,8 +311,18 @@ pub struct ModuleState {
     pub enabled: bool,
 }
 
-fn silo(registry: &Registry, module: &str) -> Result<()> {
-    match registry.zone_of(module) {
+async fn silo(ctx: &mut Ctx<'_>, module: &str) -> Result<()> {
+    if crate::record_type::is_namespace(module) {
+        return if crate::record_type::namespace_exists(&mut *ctx.conn, module).await? {
+            Ok(())
+        } else {
+            Err(Error::field(
+                "module",
+                "must be an installed module or a namespace of record types",
+            ))
+        };
+    }
+    match ctx.kernel.registry().zone_of(module) {
         None => Err(Error::field("module", "must be an installed module")),
         Some(Zone::Ledger) => Err(Error::field(
             "module",
@@ -314,7 +356,7 @@ impl Command for Disable {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: SwitchInput) -> Result<ModuleState> {
         ctx.require(MANAGE, input.company_id)?;
-        silo(ctx.kernel.registry(), &input.module)?;
+        silo(ctx, &input.module).await?;
         let inserted = sqlx::query(
             "INSERT INTO module_disabled (module, company_id, disabled_by) VALUES ($1, $2, $3)
              ON CONFLICT DO NOTHING",
@@ -354,7 +396,7 @@ impl Command for Enable {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: SwitchInput) -> Result<ModuleState> {
         ctx.require(MANAGE, input.company_id)?;
-        silo(ctx.kernel.registry(), &input.module)?;
+        silo(ctx, &input.module).await?;
         let deleted =
             sqlx::query("DELETE FROM module_disabled WHERE module = $1 AND company_id = $2")
                 .bind(&input.module)
@@ -374,8 +416,11 @@ fn state(registry: &Registry, module: &str, enabled: bool) -> ModuleState {
     let info = registry.module(module);
     ModuleState {
         module: module.to_owned(),
-        label: info.map(|m| m.label.clone()).unwrap_or_default(),
-        zone: info.map(|m| m.zone).unwrap_or_default(),
+        label: info.map_or_else(
+            || crate::registry::humanize(module.trim_start_matches("x_")),
+            |m| m.label.clone(),
+        ),
+        zone: info.map_or(Zone::Silo, |m| m.zone),
         enabled,
     }
 }
@@ -414,7 +459,7 @@ impl Command for Status {
                 .bind(input.company_id)
                 .fetch_all(&mut *ctx.conn)
                 .await?;
-        Ok(ctx
+        let mut states: Vec<ModuleState> = ctx
             .kernel
             .registry()
             .modules()
@@ -425,6 +470,12 @@ impl Command for Status {
                 label: m.label.clone(),
                 zone: m.zone,
             })
-            .collect())
+            .collect();
+        // The namespaces of record types, each a silo of its own.
+        for ns in crate::record_type::namespaces(&mut *ctx.conn).await? {
+            let enabled = !off.contains(&ns);
+            states.push(state(ctx.kernel.registry(), &ns, enabled));
+        }
+        Ok(states)
     }
 }

@@ -537,9 +537,14 @@ pub(crate) async fn about(ctx: &mut Ctx<'_>, resource: &str, id: Uuid) -> Result
             .map_err(hidden)?;
         return Ok(Some(header.company_id));
     }
+    if erpcraft_kernel::record_type::is_type_name(resource) {
+        return erpcraft_kernel::record_type::read_company(ctx, resource, id)
+            .await
+            .map_err(hidden);
+    }
     Err(Error::field(
         "resource",
-        "must be an entity or a document type (meta.describe)",
+        "must be an entity, a document type or a record type (meta.describe)",
     ))
 }
 

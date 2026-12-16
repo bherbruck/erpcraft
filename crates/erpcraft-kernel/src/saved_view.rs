@@ -204,6 +204,22 @@ async fn fields_of(ctx: &mut Ctx<'_>, resource: &str) -> Result<BTreeMap<String,
         for field in &doc.meta.summary {
             fields.insert(format!("summary.{}", field.name), shape(&field.ty));
         }
+    } else if crate::record_type::is_type_name(resource)
+        && let Some(ty) = crate::record_type::load(&mut *ctx.conn, resource).await?
+    {
+        for (name, shape) in [
+            ("number", Shape::Other),
+            ("created_at", Shape::Date),
+            ("updated_at", Shape::Date),
+        ] {
+            fields.insert(name.to_owned(), shape);
+        }
+        if !ty.states.is_empty() {
+            fields.insert("state".to_owned(), Shape::State);
+        }
+        if ty.scope == crate::record_type::Scope::Company {
+            fields.insert("company_id".to_owned(), Shape::Other);
+        }
     } else {
         return Err(Error::field(
             "resource",
@@ -440,7 +456,11 @@ impl Command for Save {
     async fn run(&self, ctx: &mut Ctx<'_>, input: SaveInput) -> Result<SavedView> {
         let resource = input.resource.trim().to_owned();
         let registry = ctx.kernel.registry();
-        if registry.entity(&resource).is_err() && registry.doc_type(&resource).is_err() {
+        if registry.entity(&resource).is_err()
+            && registry.doc_type(&resource).is_err()
+            && !(crate::record_type::is_type_name(&resource)
+                && crate::record_type::exists(&mut *ctx.conn, &resource).await?)
+        {
             return Err(Error::field(
                 "resource",
                 format_args!("'{resource}' is neither an entity nor a document type"),

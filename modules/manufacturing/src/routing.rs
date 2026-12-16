@@ -46,6 +46,19 @@ pub(crate) fn entities() -> Vec<EntityMeta> {
                     .quantity()
                     .help("How many hours it can work in a day: its capacity."),
             )
+            .field(
+                FieldMeta::new(
+                    "capacity_qty_per_hour",
+                    "Units per hour",
+                    FieldType::Decimal,
+                )
+                .quantity()
+                .help("Units it can process an hour, where that is known."),
+            )
+            .field(
+                FieldMeta::new("calendar_code", "Calendar", FieldType::Text)
+                    .help("The calendar or shift pattern it works by, as a reference."),
+            )
             .field(FieldMeta::new("active", "Active", FieldType::Bool))
             .field(created())
             .order_by(&["code"])

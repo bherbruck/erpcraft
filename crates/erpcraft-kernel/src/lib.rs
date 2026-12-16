@@ -50,6 +50,11 @@ pub mod custom_field;
 pub mod saved_view;
 pub mod egress;
 pub mod route;
+pub mod record_type;
+pub mod bundle;
+pub mod report_view;
+pub mod tabular;
+pub mod import;
 
 use std::sync::Arc;
 

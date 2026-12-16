@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod report_views;
 mod credit;
 mod policy;
 mod returns;
@@ -142,6 +143,11 @@ impl Module for PurchasingModule {
                 version: 17,
                 name: "cost_objects",
                 sql: include_str!("../migrations/0017_cost_objects.sql"),
+            },
+            Migration {
+                version: 18,
+                name: "report_views",
+                sql: include_str!("../migrations/0018_report_views.sql"),
             },
         ]
     }
@@ -259,6 +265,10 @@ impl Module for PurchasingModule {
             command(credit::PostCredit),
             command(credit::ReverseCredit),
         ]
+    }
+
+    fn report_views(&self) -> Vec<erpcraft_kernel::report_view::ReportView> {
+        report_views::views()
     }
 }
 

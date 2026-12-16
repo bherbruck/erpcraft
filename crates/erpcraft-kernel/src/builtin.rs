@@ -190,11 +190,39 @@ impl Module for KernelModule {
                 name: "module_route_nonce",
                 sql: include_str!("../migrations/0031_module_route_nonce.sql"),
             },
+            Migration {
+                version: 34,
+                name: "reporting_contract",
+                sql: include_str!("../migrations/0034_reporting_contract.sql"),
+            },
+            Migration {
+                version: 32,
+                name: "record_type",
+                sql: include_str!("../migrations/0032_record_type.sql"),
+            },
+            Migration {
+                version: 33,
+                name: "bundle",
+                sql: include_str!("../migrations/0033_bundle.sql"),
+            },
+            Migration {
+                version: 35,
+                name: "import",
+                sql: include_str!("../migrations/0035_import.sql"),
+            },
+            Migration {
+                version: 37,
+                name: "import_hardening",
+                sql: include_str!("../migrations/0037_import_hardening.sql"),
+            },
         ]
     }
 
     fn policies(&self) -> Vec<policy::PolicyPoint> {
-        policy::kernel_points()
+        let mut points = policy::kernel_points();
+        points.extend(crate::record_type::policy_points());
+        points.extend(crate::bundle::policy_points());
+        points
     }
 
     fn entities(&self) -> Vec<EntityMeta> {
@@ -320,6 +348,27 @@ impl Module for KernelModule {
                 .order_by(&["code"])
                 .search(&["code", "name"])
                 .read_needs_global(),
+            // A mapping of an import file's columns to a command's input,
+            // kept for the next file of the same shape: see `import`.
+            EntityMeta::new("import_mapping", "Import mapping")
+                .field(
+                    FieldMeta::new("code", "Code", FieldType::Text)
+                        .required()
+                        .immutable(),
+                )
+                .field(FieldMeta::new("name", "Name", FieldType::Text).required())
+                .field(
+                    FieldMeta::new("mapping", "Mapping", FieldType::Json)
+                        .required()
+                        .help(
+                            "The command, the key, the grouping column and where each column \
+                             goes: see import.create.",
+                        ),
+                )
+                .field(created())
+                .order_by(&["code"])
+                .search(&["code", "name"])
+                .validator(crate::import::validate_mapping),
         ]
     }
 
@@ -358,11 +407,17 @@ impl Module for KernelModule {
         commands.extend(crate::saved_view::commands());
         commands.extend(crate::egress::commands());
         commands.extend(crate::route::commands());
+        commands.extend(crate::report_view::commands());
+        commands.extend(crate::record_type::commands());
+        commands.extend(crate::bundle::commands());
+        commands.extend(crate::import::commands());
         commands
     }
 
     fn queues(&self) -> Vec<crate::queue::QueueMeta> {
-        crate::wire::queues()
+        let mut queues = crate::wire::queues();
+        queues.extend(crate::import::queues());
+        queues
     }
 
     fn subscribers(&self) -> Vec<Arc<dyn crate::outbox::Subscriber>> {
@@ -370,10 +425,16 @@ impl Module for KernelModule {
     }
 
     fn jobs(&self) -> Vec<Arc<dyn crate::jobs::Job>> {
-        vec![
+        let mut jobs: Vec<Arc<dyn crate::jobs::Job>> = vec![
             Arc::new(crate::custom_field::IndexJob),
             Arc::new(crate::route::NonceJob),
-        ]
+        ];
+        jobs.extend(crate::import::jobs());
+        jobs
+    }
+
+    fn report_views(&self) -> Vec<crate::report_view::ReportView> {
+        crate::report_view::kernel_views()
     }
 }
 
@@ -1344,14 +1405,47 @@ fn check_permission_rule(registry: &Registry, item: &Value) -> Result<()> {
             "permission rule {item}: a rule with 'where' or 'fields' must name one resource, not '*'"
         ))
     })?;
-    let columns = registry.rule_columns(resource).ok_or_else(|| {
-        Error::validation(format!(
-            "permission rule {item}: '{resource}' is not an entity or a document type, \
-             so the rule cannot have 'where' or 'fields'"
-        ))
-    })?;
-    if let Some(condition) = &rule.condition {
+    let columns = registry
+        .rule_columns(resource)
+        .or_else(|| crate::record_type::saved_rule_columns(resource))
+        .ok_or_else(|| {
+            Error::validation(format!(
+                "permission rule {item}: '{resource}' is not an entity or a document type, \
+                 so the rule cannot have 'where' or 'fields'"
+            ))
+        })?;
+    // A record type's fields are known only to the database; a rule over
+    // them (`record.custom.x`) is compiled when it is used, and one that
+    // cannot be then allows nothing or, as a deny, refuses everything.
+    let over_type_fields =
+        crate::record_type::is_type_name(resource) && item.to_string().contains("record.custom.");
+    if let Some(condition) = &rule.condition
+        && !over_type_fields
+    {
         condition.check(&columns)?;
+    }
+    if let Some(fields) = &rule.fields
+        && crate::record_type::is_type_name(resource)
+    {
+        // A record type's fields are custom fields, and only they can be
+        // withheld: its own columns (number, state, company_id,
+        // created_by...) are shown, filtered and sorted on for every
+        // reader of the record.
+        if let Some(field) = fields
+            .iter()
+            .find(|f| !crate::custom_field::is_rule_field(f))
+        {
+            let why = if columns.contains_key(field.as_str()) {
+                "is one of the record's own columns, which every reader of the record sees"
+            } else {
+                "is not a field of it"
+            };
+            return Err(Error::validation(format!(
+                "permission rule {item}: a field rule on {resource} names its fields as \
+                 custom.<name> (or custom for all of them); '{field}' {why}"
+            )));
+        }
+        return Ok(());
     }
     if let Some(fields) = &rule.fields {
         let entity = registry.entity(resource).map_err(|_| {

@@ -27,3 +27,7 @@ uuid.workspace = true
 chrono-tz.workspace = true
 croner.workspace = true
 ipnet.workspace = true
+csv.workspace = true
+calamine.workspace = true
+zip.workspace = true
+rust_xlsxwriter.workspace = true

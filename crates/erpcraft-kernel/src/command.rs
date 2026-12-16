@@ -236,6 +236,8 @@ pub struct CommandSpec {
     pub listed_when: Option<ListedWhen>,
     /// See [`CommandSpec::personal`].
     pub personal: bool,
+    /// See [`CommandSpec::rows`].
+    pub rows: Option<&'static str>,
 }
 
 /// Whether a command is of use to an actor at all, given what the modules
@@ -265,6 +267,7 @@ impl CommandSpec {
             creates: None,
             listed_when: None,
             personal: false,
+            rows: None,
         }
     }
 
@@ -403,6 +406,16 @@ impl CommandSpec {
         self.report = Some(title);
         self
     }
+
+    /// Where the rows of a query's output are, as a dotted path (`rows`,
+    /// `aging.lines`; `""` for an output that is itself an array): what
+    /// `format: "csv" | "xlsx"` writes as a file. Without it, a query's
+    /// rows are its output when that is an array, else its only top-level
+    /// array field. See [`crate::tabular`].
+    pub const fn rows(mut self, path: &'static str) -> Self {
+        self.rows = Some(path);
+        self
+    }
 }
 
 /// The largest request body a command takes unless it declares more
@@ -530,6 +543,11 @@ pub struct CommandMeta {
     /// See [`CommandSpec::personal`].
     #[serde(skip)]
     pub personal: bool,
+    /// Where the rows of the output are, as a dotted path (`""` for the
+    /// output itself), when the command can return them as a file: such a
+    /// command takes `format`, `csv` or `xlsx`, over HTTP and MCP. Null
+    /// when it cannot. See `docs/reporting.md`.
+    pub rows: Option<String>,
 }
 
 impl CommandMeta {
@@ -627,7 +645,7 @@ impl<C: Command> DynCommand for Erased<C> {
         let schema = |schema: schemars::Schema| {
             serde_json::to_value(schema).unwrap_or_else(|_| json!({"type": "object"}))
         };
-        CommandMeta {
+        let mut meta = CommandMeta {
             name: spec.name.into(),
             module: String::new(),
             label: spec
@@ -679,7 +697,21 @@ impl<C: Command> DynCommand for Erased<C> {
             },
             declared_target: spec.target,
             listed_when: spec.listed_when,
-        }
+            rows: None,
+        };
+        // A command with an input of its own called `format` (an export
+        // that writes a file of its own) keeps it.
+        let own_format = meta
+            .input_schema
+            .get("properties")
+            .is_some_and(|p| p.get("format").is_some());
+        meta.rows = match spec.rows {
+            _ if own_format => None,
+            Some(path) => Some(path.to_owned()),
+            None if spec.read_only => crate::tabular::infer_rows(&meta.output_schema),
+            None => None,
+        };
+        meta
     }
 
     async fn run_json(&self, ctx: &mut Ctx<'_>, input: Value) -> Result<Value> {
@@ -710,7 +742,7 @@ pub struct Options {
 
 /// Where a command came from. The audit log keeps it in `origin` as text
 /// (see [`Origin`]'s `Display`): `api`, `mcp`, `batch:<index>`,
-/// `schedule:<id>`, `approval` or `subscriber`.
+/// `schedule:<id>`, `approval`, `subscriber` or `import:<id>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Origin {
     /// The HTTP API, and any caller that does not say.
@@ -740,6 +772,8 @@ pub enum Origin {
     },
     /// A module's HTTP route (see [`crate::route`]), by the module's name.
     Ext { module: String },
+    /// A unit of an import (see [`crate::import`]), by the import's id.
+    Import { id: Uuid },
 }
 
 impl Origin {
@@ -793,6 +827,7 @@ impl std::fmt::Display for Origin {
             Origin::Subscriber => f.write_str("subscriber"),
             Origin::Wire { id, .. } => write!(f, "wire:{id}"),
             Origin::Ext { module } => write!(f, "ext:{module}"),
+            Origin::Import { id } => write!(f, "import:{id}"),
         }
     }
 }

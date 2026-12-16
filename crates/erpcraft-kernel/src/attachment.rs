@@ -146,9 +146,22 @@ async fn owner(ctx: &mut Ctx<'_>, resource: &str, record_id: Uuid, action: &str)
             company_id: Some(company_id),
         });
     }
+    if crate::record_type::is_type_name(resource) {
+        let company_id = crate::record_type::read_company(ctx, resource, record_id).await?;
+        if action != "read"
+            && !crate::record_type::reachable(ctx, resource, action, &[record_id])
+                .await?
+                .contains(&record_id)
+        {
+            return Err(Error::forbidden(format!(
+                "permission '{resource}:{action}' is required"
+            )));
+        }
+        return Ok(Owner { company_id });
+    }
     Err(Error::field(
         "resource",
-        "must be an entity or a document type (meta.describe)",
+        "must be an entity, a document type or a record type (meta.describe)",
     ))
 }
 
