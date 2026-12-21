@@ -28,6 +28,7 @@ mod operations;
 mod report;
 mod report_views;
 mod routing;
+mod hold;
 
 const PRODUCTION_ORDER: &str = "production_order";
 
@@ -112,6 +113,11 @@ impl Module for ManufacturingModule {
                 version: 12,
                 name: "report_wip_account",
                 sql: include_str!("../migrations/0012_report_wip_account.sql"),
+            },
+            Migration {
+                version: 13,
+                name: "operation_hold",
+                sql: include_str!("../migrations/0013_operation_hold.sql"),
             },
         ]
     }
@@ -357,11 +363,35 @@ impl Module for ManufacturingModule {
             command(report::Reverse),
         ];
         all.extend(operations::step_commands().into_iter().map(command));
+        all.extend([command(hold::HoldOperation), command(hold::ReleaseOperation)]);
         all
     }
 
     fn report_views(&self) -> Vec<erpcraft_kernel::report_view::ReportView> {
         report_views::views()
+    }
+
+    /// A traveler's code names an operation of an order (its line
+    /// number): scanning it offers to start or finish that operation, as
+    /// its status allows.
+    fn scan_actions(&self) -> Vec<erpcraft_kernel::scan::ScanAction> {
+        use erpcraft_kernel::scan::ScanAction;
+        vec![
+            ScanAction::new(
+                PRODUCTION_ORDER,
+                "production_order.start_operation",
+                "Start operation",
+            )
+            .line_field("line_no")
+            .offer(Arc::new(StepIs(&["pending", "ready"]))),
+            ScanAction::new(
+                PRODUCTION_ORDER,
+                "production_order.finish_operation",
+                "Finish operation",
+            )
+            .line_field("line_no")
+            .offer(Arc::new(StepIs(&["ready", "in_progress"]))),
+        ]
     }
 }
 
@@ -1634,5 +1664,34 @@ impl Command for Reverse {
         document::reverse_posting(ctx, original.id, input.posting_date, memo).await?;
         document::transition(ctx, &mut doc, "reversed").await?;
         document::view(ctx, doc).await
+    }
+}
+
+// ------------------------------------------------------------- scanning
+
+/// Offer a traveler action when the scanned operation is in one of these
+/// statuses.
+struct StepIs(&'static [&'static str]);
+
+#[erpcraft_kernel::async_trait]
+impl erpcraft_kernel::scan::ScanOffer for StepIs {
+    async fn offer(
+        &self,
+        ctx: &mut Ctx<'_>,
+        scanned: &erpcraft_kernel::scan::Scanned,
+    ) -> Result<Option<Map<String, Value>>> {
+        let Some(line_no) = scanned.line_no else {
+            return Ok(None);
+        };
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM production_order_step WHERE document_id = $1 AND line_no = $2",
+        )
+        .bind(scanned.id)
+        .bind(line_no)
+        .fetch_optional(&mut *ctx.conn)
+        .await?;
+        Ok(status
+            .filter(|s| self.0.contains(&s.as_str()))
+            .map(|_| Map::new()))
     }
 }

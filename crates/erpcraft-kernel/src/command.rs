@@ -44,6 +44,11 @@ pub struct Ctx<'a> {
     pub(crate) approval: crate::approval::Slot,
     /// Where the command came from. See [`Origin`].
     pub(crate) origin: Origin,
+    /// The run is a preview, or a trial run whose work is rolled back. See
+    /// [`Ctx::is_preview`].
+    pub(crate) preview: bool,
+    /// What the command changed, field by field. See [`crate::changes`].
+    pub(crate) changes: crate::changes::Changes,
 }
 
 impl<'a> Ctx<'a> {
@@ -51,6 +56,32 @@ impl<'a> Ctx<'a> {
     /// and so on.
     pub fn origin(&self) -> &Origin {
         &self.origin
+    }
+
+    /// The command runs as a preview: its transaction is rolled back and
+    /// nothing it did stays. A handler whose work leaves the system (a
+    /// call to another system, a message) must not send it when this is
+    /// true. Also true for the trial runs that find what blocks a step
+    /// (`document.blockers`). Read-only commands are never previews.
+    pub fn is_preview(&self) -> bool {
+        self.preview
+    }
+
+    /// Nothing this run does will stay: it is a preview or a trial run
+    /// (see [`Ctx::is_preview`]), or a policy point has already asked for
+    /// approval, so the executor will roll the run back and keep a request
+    /// instead. Work that leaves the system (a call to another system, a
+    /// message, a label sent to a printer) must check this, not
+    /// [`Ctx::is_preview`], right before it goes out, and should go out
+    /// as late in the handler as it can: a point that asks after it went
+    /// out cannot take it back. Work queued in the transaction (the
+    /// outbox, a queued job) needs no check, since the rollback drops it.
+    pub fn is_trial(&self) -> bool {
+        if self.preview {
+            return true;
+        }
+        let slot = self.approval.lock();
+        slot.collecting && !slot.needed.is_empty()
     }
 
     /// A context for work the server does on its own, outside any command
@@ -73,6 +104,8 @@ impl<'a> Ctx<'a> {
             view: View::Full,
             approval: Default::default(),
             origin: Origin::default(),
+            preview: false,
+            changes: Default::default(),
         }
     }
 
@@ -93,6 +126,7 @@ pub struct Savepoint {
     name: String,
     touched: Subjects,
     changed: bool,
+    changes: crate::changes::Changes,
 }
 
 impl Ctx<'_> {
@@ -108,6 +142,7 @@ impl Ctx<'_> {
             name,
             touched: self.touched.clone(),
             changed: self.changed,
+            changes: self.changes.clone(),
         })
     }
 
@@ -130,6 +165,7 @@ impl Ctx<'_> {
             .await?;
         self.touched = point.touched;
         self.changed = point.changed;
+        self.changes = point.changes;
         self.bodies.clear();
         Ok(())
     }
@@ -1019,6 +1055,8 @@ pub async fn execute_with(
             view: options.view,
             approval: Default::default(),
             origin: options.origin,
+            preview: false,
+            changes: Default::default(),
         };
         let mut input = input;
         let ran = run_handler(&mut ctx, entry, &mut input).await?;
@@ -1368,7 +1406,7 @@ async fn run_action(
 
     // Tried to the end to learn every point that asks for approval.
     let slot = crate::approval::Slot::collecting();
-    let (output, existing, changed, resolved) = {
+    let (output, existing, changed, resolved, changes) = {
         let mut ctx = Ctx {
             conn: &mut tx,
             actor,
@@ -1381,6 +1419,8 @@ async fn run_action(
             view: options.view,
             approval: slot.clone(),
             origin: options.origin.clone(),
+            preview: options.preview,
+            changes: Default::default(),
         };
         // As resolved, for the audit, the outbox and an approval request;
         // the idempotency key above was over the input as sent.
@@ -1433,7 +1473,8 @@ async fn run_action(
             });
         }
         let ran = outcome?;
-        (ran.output, ran.existing, ctx.changed, resolved)
+        let changes = std::mem::take(&mut ctx.changes);
+        (ran.output, ran.existing, ctx.changed, resolved, changes)
     };
     let input = &resolved;
     let done = |output| Outcome {
@@ -1449,11 +1490,23 @@ async fn run_action(
     }
 
     let recorded_input = recorded(meta, input);
+    // What it changed, field by field: not for a command that handles
+    // secrets or whose output is not kept.
+    let changes = match (changed, meta.sensitive || meta.redact_output) {
+        (true, false) => {
+            // The company the event will be about, as its readers tell it.
+            let company = crate::events::company_of(&json!({
+                "input": &recorded_input, "output": outbox_output(meta, &output),
+            }));
+            crate::changes::parts(kernel, &mut tx, &changes, company).await?
+        }
+        _ => None,
+    };
     let audit_id = new_id();
     sqlx::query(
         "INSERT INTO audit_log (id, user_id, command, input, origin, acting_user_id, token_id,
-             token_name, acting_token_id, acting_token_name)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+             token_name, acting_token_id, acting_token_name, changes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(audit_id)
     .bind(actor.user_id)
@@ -1465,6 +1518,7 @@ async fn run_action(
     .bind(audit_tokens(actor).1)
     .bind(audit_tokens(actor).2)
     .bind(audit_tokens(actor).3)
+    .bind(changes.as_ref().map(|c| &c.all))
     .execute(&mut *tx)
     .await?;
     record_subjects(&mut tx, audit_id, touched).await?;
@@ -1480,12 +1534,19 @@ async fn run_action(
         if let Some(cause) = cause_of(&options.origin) {
             payload["cause"] = cause;
         }
-        sqlx::query("INSERT INTO outbox_event (id, topic, payload) VALUES ($1, $2, $3)")
-            .bind(new_id())
-            .bind(name)
-            .bind(&payload)
-            .execute(&mut *tx)
-            .await?;
+        if let (Some(parts), Value::Object(map)) = (&changes, &mut payload) {
+            map.extend(parts.public.clone());
+        }
+        sqlx::query(
+            "INSERT INTO outbox_event (id, topic, payload, restricted_changes)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(new_id())
+        .bind(name)
+        .bind(&payload)
+        .bind(changes.as_ref().and_then(|c| c.restricted.as_ref()))
+        .execute(&mut *tx)
+        .await?;
     }
 
     if let Some(key) = &key {

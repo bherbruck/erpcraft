@@ -1145,6 +1145,13 @@ struct Raw {
     updated_at: DateTime<Utc>,
 }
 
+impl Raw {
+    /// What a change of the record is noted over: see `crate::changes`.
+    fn changeable(&self) -> Value {
+        json!({ "number": self.number, "state": self.state, "custom": self.custom })
+    }
+}
+
 const RAW: &str = "t.id, t.type, t.company_id, t.number, t.state, t.custom, t.version,
     t.created_by, t.created_at, t.updated_by, t.updated_at";
 
@@ -1190,6 +1197,11 @@ pub struct Record {
     pub created_at: DateTime<Utc>,
     pub updated_by: Option<Uuid>,
     pub updated_at: DateTime<Utc>,
+    /// What each link field shows, by the id it holds (#11): the linked
+    /// record's display name, or "not available" when the reader may not
+    /// follow it. Only `record.get` fills it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub link_names: BTreeMap<Uuid, crate::link_name::LinkName>,
 }
 
 /// A record as `actor` may read it.
@@ -1240,6 +1252,7 @@ fn present(actor: &Actor, ty: &RecordType, fields: &[Arc<FieldDef>], raw: Raw) -
         created_at: raw.created_at,
         updated_by: raw.updated_by,
         updated_at: raw.updated_at,
+        link_names: BTreeMap::new(),
     }
 }
 
@@ -1275,6 +1288,32 @@ pub async fn get(ctx: &mut Ctx<'_>, name: &str, id: Uuid) -> Result<Record> {
     hide_links(ctx, &fields, &mut rows).await?;
     let [raw] = rows;
     Ok(present(ctx.actor, &ty, &fields, raw))
+}
+
+/// Of `ids`, the records of type `name` the reader may read, each as
+/// [`get`] returns it, with one query for all: for naming many links at
+/// once.
+pub(crate) async fn get_many(ctx: &mut Ctx<'_>, name: &str, ids: &[Uuid]) -> Result<Vec<Record>> {
+    let readable: Vec<Uuid> = reachable(ctx, name, "read", ids)
+        .await?
+        .into_iter()
+        .collect();
+    if readable.is_empty() {
+        return Ok(vec![]);
+    }
+    let ty = named(ctx, name).await?;
+    let fields = shown_fields(ctx, name).await?;
+    let mut rows: Vec<Raw> = sqlx::query_as(&format!(
+        "SELECT {RAW} FROM {TABLE} AS t WHERE t.id = ANY($1)"
+    ))
+    .bind(&readable)
+    .fetch_all(&mut *ctx.conn)
+    .await?;
+    hide_links(ctx, &fields, &mut rows).await?;
+    Ok(rows
+        .into_iter()
+        .map(|raw| present(ctx.actor, &ty, &fields, raw))
+        .collect())
 }
 
 /// A record locked for a change the actor may `action`; else not found
@@ -1624,7 +1663,12 @@ impl Command for RecordGet {
     }
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: GetInput) -> Result<Record> {
-        get(ctx, &input.ty, input.id).await
+        let mut record = get(ctx, &input.ty, input.id).await?;
+        let fields = shown_fields(ctx, &input.ty).await?;
+        let mut wanted = crate::link_name::Wanted::default();
+        wanted.custom(&fields, &Value::Object(record.custom.clone()));
+        record.link_names = wanted.resolve(ctx, record.company_id).await?;
+        Ok(record)
     }
 }
 
@@ -1927,6 +1971,7 @@ impl Command for RecordUpdate {
             ));
         }
         ctx.touch(&ty.name, raw.id);
+        ctx.note_change(&ty.name, raw.id, &current.changeable(), &raw.changeable());
         ask_policy(
             ctx,
             &ty,
@@ -2068,6 +2113,7 @@ impl Command for RecordTransition {
         .fetch_one(&mut *ctx.conn)
         .await?;
         ctx.touch(&ty.name, raw.id);
+        ctx.note_change(&ty.name, raw.id, &current.changeable(), &raw.changeable());
         ask_policy(
             ctx,
             &ty,

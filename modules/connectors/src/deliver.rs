@@ -32,7 +32,9 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use erpcraft_kernel::{JsonSchema, Kernel, PgConnection, Result, Uuid, new_id, schemars, zone};
+use erpcraft_kernel::{
+    Ctx, JsonSchema, Kernel, PgConnection, Result, Uuid, new_id, schemars, zone,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -48,6 +50,12 @@ const FIRST_WAIT: i64 = 5;
 const LONGEST_WAIT: i64 = 15 * 60;
 /// Calls one sweep takes at most.
 const SWEEP: i64 = 200;
+/// The longest an inline call waits for its answer, whatever its action's
+/// timeout: the command's transaction stays open meanwhile.
+pub const INLINE_TIMEOUT: i32 = 15;
+
+/// The events a settled attempt publishes, in order.
+type Events = Vec<(&'static str, Value)>;
 
 /// What one sweep did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +174,18 @@ async fn deliver_one(kernel: &Kernel, state: &State, id: Uuid) -> Result<Option<
     if call.status == "sending" && !call.retryable {
         let error = "the server stopped while sending it; whether the other system received it \
                      is not known. Check there, and retry it if it did not";
-        finish_failed(&mut tx, &call, &connection, None, error, "unknown").await?;
+        let mut events = Events::new();
+        finish_failed(
+            &mut tx,
+            &call,
+            &connection,
+            None,
+            error,
+            "unknown",
+            &mut events,
+        )
+        .await?;
+        publish_all(&mut tx, &call, events).await?;
         tx.commit().await?;
         return Ok(Some("failed"));
     }
@@ -237,13 +256,131 @@ async fn deliver_one(kernel: &Kernel, state: &State, id: Uuid) -> Result<Option<
     .bind(call.connection_id)
     .fetch_one(&mut *tx)
     .await?;
-    let status = settle(&mut tx, &call, &connection, ended).await?;
+    let mut events = Events::new();
+    let status = settle(&mut tx, &call, &connection, ended, &mut events).await?;
+    publish_all(&mut tx, &call, events).await?;
     tx.commit().await?;
     Ok(Some(status))
 }
 
+/// Publish what an attempt settled, as the call's events.
+async fn publish_all(conn: &mut PgConnection, call: &CallRow, events: Events) -> Result<()> {
+    for (topic, payload) in events {
+        publish(conn, call, topic, payload).await?;
+    }
+    Ok(())
+}
+
+/// Send a call of an inline action now, inside the `connection.call` that
+/// made it, and settle it in the command's transaction: the command
+/// returns the answer, and the events go out with the command's. Never
+/// called for a preview. A connection turned off or at its rate limit
+/// leaves the call queued, as any other. An attempt that fails for a
+/// reason that may pass is retried later by the sweep, as any other.
+///
+/// The request goes through the same client as every call: the egress
+/// policy is checked on the address as written and again on where its
+/// name leads, and redirects are not followed.
+pub(crate) async fn inline(
+    ctx: &mut Ctx<'_>,
+    state: &State,
+    mut call: CallRow,
+    connection: &Stored,
+) -> Result<CallRow> {
+    if !connection.active {
+        return Ok(call);
+    }
+    if let Some(limit) = connection.rate_limit_per_minute {
+        let sent: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM connector_call
+             WHERE connection_id = $1 AND sent_at > now() - interval '1 minute'",
+        )
+        .bind(connection.id)
+        .fetch_one(&mut *ctx.conn)
+        .await?;
+        if sent >= i64::from(limit) {
+            return Ok(call);
+        }
+    }
+    call.timeout_seconds = call.timeout_seconds.min(INLINE_TIMEOUT);
+    sqlx::query(
+        "UPDATE connector_call SET status = 'sending', attempts = attempts + 1, sent_at = now(),
+             inline = true, timeout_seconds = $2,
+             claimed_until = now() + make_interval(secs => $3)
+         WHERE id = $1",
+    )
+    .bind(call.id)
+    .bind(call.timeout_seconds)
+    .bind(f64::from(call.timeout_seconds) + 90.0)
+    .execute(&mut *ctx.conn)
+    .await?;
+    call.attempts += 1;
+    let ended = attempt(ctx.kernel, state, &call, connection).await;
+    let mut events = Events::new();
+    settle(ctx.conn, &call, connection, ended, &mut events).await?;
+    for (topic, payload) in events {
+        ctx.publish(topic, payload).await?;
+    }
+    Ok(sqlx::query_as(&format!(
+        "SELECT {CALL_COLUMNS} FROM connector_call WHERE id = $1"
+    ))
+    .bind(call.id)
+    .fetch_one(&mut *ctx.conn)
+    .await?)
+}
+
+/// What a test double answers for a call: its action's example, or 200
+/// with no body when it has none. Nothing is sent.
+async fn double(kernel: &Kernel, call: &CallRow) -> Ended {
+    let example: Option<Option<Value>> = match sqlx::query_scalar(
+        "SELECT example FROM connector_action WHERE connection_id = $1 AND name = $2",
+    )
+    .bind(call.connection_id)
+    .bind(&call.action)
+    .fetch_optional(kernel.pool())
+    .await
+    {
+        Ok(example) => example,
+        Err(error) => {
+            return Ended::Unreached(http::Unreached {
+                reason: error.to_string(),
+                credentials: false,
+                request: false,
+            });
+        }
+    };
+    let Some(example) = example else {
+        return Ended::Answered(http::Response {
+            status: 404,
+            headers: Default::default(),
+            body: json!("the test double has no such action"),
+            retry_after: None,
+        });
+    };
+    let example = example.unwrap_or_else(|| json!({}));
+    let headers = example["headers"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .collect();
+    Ended::Answered(http::Response {
+        status: example["status"]
+            .as_u64()
+            .and_then(|s| u16::try_from(s).ok())
+            .unwrap_or(200),
+        headers,
+        body: example.get("body").cloned().unwrap_or(Value::Null),
+        retry_after: None,
+    })
+}
+
 /// One attempt: open the credential, sign in, send.
 async fn attempt(kernel: &Kernel, state: &State, call: &CallRow, connection: &Stored) -> Ended {
+    if connection.test_double {
+        return double(kernel, call).await;
+    }
     let unreached = |reason: String, credentials: bool| {
         Ended::Unreached(http::Unreached {
             reason,
@@ -317,6 +454,7 @@ async fn settle(
     call: &CallRow,
     connection: &Stored,
     ended: Ended,
+    events: &mut Events,
 ) -> Result<&'static str> {
     let (status_code, said, kind, retry_after) = match ended {
         Ended::Answered(response) if (200..300).contains(&response.status) => {
@@ -334,10 +472,10 @@ async fn settle(
                 Some(mapping) => template::apply(&mapping, "response", &view, false),
                 None => Ok(view["body"].clone()),
             };
-            healthy(conn, call, connection).await?;
+            healthy(conn, connection, events).await?;
             return match result {
                 Ok(result) => {
-                    finish_succeeded(conn, call, connection, status_code, result).await?;
+                    finish_succeeded(conn, call, connection, status_code, result, events).await?;
                     Ok("succeeded")
                 }
                 Err(error) => {
@@ -352,6 +490,7 @@ async fn settle(
                         Some(status_code),
                         &error,
                         "response",
+                        events,
                     )
                     .await?;
                     Ok("failed")
@@ -383,7 +522,7 @@ async fn settle(
         ),
     };
     if kind != Kind::Request {
-        unhealthy(conn, call, connection, &said, kind).await?;
+        unhealthy(conn, connection, &said, kind, events).await?;
     }
     if kind == Kind::Passing && call.retryable && call.attempts < call.max_attempts {
         let doubled = FIRST_WAIT.saturating_mul(1_i64 << (call.attempts - 1).clamp(0, 20));
@@ -409,7 +548,16 @@ async fn settle(
         Kind::Passing => "unreached",
         Kind::Request => "refused",
     };
-    finish_failed(conn, call, connection, status_code, &said, error_kind).await?;
+    finish_failed(
+        conn,
+        call,
+        connection,
+        status_code,
+        &said,
+        error_kind,
+        events,
+    )
+    .await?;
     Ok("failed")
 }
 
@@ -419,6 +567,7 @@ async fn finish_succeeded(
     connection: &Stored,
     status_code: i32,
     result: Value,
+    events: &mut Events,
 ) -> Result<()> {
     sqlx::query(
         "UPDATE connector_call SET status = 'succeeded', claimed_until = NULL,
@@ -444,7 +593,8 @@ async fn finish_succeeded(
         error: None,
         attempts: call.attempts,
     };
-    publish(conn, call, "connectors.call_succeeded", json_of(&payload)).await
+    events.push(("connectors.call_succeeded", json_of(&payload)));
+    Ok(())
 }
 
 async fn finish_failed(
@@ -454,6 +604,7 @@ async fn finish_failed(
     status_code: Option<i32>,
     error: &str,
     error_kind: &str,
+    events: &mut Events,
 ) -> Result<()> {
     sqlx::query(
         "UPDATE connector_call SET status = 'failed', claimed_until = NULL,
@@ -479,12 +630,13 @@ async fn finish_failed(
         error: Some(error.to_owned()),
         attempts: call.attempts,
     };
-    publish(conn, call, "connectors.call_failed", json_of(&payload)).await
+    events.push(("connectors.call_failed", json_of(&payload)));
+    Ok(())
 }
 
 /// The connection answered: its failures are cleared, and if it was
 /// failing it recovered.
-async fn healthy(conn: &mut PgConnection, call: &CallRow, connection: &Stored) -> Result<()> {
+async fn healthy(conn: &mut PgConnection, connection: &Stored, events: &mut Events) -> Result<()> {
     sqlx::query(
         "UPDATE connector_connection SET last_success_at = now(), consecutive_failures = 0,
              failing_since = NULL
@@ -504,13 +656,7 @@ async fn healthy(conn: &mut PgConnection, call: &CallRow, connection: &Stored) -
             consecutive_failures: 0,
             failing_since: connection.failing_since,
         };
-        publish(
-            conn,
-            call,
-            "connectors.connection_recovered",
-            json_of(&payload),
-        )
-        .await?;
+        events.push(("connectors.connection_recovered", json_of(&payload)));
     }
     Ok(())
 }
@@ -519,10 +665,10 @@ async fn healthy(conn: &mut PgConnection, call: &CallRow, connection: &Stored) -
 /// refused credentials, it is failing.
 async fn unhealthy(
     conn: &mut PgConnection,
-    call: &CallRow,
     connection: &Stored,
     said: &str,
     kind: Kind,
+    events: &mut Events,
 ) -> Result<()> {
     let failures = connection.consecutive_failures + 1;
     let starts = connection.failing_since.is_none()
@@ -550,13 +696,7 @@ async fn unhealthy(
             consecutive_failures: failures,
             failing_since,
         };
-        publish(
-            conn,
-            call,
-            "connectors.connection_failing",
-            json_of(&payload),
-        )
-        .await?;
+        events.push(("connectors.connection_failing", json_of(&payload)));
     }
     Ok(())
 }

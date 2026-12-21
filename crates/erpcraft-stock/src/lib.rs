@@ -45,6 +45,7 @@ pub mod lot_source;
 pub mod site_cost;
 pub mod hu;
 pub mod lot_status;
+pub mod holds;
 
 pub use locations::{Locations, line_scopes, locations};
 pub use lots::{LineLot, LotQty, Tracking};
@@ -176,6 +177,11 @@ impl Module for StockModule {
                 version: 23,
                 name: "report_views",
                 sql: include_str!("../migrations/0023_report_views.sql"),
+            },
+            Migration {
+                version: 24,
+                name: "holds",
+                sql: include_str!("../migrations/0024_holds.sql"),
             },
         ]
     }
@@ -485,6 +491,7 @@ impl Module for StockModule {
         ]
         .into_iter()
         .chain(hu::entities())
+        .chain(holds::entities())
         .collect()
     }
 
@@ -510,11 +517,34 @@ impl Module for StockModule {
             command(hu::ForDocument),
             command(lot_status::SetLotStatus),
             command(lot_status::SetHuStatus),
+            command(holds::Place),
+            command(holds::Release),
+            command(holds::SetReceiveHold),
+            command(holds::ClearReceiveHold),
         ]
     }
 
     fn report_views(&self) -> Vec<erpcraft_kernel::report_view::ReportView> {
         report_views::views()
+    }
+
+    /// Codes stock records already carry, found by `scan.resolve` without
+    /// a code row: a handling unit's code (an SSCC under GS1 AI 00), a
+    /// warehouse or location code, an item code, and a lot or serial
+    /// number within the item a GS1 string's GTIN names.
+    fn scan_keys(&self) -> Vec<erpcraft_kernel::scan::ScanKey> {
+        use erpcraft_kernel::scan::ScanKey;
+        vec![
+            ScanKey::new("stock_hu", "code").gs1("00"),
+            ScanKey::new("warehouse", "code"),
+            ScanKey::new("item", "code"),
+            ScanKey::new("stock_lot", "code")
+                .gs1("10")
+                .within("item_id", "01"),
+            ScanKey::new("stock_lot", "code")
+                .gs1("21")
+                .within("item_id", "01"),
+        ]
     }
 }
 
@@ -966,6 +996,12 @@ pub async fn post(
     }
     let decimals = company::currency_decimals(&mut *ctx.conn, posting.company_id).await?;
 
+    // Loose goods of an untracked item that start held when received go
+    // to the quarantine warehouse its rule names (stock migration 24).
+    let redirected =
+        holds::redirect_received(&mut *ctx.conn, posting.company_id, lines, context).await?;
+    let lines: &[StockLine] = redirected.as_deref().unwrap_or(lines);
+
     let mut values = Vec::with_capacity(lines.len());
     for (index, line) in lines.iter().enumerate() {
         let n = index + 1;
@@ -1141,6 +1177,9 @@ pub async fn post(
         .execute(&mut *ctx.conn)
         .await?;
     }
+    // Lots and HUs received that start held, held by the rule's holder.
+    let user = Some(ctx.actor.acting_user_id().unwrap_or(ctx.actor.user_id));
+    holds::hold_received(&mut *ctx.conn, posting.company_id, lines, context, user).await?;
     // Goods that left may leave less on hand than is reserved. A sales
     // delivery and production take their own order's reservation first:
     // those commands settle it and then call `cap_reservations`

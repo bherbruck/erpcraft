@@ -27,7 +27,7 @@
 use chrono::NaiveDate;
 use erpcraft_kernel::{
     Command, CommandSpec, Ctx, Decision, Error, JsonSchema, PgConnection, PolicyPoint, Result,
-    async_trait, new_id, schemars,
+    async_trait, schemars,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -88,6 +88,11 @@ pub(crate) fn policy() -> PolicyPoint {
         "Whether the lot's expiry date is before the movement's date",
     )
     .text("hu", "Code of the handling unit; empty for loose goods")
+    .boolean(
+        "held_loose",
+        "Whether the item is held in the warehouse it leaves (stock_hold.place on the item and \
+         warehouse)",
+    )
     .text(
         "to_hu",
         "Goods moved without being used: code of the handling unit they go into; empty for \
@@ -148,6 +153,7 @@ pub(crate) async fn ask_issue(
                 .await?
                 .unwrap_or_default(),
         };
+        let loose = held_loose(&mut *ctx.conn, line.item_id, line.warehouse_id).await?;
         let lots = lot_statuses(&mut *ctx.conn, &line.lots).await?;
         // One ask per lot, or one for the line without lots.
         let asks: Vec<(String, String, bool)> = if lots.is_empty() {
@@ -162,7 +168,7 @@ pub(crate) async fn ask_issue(
         for (lot, lot_status, expired) in asks {
             let why = if lot_status == "rejected" || hu_status == "rejected" {
                 "rejected"
-            } else if lot_status == "hold" || hu_status == "hold" {
+            } else if lot_status == "hold" || hu_status == "hold" || loose {
                 "hold"
             } else if !usable {
                 "unusable"
@@ -182,6 +188,7 @@ pub(crate) async fn ask_issue(
                 "expired": expired,
                 "hu": hu,
                 "hu_status": hu_status,
+                "held_loose": loose,
                 "to_hu": "",
                 "to_hu_status": "",
                 "to_warehouse_code": "",
@@ -200,7 +207,10 @@ pub(crate) async fn ask_issue(
                     "unusable" => format!("warehouse {warehouse_code} is not usable"),
                     "expired" => "it has expired".into(),
                     other if lot_status == other => format!("the lot is {}", shown(other)),
-                    other => format!("handling unit {hu} is {}", shown(other)),
+                    other if hu_status == other => {
+                        format!("handling unit {hu} is {}", shown(other))
+                    }
+                    _ => format!("the item is held in warehouse {warehouse_code}"),
                 };
                 return Err(Error::validation(refusal.message.unwrap_or_else(|| {
                     format!("{what} may not go out of warehouse {warehouse_code}: {reason}")
@@ -209,6 +219,18 @@ pub(crate) async fn ask_issue(
         }
     }
     Ok(())
+}
+
+/// Whether the item is held loose in the warehouse (stock migration 24).
+async fn held_loose(conn: &mut PgConnection, item_id: Uuid, warehouse_id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM stock_hold WHERE item_id = $1 AND warehouse_id = $2
+                         AND released_at IS NULL)",
+    )
+    .bind(item_id)
+    .bind(warehouse_id)
+    .fetch_one(&mut *conn)
+    .await?)
 }
 
 /// The rank of a status: the higher, the more strictly held.
@@ -341,8 +363,13 @@ pub async fn ask_leaving(
         let Some((item_code, warehouse_code, usable, to_warehouse_code, to_usable)) = places else {
             continue;
         };
+        let held_from = held_loose(&mut *ctx.conn, m.item_id, m.from_warehouse_id).await?;
+        let held_to = m.to_warehouse_id == m.from_warehouse_id
+            || held_loose(&mut *ctx.conn, m.item_id, m.to_warehouse_id).await?;
         let why = if rank(&to_status) < rank(&from_status) {
             from_status.clone()
+        } else if held_from && !held_to && to_status == "released" {
+            "hold".to_string()
         } else if !usable && to_usable && to_status == "released" {
             "unusable".to_string()
         } else {
@@ -368,6 +395,7 @@ pub async fn ask_leaving(
                 "expired": false,
                 "hu": from_hu,
                 "hu_status": from_status,
+                "held_loose": held_from,
                 "to_hu": to_hu,
                 "to_hu_status": to_status,
                 "to_warehouse_code": to_warehouse_code,
@@ -382,7 +410,12 @@ pub async fn ask_leaving(
                 } else {
                     format!("lot {lot} of item {item_code}")
                 };
-                let message = if why == "unusable" {
+                let message = if why == "hold" && rank(&from_status) < 1 {
+                    format!(
+                        "{what} is held in warehouse {warehouse_code} and may not go to warehouse \
+                         {to_warehouse_code}, where it is not"
+                    )
+                } else if why == "unusable" {
                     format!(
                         "{what} may not go from warehouse {warehouse_code}, which is not usable, \
                          to warehouse {to_warehouse_code}, which is"
@@ -453,6 +486,7 @@ pub async fn ask_renest(
             "expired": false,
             "hu": code,
             "hu_status": now,
+            "held_loose": false,
             "to_hu": to_hu,
             "to_hu_status": then,
             "to_warehouse_code": warehouse_code,
@@ -492,16 +526,6 @@ pub(crate) enum Status {
     Rejected,
 }
 
-impl Status {
-    fn text(self) -> &'static str {
-        match self {
-            Status::Released => "released",
-            Status::Hold => "hold",
-            Status::Rejected => "rejected",
-        }
-    }
-}
-
 #[derive(Serialize, JsonSchema)]
 pub(crate) struct StatusOutput {
     id: Uuid,
@@ -510,10 +534,17 @@ pub(crate) struct StatusOutput {
     from_status: String,
     status: String,
     reason: String,
+    /// The holders that hold it now: a person (manual) and any record that
+    /// placed its own hold (stock_hold.place). It stays on hold while any
+    /// remains.
+    holders: Vec<crate::holds::HolderView>,
 }
 
 /// Change the status of one row of `table` (`stock_lot` or `stock_hu`),
-/// locked, and record it.
+/// locked, and record it. A person is the `manual` holder: hold places
+/// that holder, released takes it off (the lot or HU stays on hold while
+/// another holder, such as an open inspection, still holds it), and
+/// rejected rejects it whatever its holders.
 async fn set_status(
     ctx: &mut Ctx<'_>,
     table: &'static str,
@@ -521,69 +552,63 @@ async fn set_status(
     status: Status,
     reason: &str,
 ) -> Result<StatusOutput> {
-    let (resource, noun) = match table {
-        "stock_lot" => ("stock_lot", "lot"),
-        _ => ("stock_hu", "handling unit"),
+    use crate::holds::{self, Holder, MANUAL, Target};
+    let (resource, noun, target) = match table {
+        "stock_lot" => ("stock_lot", "lot", Target::Lot(id)),
+        _ => ("stock_hu", "handling unit", Target::Hu(id)),
     };
     let reason = reason.trim();
     if reason.is_empty() {
         return Err(Error::validation("say why the status changes").with_field("reason"));
     }
-    let row: Option<(Uuid, String, String)> = sqlx::query_as(&format!(
-        "SELECT company_id, code, status FROM {table} WHERE id = $1 FOR UPDATE"
-    ))
-    .bind(id)
-    .fetch_optional(&mut *ctx.conn)
-    .await?;
-    let Some((company_id, code, from)) =
-        row.filter(|(company, _, _)| ctx.actor.can(&format!("{resource}:set_status"), *company))
-    else {
+    let locked = holds::lock(&mut *ctx.conn, target).await?;
+    let Some(locked) = locked.filter(|l| {
+        ctx.actor
+            .can(&format!("{resource}:set_status"), l.company_id)
+    }) else {
         return Err(Error::not_found(noun));
     };
-    if from == status.text() {
-        ctx.no_change();
-        return Ok(StatusOutput {
-            id,
-            code,
-            from_status: from.clone(),
-            status: from,
-            reason: reason.into(),
-        });
-    }
-    sqlx::query(&format!(
-        "UPDATE {table} SET status = $2, status_reason = $3, status_changed_at = now() WHERE id = $1"
-    ))
-    .bind(id)
-    .bind(status.text())
-    .bind(reason)
-    .execute(&mut *ctx.conn)
-    .await?;
-    let (lot_id, hu_id) = match table {
-        "stock_lot" => (Some(id), None),
-        _ => (None, Some(id)),
+    let user = Some(ctx.actor.acting_user_id().unwrap_or(ctx.actor.user_id));
+    let manual = Holder {
+        kind: MANUAL,
+        id: "",
     };
-    sqlx::query(
-        "INSERT INTO stock_status_change (id, company_id, lot_id, hu_id, from_status, to_status,
-             reason, user_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-    )
-    .bind(new_id())
-    .bind(company_id)
-    .bind(lot_id)
-    .bind(hu_id)
-    .bind(&from)
-    .bind(status.text())
-    .bind(reason)
-    .bind(ctx.actor.user_id)
-    .execute(&mut *ctx.conn)
-    .await?;
+    let from = locked.status.clone();
+    let company_id = locked.company_id;
+    let mut changed = false;
+    let to = match status {
+        Status::Hold => {
+            changed |=
+                holds::add_holder(&mut *ctx.conn, target, company_id, manual, reason, user).await?;
+            "hold".to_owned()
+        }
+        Status::Released => {
+            changed |=
+                holds::remove_holder(&mut *ctx.conn, target, manual, Some(reason), user).await?;
+            if holds::holders(&mut *ctx.conn, target).await?.is_empty() {
+                "released".to_owned()
+            } else {
+                "hold".to_owned()
+            }
+        }
+        Status::Rejected => "rejected".to_owned(),
+    };
+    if from != to {
+        holds::change_status(&mut *ctx.conn, target, company_id, &from, &to, reason, user).await?;
+        changed = true;
+    }
+    if !changed {
+        ctx.no_change();
+    }
     ctx.touch(resource, id);
+    let holders = holds::holders(&mut *ctx.conn, target).await?;
     Ok(StatusOutput {
         id,
-        code,
+        code: locked.code,
         from_status: from,
-        status: status.text().into(),
+        status: to,
         reason: reason.into(),
+        holders,
     })
 }
 
@@ -612,7 +637,9 @@ impl Command for SetLotStatus {
             "Release a lot, put it on hold or reject it, saying why; every change is kept with \
              its reason and who made it. Goods of a lot on hold or rejected do not count as \
              available and may not be delivered or consumed unless the company's policy \
-             stock.status_issue allows it; they can still be moved, written off and returned.",
+             stock.status_issue allows it; they can still be moved, written off and returned. \
+             A person holds as the manual holder: released takes off only that hold, and a lot \
+             another holder (stock_hold.place) still holds stays on hold.",
         )
         .permission("stock_lot:set_status")
     }
@@ -646,7 +673,9 @@ impl Command for SetHuStatus {
             "Release a handling unit, put it on hold or reject it, saying why; every change is \
              kept with its reason and who made it. Everything in it, and in the handling units \
              inside it, is then held as well: left out of what is available, and not delivered \
-             or consumed unless the company's policy stock.status_issue allows it.",
+             or consumed unless the company's policy stock.status_issue allows it. A person \
+             holds as the manual holder: released takes off only that hold, and a unit another \
+             holder (stock_hold.place) still holds stays on hold.",
         )
         .permission("stock_hu:set_status")
     }

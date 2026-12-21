@@ -602,3 +602,35 @@ async fn a_transfer_through_transit_names_no_handling_unit_to_arrive_in() {
     assert!(message(&body).contains("travel loose"), "{body}");
     t.stop().await;
 }
+
+/// Stock 0024 on a database with lots on hold from before it: each gets
+/// one manual holder, so that releasing it by hand works as before.
+#[tokio::test]
+async fn stock_0024_gives_lots_on_hold_a_manual_holder() {
+    use crate::common::upgrade::Upgrade;
+    let u = Upgrade::at(&[("stock", 23)]).await;
+    u.sql(
+        "INSERT INTO company (id, code, name, base_currency)
+         VALUES ('00000000-0000-0000-0000-00000000c001', 'UPG', 'Upgrade', 'USD');
+         INSERT INTO item (id, code, name, tracking)
+         VALUES ('00000000-0000-0000-0000-00000000a001', 'UPG-ITEM', 'Upgrade item', 'lot');
+         INSERT INTO stock_lot (id, company_id, item_id, code, status, status_reason)
+         VALUES ('00000000-0000-0000-0000-00000000b001', '00000000-0000-0000-0000-00000000c001',
+                 '00000000-0000-0000-0000-00000000a001', 'HELD', 'hold', 'complaint'),
+                ('00000000-0000-0000-0000-00000000b002', '00000000-0000-0000-0000-00000000c001',
+                 '00000000-0000-0000-0000-00000000a001', 'FREE', 'released', NULL);",
+    )
+    .await;
+    let upgraded = u.upgrade().await;
+    let held = u
+        .count(
+            "SELECT count(*) FROM stock_hold
+             WHERE lot_id = '00000000-0000-0000-0000-00000000b001' AND holder_type = 'manual'
+               AND holder_id = '' AND reason = 'complaint' AND released_at IS NULL",
+        )
+        .await;
+    let all = u.count("SELECT count(*) FROM stock_hold").await;
+    u.stop().await;
+    upgraded.unwrap();
+    assert_eq!((held, all), (1, 1));
+}

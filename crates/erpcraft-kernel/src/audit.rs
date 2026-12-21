@@ -54,6 +54,11 @@ pub struct AuditEntry {
     /// What the command was given. Absent for commands that handle secrets,
     /// and for callers without `audit:read`.
     pub input: Option<Value>,
+    /// What the command changed, field by field, with each value before
+    /// and after: `[{ resource, id, changes: { field: { before, after } } }]`.
+    /// Absent where nothing was noted, and, like the input, for callers
+    /// without `audit:read`.
+    pub changes: Option<Value>,
 }
 
 const COLUMNS: &str = "a.id, a.at, a.user_id, u.name AS user_name, a.acting_user_id, \
@@ -110,7 +115,8 @@ pub async fn history(
     .await?;
     let items = sqlx::query_as(&format!(
         "SELECT {COLUMNS}, CASE WHEN $3 THEN a.error_message END AS error_message,
-                CASE WHEN $3 THEN a.input END AS input
+                CASE WHEN $3 THEN a.input END AS input,
+                CASE WHEN $3 THEN a.changes END AS changes
          FROM audit_subject s
          JOIN audit_log a ON a.id = s.audit_id
          JOIN app_user u ON u.id = a.user_id
@@ -153,7 +159,7 @@ pub async fn list(ctx: &mut Ctx<'_>, query: &AuditQuery) -> Result<Page<AuditEnt
         .fetch_one(&mut *ctx.conn)
         .await?;
     let items = sqlx::query_as(&format!(
-        "SELECT {COLUMNS}, a.error_message, a.input
+        "SELECT {COLUMNS}, a.error_message, a.input, a.changes
          FROM audit_log a JOIN app_user u ON u.id = a.user_id
          WHERE {WHERE}
          ORDER BY a.id DESC LIMIT $4 OFFSET $5"

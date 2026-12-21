@@ -13,6 +13,12 @@
 //! - **SMS** goes through an [`SmsProvider`]. None is built in; the generic
 //!   one posts to a URL template the operator sets
 //!   ([`SMS_URL`]), with `{to}` and `{text}` filled in.
+//! - **Push** goes to each device the person registered
+//!   (`push_device.register`), through the operator's HTTP push gateway
+//!   ([`PUSH_URL`]): one JSON POST per device, with the device's token. The
+//!   gateway speaks to the platforms' push services; this server needs no
+//!   library of theirs. A device the gateway says is gone (404 or 410) is
+//!   turned off.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
@@ -39,6 +45,14 @@ pub const SMS_AUTHORIZATION: &str = "ERPCRAFT_NOTIFICATIONS_SMS_AUTHORIZATION";
 /// for development.
 pub const ALLOW_PRIVATE: &str = "ERPCRAFT_NOTIFICATIONS_ALLOW_PRIVATE";
 const NO_SMS_PROVIDER: &str = "no SMS provider is set up on this server";
+/// The operator's push gateway: a URL that is sent a JSON POST for each
+/// device (see [`PushGateway`]). Read when the server starts.
+pub const PUSH_URL: &str = "ERPCRAFT_NOTIFICATIONS_PUSH_URL";
+/// The value of the `Authorization` header sent to the push gateway, if it
+/// needs one.
+pub const PUSH_AUTHORIZATION: &str = "ERPCRAFT_NOTIFICATIONS_PUSH_AUTHORIZATION";
+const NO_PUSH_GATEWAY: &str = "no push gateway is set up on this server";
+const NO_DEVICE: &str = "no device is registered for push";
 
 /// How long a receiver has to answer: short, as many are sent at once.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -651,6 +665,151 @@ impl Channel for Sms {
     }
 }
 
+// -------------------------------------------------------------------- push
+
+/// The operator's HTTP push gateway. Each message to each device is one
+/// POST of `{to, platform, id, topic, priority, title, body, link}`, `to`
+/// being the device's token; a 2xx answer is taken as sent, 404 or 410 as
+/// the device being gone.
+pub struct PushGateway {
+    url: String,
+    authorization: Option<String>,
+}
+
+impl PushGateway {
+    /// The gateway [`PUSH_URL`] names, if it names one.
+    pub fn from_env() -> Option<PushGateway> {
+        let url = std::env::var(PUSH_URL)
+            .ok()
+            .filter(|u| !u.trim().is_empty())?;
+        Some(PushGateway {
+            url: url.trim().to_owned(),
+            authorization: std::env::var(PUSH_AUTHORIZATION).ok(),
+        })
+    }
+
+    pub fn new(url: impl Into<String>, authorization: Option<String>) -> PushGateway {
+        PushGateway {
+            url: url.into(),
+            authorization,
+        }
+    }
+
+    /// The body sent for one message to one device.
+    pub fn body(token: &str, platform: &str, message: &Message) -> Value {
+        json!({
+            "to": token,
+            "platform": platform,
+            "id": message.id,
+            "topic": message.topic,
+            "priority": message.priority.as_str(),
+            "title": message.title.chars().take(200).collect::<String>(),
+            "body": message.body.chars().take(1000).collect::<String>(),
+            "link": message.link,
+        })
+    }
+}
+
+struct Push {
+    gateway: Option<Arc<PushGateway>>,
+    http: Arc<Http>,
+}
+
+#[async_trait]
+impl Channel for Push {
+    fn name(&self) -> ChannelName {
+        ChannelName::Push
+    }
+
+    fn needs_address(&self) -> bool {
+        false
+    }
+
+    fn unavailable(&self) -> Option<&'static str> {
+        self.gateway.is_none().then_some(NO_PUSH_GATEWAY)
+    }
+
+    async fn send(
+        &self,
+        kernel: &Kernel,
+        to: &Recipient<'_>,
+        message: &Message,
+    ) -> std::result::Result<Sent, Failure> {
+        let gateway = self
+            .gateway
+            .as_ref()
+            .ok_or_else(|| Failure::skip(NO_PUSH_GATEWAY))?;
+        let user = to.actor.user_id;
+        let devices: Vec<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT id, token_sealed, platform FROM notification_push_device
+             WHERE user_id = $1 AND disabled_at IS NULL ORDER BY created_at, id",
+        )
+        .bind(user)
+        .fetch_all(kernel.pool())
+        .await
+        .map_err(|e| Failure::retry(e.to_string(), None))?;
+        if devices.is_empty() {
+            return Err(Failure::skip(NO_DEVICE));
+        }
+        let headers: Vec<(&str, &str)> = gateway
+            .authorization
+            .as_deref()
+            .map(|a| vec![("authorization", a)])
+            .unwrap_or_default();
+        let mut sent = None;
+        let mut failed = None;
+        for (device, sealed, platform) in devices {
+            let token = match kernel
+                .secrets()
+                .open(&crate::push::token_context(user, device), &sealed)
+                .await
+            {
+                Ok(token) => token,
+                Err(error) => {
+                    tracing::error!(%device, %error, "a push device's token could not be opened");
+                    continue;
+                }
+            };
+            let body = PushGateway::body(token.expose(), &platform, message);
+            match self
+                .http
+                .post(kernel, &gateway.url, Some(&body), &headers)
+                .await
+            {
+                Ok(answer) => {
+                    let _ = sqlx::query(
+                        "UPDATE notification_push_device SET last_sent_at = now() WHERE id = $1",
+                    )
+                    .bind(device)
+                    .execute(kernel.pool())
+                    .await;
+                    sent = Some(answer);
+                }
+                Err(failure) if matches!(failure.status_code, Some(404 | 410)) => {
+                    let _ = sqlx::query(
+                        "UPDATE notification_push_device SET disabled_at = now(),
+                             disabled_reason = 'the push gateway no longer knows the device'
+                         WHERE id = $1",
+                    )
+                    .bind(device)
+                    .execute(kernel.pool())
+                    .await;
+                }
+                Err(failure) => failed = Some(failure),
+            }
+        }
+        // Sent when any device took it: trying again would send it twice
+        // to the others.
+        match (sent, failed) {
+            (Some(sent), _) => Ok(sent),
+            (None, Some(failure)) => Err(failure),
+            (None, None) => Err(Failure::skip(
+                "no registered device could take it; register the device again",
+            )),
+        }
+    }
+}
+
 /// Every channel, by name.
 pub struct Channels {
     all: Vec<Arc<dyn Channel>>,
@@ -658,7 +817,11 @@ pub struct Channels {
 }
 
 impl Channels {
-    pub fn new(http: Arc<Http>, sms: Option<Arc<dyn SmsProvider>>) -> Channels {
+    pub fn new(
+        http: Arc<Http>,
+        sms: Option<Arc<dyn SmsProvider>>,
+        push: Option<Arc<PushGateway>>,
+    ) -> Channels {
         let all: Vec<Arc<dyn Channel>> = vec![
             Arc::new(InApp),
             Arc::new(Email),
@@ -676,6 +839,10 @@ impl Channels {
             }),
             Arc::new(HttpChannel {
                 shape: Shape::Slack,
+                http: http.clone(),
+            }),
+            Arc::new(Push {
+                gateway: push,
                 http: http.clone(),
             }),
         ];

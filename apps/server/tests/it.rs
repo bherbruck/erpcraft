@@ -295,6 +295,24 @@ mod link_names;
 mod connectors;
 #[path = "golive.rs"]
 mod golive;
+#[path = "warehouse.rs"]
+mod warehouse;
+#[path = "connectors_inbound.rs"]
+mod connectors_inbound;
+#[path = "push_notifications.rs"]
+mod push_notifications;
+#[path = "crew_reminders.rs"]
+mod crew_reminders;
+#[path = "quality.rs"]
+mod quality;
+#[path = "identification.rs"]
+mod identification;
+#[path = "order_amend.rs"]
+mod order_amend;
+#[path = "kernel7.rs"]
+mod kernel7;
+#[path = "shipping.rs"]
+mod shipping;
 
 /// Every file in tests/ is either a module here or a `[[test]]` of its own,
 /// so a new test file cannot be left out without anyone noticing.

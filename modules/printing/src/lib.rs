@@ -28,10 +28,15 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 mod builtin;
+mod code128;
 mod engine;
 mod facts;
+mod label_pdf;
+pub mod labels;
 mod letterhead;
 pub mod pdf;
+pub mod printer;
+mod traveler;
 pub mod xmp;
 
 pub struct PrintingModule;
@@ -61,6 +66,16 @@ impl Module for PrintingModule {
                 version: 3,
                 name: "locale",
                 sql: include_str!("../migrations/0003_locale.sql"),
+            },
+            Migration {
+                version: 4,
+                name: "labels",
+                sql: include_str!("../migrations/0004_labels.sql"),
+            },
+            Migration {
+                version: 5,
+                name: "print_job_claim",
+                sql: include_str!("../migrations/0005_print_job_claim.sql"),
             },
         ]
     }
@@ -98,6 +113,65 @@ impl Module for PrintingModule {
                 .order_by(&["doc_type", "name"])
                 .search(&["name", "doc_type"])
                 .validator(validate),
+            EntityMeta::new("label_template", "Label template")
+                .field(
+                    FieldMeta::new("resource", "Labels", FieldType::Text)
+                        .required()
+                        .help("What it labels: an entity, a document type or a resource, such as item or stock_hu."),
+                )
+                .field(FieldMeta::new("name", "Name", FieldType::Text).required())
+                .field(
+                    FieldMeta::new("company_id", "Company", FieldType::link("company"))
+                        .help("Only for this company's records. Empty: for every company's."),
+                )
+                .field(
+                    FieldMeta::new("format", "Format", FieldType::options(&["zpl", "pdf"]))
+                        .required()
+                        .immutable(),
+                )
+                .field(
+                    FieldMeta::new("body", "Template", FieldType::Text)
+                        .required()
+                        .help(
+                            "ZPL with MiniJinja tags (values are escaped for ^FH), or for a PDF \
+                             one line per item: text, bold, barcode, gs1 or space.",
+                        ),
+                )
+                .field(FieldMeta::new("width_mm", "Width (mm)", FieldType::Decimal).quantity().scale(2).help("Of a PDF label."))
+                .field(FieldMeta::new("height_mm", "Height (mm)", FieldType::Decimal).quantity().scale(2).help("Of a PDF label."))
+                .field(FieldMeta::new("is_default", "Default", FieldType::Bool).help(
+                    "Used when no template is asked for. One per resource, format and company, \
+                     and one for all companies.",
+                ))
+                .field(FieldMeta::new("active", "Active", FieldType::Bool))
+                .field(FieldMeta::new("created_at", "Created", FieldType::Timestamp).readonly())
+                .order_by(&["resource", "name"])
+                .search(&["name", "resource"])
+                .display(&["name"])
+                .validator(labels::validate_template),
+            EntityMeta::new("label_printer", "Label printer")
+                .field(
+                    FieldMeta::new("company_id", "Company", FieldType::link("company"))
+                        .required()
+                        .immutable(),
+                )
+                .field(FieldMeta::new("name", "Name", FieldType::Text).required())
+                .field(
+                    FieldMeta::new("kind", "Kind", FieldType::Text).required().help(
+                        "zpl_tcp: raw ZPL to the printer's port (9100 to 9109), reached only as \
+                         the egress rules allow; spool: kept for a browser or a print agent.",
+                    ),
+                )
+                .field(FieldMeta::new("host", "Host", FieldType::Text).help("Its host name or address."))
+                .field(FieldMeta::new("port", "Port", FieldType::Int).help("9100 unless set."))
+                .field(FieldMeta::new("location", "Location", FieldType::Text))
+                .field(FieldMeta::new("active", "Active", FieldType::Bool))
+                .field(FieldMeta::new("created_at", "Created", FieldType::Timestamp).readonly())
+                .order_by(&["name"])
+                .search(&["name", "location"])
+                .display(&["name"])
+                .company_field("company_id")
+                .validator(labels::validate_printer),
         ]
     }
 
@@ -110,7 +184,27 @@ impl Module for PrintingModule {
             command(letterhead::SetLogo),
             command(letterhead::GetLogo),
             command(letterhead::RemoveLogo),
+            command(labels::RenderLabel),
+            command(labels::PrintLabel),
+            command(labels::Submit),
+            command(labels::GetJob),
+            command(labels::ListJobs),
+            command(labels::Retry),
+            command(labels::Cancel),
+            command(traveler::Traveler),
         ]
+    }
+
+    fn jobs(&self) -> Vec<Arc<dyn erpcraft_kernel::jobs::Job>> {
+        vec![Arc::new(printer::SendJob)]
+    }
+
+    fn owned_resources(&self) -> Vec<erpcraft_kernel::OwnedResource> {
+        vec![erpcraft_kernel::OwnedResource::new(
+            "print_job",
+            "print_job",
+            "company_id",
+        )]
     }
 }
 

@@ -344,6 +344,36 @@ impl Command for PracticeWipe {
 
         let mut conn = maintenance(ctx).await?;
         let mut tx = conn.begin().await?;
+        // The wipe commits on its own connection, before the command's
+        // transaction: it is on record in the same transaction as the
+        // deletes, so no company is wiped without an audit entry. Written
+        // before the ledgers' guards (and every trigger) are passed below.
+        let audit_id = erpcraft_core::new_id();
+        sqlx::query(
+            "INSERT INTO audit_log (id, user_id, command, input, origin, acting_user_id, token_id,
+                 token_name, acting_token_id, acting_token_name)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(audit_id)
+        .bind(ctx.actor.user_id)
+        .bind(ctx.command)
+        .bind(serde_json::json!({ "company_id": company, "code": code, "stage": "wiped" }))
+        .bind(ctx.origin().to_string())
+        .bind(ctx.actor.acting_user_id())
+        .bind(crate::command::audit_tokens(ctx.actor).0)
+        .bind(crate::command::audit_tokens(ctx.actor).1)
+        .bind(crate::command::audit_tokens(ctx.actor).2)
+        .bind(crate::command::audit_tokens(ctx.actor).3)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO audit_subject (audit_id, resource, record_id) VALUES ($1, $2, $3)",
+        )
+        .bind(audit_id)
+        .bind("company")
+        .bind(company)
+        .execute(&mut *tx)
+        .await?;
         if let Err(error) = sqlx::query("SET LOCAL session_replication_role = replica")
             .execute(&mut *tx)
             .await

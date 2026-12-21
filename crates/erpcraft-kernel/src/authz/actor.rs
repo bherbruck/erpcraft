@@ -297,6 +297,11 @@ pub struct TokenRef {
     pub name: String,
 }
 
+/// Whether a rule's permission `pattern` covers `permission`.
+pub fn permission_matches(pattern: &str, permission: &str) -> bool {
+    matches(pattern, permission)
+}
+
 /// `pattern` is `resource:action` where either side may be `*`, or a bare `*`.
 fn matches(pattern: &str, permission: &str) -> bool {
     if pattern == "*" {

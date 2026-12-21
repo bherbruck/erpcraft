@@ -103,13 +103,15 @@ pub fn points() -> Vec<PolicyPoint> {
         PolicyPoint::new(
             ORDER_CHANGE,
             "Asked when a partner's order change (860 or ORDCHG, or an 850 that replaces the \
-             order) is about to be applied to the draft sales order it changes: may it be? \
-             Unless configured otherwise it may. A change to an order that is no longer a \
-             draft is never applied: it is a finding for a person, whatever this says.",
+             order) is about to be applied to the sales order it changes: may it be? Unless \
+             configured otherwise it may. A draft is changed through its update; an approved \
+             open order is then amended through sales_order.amend, whose own policy \
+             (sales_order.amend, source edi) is asked too, and whose refusal becomes a finding \
+             for a person. A closed or cancelled order is never changed by itself.",
         )
         .text("partner_code", "The partner's code")
         .text("order_number", "The partner's order number")
-        .text("order_status", "The sales order's status: draft")
+        .text("order_status", "The sales order's status: draft or open")
         .number("lines_added", "How many lines the change adds")
         .number("lines_deleted", "How many lines it deletes")
         .number(

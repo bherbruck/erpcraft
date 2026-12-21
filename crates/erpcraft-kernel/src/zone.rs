@@ -128,7 +128,7 @@ pub fn company_in(input: &Value) -> Option<Uuid> {
 }
 
 /// What is known of the company of the record a command acts on.
-enum Found {
+pub(crate) enum Found {
     /// The record is of this company.
     Company(Uuid),
     /// The record exists and is of no one company.
@@ -238,10 +238,20 @@ async fn record_company(ctx: &mut Ctx<'_>, meta: &CommandMeta, input: &Value) ->
 /// The company of one record of an entity, a document type or a table a
 /// module owns.
 async fn company_of_record(ctx: &mut Ctx<'_>, resource: &str, id: Uuid) -> Result<Found> {
-    let registry = ctx.kernel.registry();
+    record_company_in(ctx.kernel, &mut *ctx.conn, resource, id).await
+}
+
+/// [`company_of_record`], on a connection.
+pub(crate) async fn record_company_in(
+    kernel: &crate::Kernel,
+    conn: &mut PgConnection,
+    resource: &str,
+    id: Uuid,
+) -> Result<Found> {
+    let registry = kernel.registry();
     if crate::record_type::is_type_name(resource) {
         return Ok(
-            match crate::record_type::company_of(&mut *ctx.conn, resource, id).await? {
+            match crate::record_type::company_of(&mut *conn, resource, id).await? {
                 Some(Some(company)) => Found::Company(company),
                 Some(None) => Found::NoCompany,
                 None => Found::Unknown,
@@ -260,7 +270,7 @@ async fn company_of_record(ctx: &mut Ctx<'_>, resource: &str, id: Uuid) -> Resul
                     "SELECT EXISTS (SELECT 1 FROM \"{table}\" WHERE id = $1)"
                 ))
                 .bind(id)
-                .fetch_one(&mut *ctx.conn)
+                .fetch_one(&mut *conn)
                 .await?;
                 return Ok(if exists {
                     Found::NoCompany
@@ -279,7 +289,7 @@ async fn company_of_record(ctx: &mut Ctx<'_>, resource: &str, id: Uuid) -> Resul
         "SELECT \"{column}\" FROM \"{table}\" WHERE id = $1"
     ))
     .bind(id)
-    .fetch_optional(&mut *ctx.conn)
+    .fetch_optional(&mut *conn)
     .await?;
     Ok(match company {
         Some(Some(company)) => Found::Company(company),

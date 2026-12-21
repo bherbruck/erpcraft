@@ -400,6 +400,8 @@ struct Happening {
     subjects: Vec<(String, Uuid)>,
     /// The command whose run wrote the event.
     command: Option<String>,
+    /// The changes some readers may not read: see `crate::changes`.
+    restricted: Option<Value>,
 }
 
 /// Run every active wire on the event's topic whose condition holds, once
@@ -451,6 +453,7 @@ pub async fn handle_event(kernel: &Kernel, event: &Event) -> Result<()> {
             .await?
         }
     };
+    let restricted = restricted_changes(kernel, event.id).await?;
     let happening = Happening {
         id: event.id,
         view: event_view(event.id, &event.topic, &event.payload),
@@ -459,6 +462,7 @@ pub async fn handle_event(kernel: &Kernel, event: &Event) -> Result<()> {
         root: events::root_of(event.id, &event.payload),
         subjects,
         command,
+        restricted,
     };
     let mut again = None;
     for (n, wire) in wires.iter().enumerate() {
@@ -530,6 +534,17 @@ fn could_run(kernel: &Kernel, actor: &Actor, command: Option<&str>, company: Opt
         }
 }
 
+/// The changes of an event kept beside it, of fields only some may read.
+async fn restricted_changes(kernel: &Kernel, event: Uuid) -> Result<Option<Value>> {
+    Ok(
+        sqlx::query_scalar("SELECT restricted_changes FROM outbox_event WHERE id = $1")
+            .bind(event)
+            .fetch_optional(kernel.pool())
+            .await?
+            .flatten(),
+    )
+}
+
 /// Run one wire for one event, unless it ran already.
 async fn run_once(
     kernel: &Kernel,
@@ -537,7 +552,23 @@ async fn run_once(
     happening: &Happening,
     over_fanout: bool,
 ) -> Result<()> {
-    let view = &happening.view;
+    // The changes of fields only some may read join the event as the
+    // wire's user may read them (see `crate::changes`); what a run keeps
+    // of the event, for `wire.runs`, is the event without them.
+    let extended;
+    let view = match &happening.restricted {
+        None => &happening.view,
+        Some(restricted) => {
+            let mut own = happening.view.clone();
+            if let Ok(scopes) = wire.scopes()
+                && let Ok(actor) = authz::load_actor(kernel.pool(), wire.run_as, scopes).await
+            {
+                crate::changes::for_reader(kernel, &actor, Some(restricted), &mut own).await?;
+            }
+            extended = own;
+            &extended
+        }
+    };
     // A condition that does not hold leaves no trace: most events are not
     // a wire's business.
     let condition = match &wire.condition {
@@ -662,7 +693,7 @@ async fn run_once(
         Some(claim),
         attempts,
         attempt,
-        view,
+        &happening.view,
         happening.company,
     )
     .await?;
@@ -1731,7 +1762,13 @@ impl Command for Retry {
             root: root.unwrap_or(event_id),
             subjects,
             command: source_command,
+            restricted: None,
         };
+        // The changes only some may read, while the event is still kept,
+        // as the wire's user may read them.
+        let mut extended = view.clone();
+        let restricted = restricted_changes(kernel, event_id).await?;
+        crate::changes::for_reader(kernel, &actor, restricted.as_ref(), &mut extended).await?;
         // The wire's user may have changed since: it runs only on what its
         // user now may see.
         let attempt = if may_see(
@@ -1743,7 +1780,7 @@ impl Command for Retry {
         )
         .await?
         {
-            attempt(kernel, &actor, &wire, &happening, &view).await
+            attempt(kernel, &actor, &wire, &happening, &extended).await
         } else {
             Attempt::with(
                 Status::Skipped,

@@ -235,6 +235,26 @@ impl Module for KernelModule {
                 name: "secret_store",
                 sql: include_str!("../migrations/0038_secret_store.sql"),
             },
+            Migration {
+                version: 43,
+                name: "code",
+                sql: include_str!("../migrations/0043_code.sql"),
+            },
+            Migration {
+                version: 42,
+                name: "bundle_codes_forms",
+                sql: include_str!("../migrations/0042_bundle_codes_forms.sql"),
+            },
+            Migration {
+                version: 45,
+                name: "change_events",
+                sql: include_str!("../migrations/0045_change_events.sql"),
+            },
+            Migration {
+                version: 44,
+                name: "bundle_view_created",
+                sql: include_str!("../migrations/0044_bundle_view_created.sql"),
+            },
         ]
     }
 
@@ -319,6 +339,10 @@ impl Module for KernelModule {
                     .required(),
                 )
                 .field(FieldMeta::new("condition", "When", FieldType::Text))
+                .field(FieldMeta::new("code", "Code", FieldType::Text).help(
+                    "A stable name for the rule, unique per company: lowercase letters, \
+                     digits and _ . -. A bundle matches the rule by it.",
+                ))
                 .field(FieldMeta::new("value", "Value", FieldType::Text).help(
                     "For value: an expression over facts and user, worked out exactly; null \
                      from it means the rule does not apply.",
@@ -439,11 +463,14 @@ impl Module for KernelModule {
         commands.extend(crate::report_view::commands());
         commands.extend(crate::record_type::commands());
         commands.extend(crate::bundle::commands());
+        commands.extend(crate::code::commands());
+        commands.extend(crate::scan::commands());
         commands.extend(crate::import::commands());
         commands.extend(crate::screen::commands());
         commands.extend(crate::form::commands());
         commands.extend(crate::home::commands());
         commands.extend(crate::link_name::commands());
+        commands.extend(crate::trail::commands());
         commands
     }
 
@@ -741,7 +768,7 @@ impl Command for EntityGet {
     }
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: EntityGetInput) -> Result<Value> {
-        entity::get(ctx, &input.entity, input.id).await
+        entity::get_named(ctx, &input.entity, input.id).await
     }
 }
 
@@ -952,7 +979,7 @@ impl Command for DocumentGet {
     }
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: DocumentRef) -> Result<DocumentView> {
-        document::get(ctx, &input.doc_type, input.id).await
+        document::get_named(ctx, &input.doc_type, input.id).await
     }
 }
 

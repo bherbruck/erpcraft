@@ -207,6 +207,7 @@ pub struct Stored {
     pub created_by: Uuid,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub test_double: bool,
     pub has_secret: bool,
 }
 
@@ -214,7 +215,7 @@ pub const COLUMNS: &str = "c.id, c.company_id, c.code, c.system, c.base_url, c.a
     c.auth_settings, c.owner_id, c.call_permission, c.active, c.rate_limit_per_minute, \
     c.failure_threshold, c.last_success_at, c.last_failure_at, c.last_error, \
     c.consecutive_failures, c.failing_since, c.created_by, c.created_at, c.updated_at, \
-    EXISTS (SELECT 1 FROM connector_secret s WHERE s.connection_id = c.id) AS has_secret";
+    c.test_double, EXISTS (SELECT 1 FROM connector_secret s WHERE s.connection_id = c.id) AS has_secret";
 
 impl Stored {
     pub fn auth(&self) -> Result<AuthSpec> {
@@ -252,6 +253,9 @@ pub struct ConnectionView {
     pub rate_limit_per_minute: Option<i32>,
     pub failure_threshold: i32,
     pub health: HealthView,
+    /// A test double: nothing is sent; each call is answered from its
+    /// action's example.
+    pub test_double: bool,
     pub created_by: Uuid,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -306,6 +310,7 @@ impl Stored {
             rate_limit_per_minute: self.rate_limit_per_minute,
             failure_threshold: self.failure_threshold,
             health: self.health(),
+            test_double: self.test_double,
             created_by: self.created_by,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -334,7 +339,7 @@ pub async fn visible(
     }
 }
 
-async fn reload(ctx: &mut Ctx<'_>, id: Uuid) -> Result<Stored> {
+pub(crate) async fn reload(ctx: &mut Ctx<'_>, id: Uuid) -> Result<Stored> {
     Ok(sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM connector_connection c WHERE c.id = $1"
     ))
@@ -397,11 +402,21 @@ fn check_numbers(rate: Option<i32>, threshold: Option<i32>) -> Result<()> {
     Ok(())
 }
 
-async fn check_base_url(state: &State, ctx: &Ctx<'_>, url: &str) -> Result<String> {
+/// Check a base address. A test double's is checked as written only: it is
+/// never reached, so where its name leads now is not asked.
+pub(crate) async fn check_base_url(
+    state: &State,
+    ctx: &Ctx<'_>,
+    url: &str,
+    double: bool,
+) -> Result<String> {
     let policy = state.http.policy(ctx.kernel).await?;
-    let url = http::check_target(url, &policy)
-        .await
-        .map_err(|e| Error::field("base_url", e.to_string()))?;
+    let url = if double {
+        http::check_url(url, &policy)
+    } else {
+        http::check_target(url, &policy).await
+    }
+    .map_err(|e| Error::field("base_url", e.to_string()))?;
     if url.query().is_some() {
         return Err(Error::field(
             "base_url",
@@ -432,31 +447,35 @@ async fn check_owner(ctx: &mut Ctx<'_>, owner: Option<Uuid>) -> Result<()> {
 #[serde(deny_unknown_fields)]
 pub struct CreateInput {
     /// The company the connection belongs to.
-    company_id: Uuid,
+    pub(crate) company_id: Uuid,
     /// Short name, unique in the company: lowercase letters, digits, '-'
     /// and '_'.
-    code: String,
+    pub(crate) code: String,
     /// What the other system is, in a person's words.
-    system: String,
+    pub(crate) system: String,
     /// The address every action's path is added to: https, or http to
     /// localhost only. It must lead to an address the egress policy allows.
-    base_url: String,
+    pub(crate) base_url: String,
     /// How the connection signs in. The secret is set apart with
     /// `connection.set_secret`.
-    auth: AuthSpec,
+    pub(crate) auth: AuthSpec,
     /// The person who looks after the connection.
-    owner_id: Option<Uuid>,
+    pub(crate) owner_id: Option<Uuid>,
     /// A permission a caller needs besides connector:call, so that only
     /// some may use this connection.
-    call_permission: Option<String>,
+    pub(crate) call_permission: Option<String>,
     /// Requests sent in any minute, at most. None: no limit.
-    rate_limit_per_minute: Option<i32>,
+    pub(crate) rate_limit_per_minute: Option<i32>,
     /// Failed attempts in a row before the connection counts as failing;
     /// 3 when omitted. Refused credentials count at once.
-    failure_threshold: Option<i32>,
+    pub(crate) failure_threshold: Option<i32>,
     /// Whether calls are sent; true when omitted. Calls made while it is
     /// off wait.
-    active: Option<bool>,
+    pub(crate) active: Option<bool>,
+    /// A test double: nothing is ever sent; each call is answered from its
+    /// action's example. For trying a manifest end to end. False when
+    /// omitted.
+    pub(crate) test_double: Option<bool>,
 }
 
 pub struct Create {
@@ -481,6 +500,13 @@ impl Command for Create {
     }
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: CreateInput) -> Result<ConnectionView> {
+        create(&self.state, ctx, input).await?.view()
+    }
+}
+
+/// Make a connection, checked as `connection.create` does.
+pub(crate) async fn create(state: &State, ctx: &mut Ctx<'_>, input: CreateInput) -> Result<Stored> {
+    {
         ctx.require(MANAGE, input.company_id)?;
         check_code(&input.code)?;
         check_system(&input.system)?;
@@ -489,14 +515,15 @@ impl Command for Create {
         }
         check_numbers(input.rate_limit_per_minute, input.failure_threshold)?;
         check_owner(ctx, input.owner_id).await?;
-        input.auth.check(&self.state, ctx).await?;
-        let base_url = check_base_url(&self.state, ctx, &input.base_url).await?;
+        input.auth.check(state, ctx).await?;
+        let double = input.test_double.unwrap_or(false);
+        let base_url = check_base_url(state, ctx, &input.base_url, double).await?;
         let id = new_id();
         let inserted = sqlx::query(
             "INSERT INTO connector_connection (id, company_id, code, system, base_url, auth_kind,
                  auth_settings, owner_id, call_permission, active, rate_limit_per_minute,
-                 failure_threshold, created_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 failure_threshold, created_by, test_double)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (company_id, code) DO NOTHING",
         )
         .bind(id)
@@ -512,6 +539,7 @@ impl Command for Create {
         .bind(input.rate_limit_per_minute)
         .bind(input.failure_threshold.unwrap_or(3))
         .bind(ctx.actor.user_id)
+        .bind(double)
         .execute(&mut *ctx.conn)
         .await?
         .rows_affected();
@@ -522,7 +550,7 @@ impl Command for Create {
             )));
         }
         ctx.touch("connection", id);
-        reload(ctx, id).await?.view()
+        reload(ctx, id).await
     }
 }
 
@@ -552,6 +580,10 @@ pub struct UpdateInput {
     failure_threshold: Option<i32>,
     /// Whether calls are sent.
     active: Option<bool>,
+    /// Whether it is a test double (nothing sent, calls answered from the
+    /// actions' examples). Turning it off checks the base address as a new
+    /// one is checked.
+    test_double: Option<bool>,
 }
 
 pub struct Update {
@@ -656,15 +688,19 @@ impl Command for Update {
             }
             None => old.auth()?,
         };
+        let double = input.test_double.unwrap_or(old.test_double);
         let base_url = match &input.base_url {
-            Some(url) => check_base_url(&self.state, ctx, url).await?,
+            Some(url) => check_base_url(&self.state, ctx, url, double).await?,
+            None if old.test_double && !double => {
+                check_base_url(&self.state, ctx, &old.base_url, false).await?
+            }
             None => old.base_url.clone(),
         };
         sqlx::query(
             "UPDATE connector_connection SET system = $2, base_url = $3, auth_kind = $4,
                  auth_settings = $5, owner_id = $6, call_permission = $7,
                  rate_limit_per_minute = $8, failure_threshold = $9, active = $10,
-                 updated_at = now()
+                 test_double = $11, updated_at = now()
              WHERE id = $1",
         )
         .bind(old.id)
@@ -683,6 +719,7 @@ impl Command for Update {
         .bind(rate)
         .bind(input.failure_threshold.unwrap_or(old.failure_threshold))
         .bind(input.active.unwrap_or(old.active))
+        .bind(double)
         .execute(&mut *ctx.conn)
         .await?;
         let mut secret_removed = false;
@@ -971,6 +1008,8 @@ pub struct ActionRow {
     pub idempotency_header: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub inline: bool,
+    pub example: Option<Value>,
 }
 
 /// An action, as its commands return it.
@@ -992,6 +1031,10 @@ pub struct ActionView {
     /// Whether a failed attempt is tried again by itself: for methods that
     /// are safe to repeat, or with an idempotency header.
     pub retried: bool,
+    /// connection.call answers it in the command, instead of queueing it.
+    pub inline: bool,
+    /// What a test double answers: `{status, body, headers}`.
+    pub example: Option<Value>,
 }
 
 /// Whether a method may be sent again without doing twice what it does.
@@ -1040,6 +1083,8 @@ impl ActionRow {
             timeout_seconds: self.timeout_seconds,
             max_attempts: self.max_attempts,
             idempotency_header: self.idempotency_header,
+            inline: self.inline,
+            example: self.example,
         }
     }
 }
@@ -1057,6 +1102,18 @@ pub enum Method {
 }
 
 impl Method {
+    pub(crate) fn parse(method: &str) -> Option<Method> {
+        Some(match method {
+            "GET" => Method::Get,
+            "HEAD" => Method::Head,
+            "POST" => Method::Post,
+            "PUT" => Method::Put,
+            "PATCH" => Method::Patch,
+            "DELETE" => Method::Delete,
+            _ => return None,
+        })
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Method::Get => "GET",
@@ -1069,45 +1126,53 @@ impl Method {
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetActionInput {
     /// The connection.
-    id: Uuid,
+    pub(crate) id: Uuid,
     /// The action's name, unique on the connection: lowercase letters,
     /// digits and '_'. An action of that name is replaced.
-    name: String,
+    pub(crate) name: String,
     /// What the action does, for whoever picks it.
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     /// The HTTP method.
-    method: Method,
+    pub(crate) method: Method,
     /// Added to the base URL. `{field}` is replaced by the input's field,
     /// percent-encoded: `/orders/{order_number}/labels`.
-    path: String,
+    pub(crate) path: String,
     /// Headers to send, by name, each a template as the path is (not
     /// encoded). Sign-in headers are set by the connection.
     #[serde(default)]
-    headers: BTreeMap<String, String>,
+    pub(crate) headers: BTreeMap<String, String>,
     /// Query parameters, by name, from the input: `{from: "input.page"}`
     /// or `{expr: "..."}`. A `from` the input lacks leaves the parameter
     /// out; a list repeats it.
     #[serde(default)]
-    query: Mapping,
+    pub(crate) query: Mapping,
     /// The JSON body, by field path, from the input, as a wire's mapping
     /// is written. None: no body. Not for GET or HEAD.
-    body: Option<Mapping>,
+    pub(crate) body: Option<Mapping>,
     /// The call's result, by field path, from `response.status`,
     /// `response.body...` and `response.headers...`. None: the response's
     /// body as it came.
-    response: Option<Mapping>,
+    pub(crate) response: Option<Mapping>,
     /// How long an attempt waits for an answer, from 1 to 120 seconds; 30
     /// when omitted.
-    timeout_seconds: Option<i32>,
+    pub(crate) timeout_seconds: Option<i32>,
     /// Attempts at most, for an action that is retried; 5 when omitted.
-    max_attempts: Option<i32>,
+    pub(crate) max_attempts: Option<i32>,
     /// A header the call's id is sent in, for a system that drops a
     /// request it has seen. Then the action is retried whatever its method.
-    idempotency_header: Option<String>,
+    pub(crate) idempotency_header: Option<String>,
+    /// Answer it inline: connection.call sends it in the command and
+    /// returns the answer (at most 15 seconds' wait), instead of queueing
+    /// it. Only for GET and HEAD, reads that change nothing; a preview
+    /// still sends nothing. False when omitted.
+    pub(crate) inline: Option<bool>,
+    /// What a test double of the connection answers for this action:
+    /// `{"status": 200, "body": {...}, "headers": {...}}`.
+    pub(crate) example: Option<Value>,
 }
 
 pub struct SetAction;
@@ -1135,6 +1200,18 @@ impl Command for SetAction {
         let connection = visible(ctx, input.id, &[MANAGE, READ, CALL], true).await?;
         ctx.require(MANAGE, connection.company_id)?;
         ctx.touch("connection", connection.id);
+        Ok(set_action(ctx, &connection, input).await?.view())
+    }
+}
+
+/// Add or replace an action of `connection`, checked as
+/// `connection.set_action` does. The caller has checked the right.
+pub(crate) async fn set_action(
+    ctx: &mut Ctx<'_>,
+    connection: &Stored,
+    input: SetActionInput,
+) -> Result<ActionRow> {
+    {
         let valid_name = !input.name.is_empty()
             && input.name.len() <= 64
             && input
@@ -1191,18 +1268,29 @@ impl Command for SetAction {
         if !(1..=20).contains(&attempts) {
             return Err(Error::field("max_attempts", "must be from 1 to 20"));
         }
+        let inline = input.inline.unwrap_or(false);
+        if inline && !matches!(input.method, Method::Get | Method::Head) {
+            return Err(Error::field(
+                "inline",
+                "only a GET or HEAD action, a read, is answered inline",
+            ));
+        }
+        if let Some(example) = &input.example {
+            check_example(example)?;
+        }
         let row: ActionRow = sqlx::query_as(
             "INSERT INTO connector_action (id, connection_id, name, description, method, path,
                  headers, query, body, response, timeout_seconds, max_attempts,
-                 idempotency_header)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 idempotency_header, inline, example)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
              ON CONFLICT (connection_id, name) DO UPDATE SET
                  description = EXCLUDED.description, method = EXCLUDED.method,
                  path = EXCLUDED.path, headers = EXCLUDED.headers, query = EXCLUDED.query,
                  body = EXCLUDED.body, response = EXCLUDED.response,
                  timeout_seconds = EXCLUDED.timeout_seconds,
                  max_attempts = EXCLUDED.max_attempts,
-                 idempotency_header = EXCLUDED.idempotency_header, updated_at = now()
+                 idempotency_header = EXCLUDED.idempotency_header, inline = EXCLUDED.inline,
+                 example = EXCLUDED.example, updated_at = now()
              RETURNING *",
         )
         .bind(new_id())
@@ -1218,10 +1306,44 @@ impl Command for SetAction {
         .bind(timeout)
         .bind(attempts)
         .bind(&input.idempotency_header)
+        .bind(inline)
+        .bind(&input.example)
         .fetch_one(&mut *ctx.conn)
         .await?;
-        Ok(row.view())
+        Ok(row)
     }
+}
+
+/// Check what a test double answers: `{status, body, headers}`, a status
+/// from 100 to 599, headers as text.
+pub(crate) fn check_example(example: &Value) -> Result<()> {
+    let Some(map) = example.as_object() else {
+        return Err(Error::field("example", "must be an object"));
+    };
+    for key in map.keys() {
+        if !matches!(key.as_str(), "status" | "body" | "headers") {
+            return Err(Error::field(
+                "example",
+                format!("'{key}' is not one of status, body, headers"),
+            ));
+        }
+    }
+    if let Some(status) = map.get("status")
+        && !status.as_u64().is_some_and(|s| (100..=599).contains(&s))
+    {
+        return Err(Error::field("example", "status must be from 100 to 599"));
+    }
+    if let Some(headers) = map.get("headers")
+        && !headers
+            .as_object()
+            .is_some_and(|h| h.values().all(Value::is_string))
+    {
+        return Err(Error::field("example", "headers must be names to text"));
+    }
+    if example.to_string().len() > 64 * 1024 {
+        return Err(Error::field("example", "is larger than 64 KiB"));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, JsonSchema)]

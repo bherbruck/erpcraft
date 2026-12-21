@@ -1007,14 +1007,17 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
         request_id: request.id,
         asks,
     });
-    let (outcome, touched) = match &requester {
-        Err(Error::Forbidden(reason)) => {
-            (Err(Error::Forbidden(reason.clone())), Default::default())
-        }
+    let (outcome, touched, changes) = match &requester {
+        Err(Error::Forbidden(reason)) => (
+            Err(Error::Forbidden(reason.clone())),
+            Default::default(),
+            Default::default(),
+        ),
         Err(_) => (
             Err(Error::forbidden(
                 "the person who asked can no longer sign in",
             )),
+            Default::default(),
             Default::default(),
         ),
         Ok(requester) => {
@@ -1023,7 +1026,7 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
                 None => Ok(()),
             };
             match permitted {
-                Err(error) => (Err(error), Default::default()),
+                Err(error) => (Err(error), Default::default(), Default::default()),
                 Ok(()) => {
                     let mut run =
                         Ctx::internal(&mut *ctx.conn, requester, kernel, entry.meta.name.as_str());
@@ -1036,7 +1039,8 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
                         .await
                         .map(|ran| ran.output);
                     let touched = run.take_touched();
-                    (outcome, touched)
+                    let changes = std::mem::take(&mut run.changes);
+                    (outcome, touched, changes)
                 }
             }
         }
@@ -1056,10 +1060,21 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
             // The run is on record as the requester's command, and the
             // approval touches what it touched, so each record's history
             // shows both who asked and who approved.
+            let changes = if entry.meta.sensitive || entry.meta.redact_output {
+                None
+            } else {
+                // The company the event will be about, as its readers tell it.
+                let company = crate::events::company_of(&json!({
+                    "input": crate::command::recorded(&entry.meta, &request.input),
+                    "output": crate::command::outbox_output(&entry.meta, &output),
+                }));
+                crate::changes::parts(kernel, &mut *ctx.conn, &changes, company).await?
+            };
             let audit_id = new_id();
             sqlx::query(
-                "INSERT INTO audit_log (id, user_id, command, input, origin, acting_user_id)
-                 VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO audit_log (id, user_id, command, input, origin, acting_user_id,
+                     changes)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
             )
             .bind(audit_id)
             .bind(request.requested_by)
@@ -1067,6 +1082,7 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
             .bind(crate::command::recorded(&entry.meta, &request.input))
             .bind(Origin::Approval.to_string())
             .bind(request.acting_user_id)
+            .bind(changes.as_ref().map(|c| &c.all))
             .execute(&mut *ctx.conn)
             .await?;
             let mut subjects = touched.clone();
@@ -1089,12 +1105,19 @@ async fn run_approved(ctx: &mut Ctx<'_>, request: &ApprovalRequest) -> Result<()
             if let Some(cause) = cause.filter(|c| !c.is_null()) {
                 payload["cause"] = cause;
             }
-            sqlx::query("INSERT INTO outbox_event (id, topic, payload) VALUES ($1, $2, $3)")
-                .bind(new_id())
-                .bind(&request.command)
-                .bind(&payload)
-                .execute(&mut *ctx.conn)
-                .await?;
+            if let (Some(parts), Value::Object(map)) = (&changes, &mut payload) {
+                map.extend(parts.public.clone());
+            }
+            sqlx::query(
+                "INSERT INTO outbox_event (id, topic, payload, restricted_changes)
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(new_id())
+            .bind(&request.command)
+            .bind(&payload)
+            .bind(changes.as_ref().and_then(|c| c.restricted.as_ref()))
+            .execute(&mut *ctx.conn)
+            .await?;
             sqlx::query(
                 "UPDATE approval_request SET status = 'executed', result = $2, decided_at = now()
                  WHERE id = $1",

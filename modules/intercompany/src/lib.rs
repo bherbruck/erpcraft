@@ -8,11 +8,19 @@
 //! user of the buyer through the command executor, so the buyer's rights
 //! and policies apply. Nothing is posted in the buyer's books.
 //!
+//! The other way round, where the rule says so, an approved purchase order
+//! of the buyer to the vendor that stands for the seller is mirrored as a
+//! draft sales order of the seller, as a user of the seller. A document
+//! that is itself a mirror is never mirrored back, so an order goes round
+//! once. Amendments of either document of a pair are carried over to the
+//! other (see `carry.rs`).
+//!
 //! The module reads and drafts documents only through the document
 //! handlers and the kernel's document functions, as any module would.
 
 use std::sync::Arc;
 
+mod carry;
 mod consolidation;
 mod lots;
 
@@ -65,6 +73,11 @@ impl Module for IntercompanyModule {
                 version: 2,
                 name: "consolidation",
                 sql: include_str!("../migrations/0002_consolidation.sql"),
+            },
+            Migration {
+                version: 3,
+                name: "both_directions",
+                sql: include_str!("../migrations/0003_both_directions.sql"),
             },
         ]
     }
@@ -157,6 +170,42 @@ impl Module for IntercompanyModule {
                     "Mirror sales invoices",
                     FieldType::Bool,
                 ))
+                .field(
+                    FieldMeta::new(
+                        "mirror_purchase_orders",
+                        "Mirror purchase orders",
+                        FieldType::Bool,
+                    )
+                    .help(
+                        "The buyer's approved purchase orders to the vendor become draft sales \
+                         orders of the seller to the customer, made as the seller's user.",
+                    ),
+                )
+                .field(
+                    FieldMeta::new(
+                        "seller_run_as_user_id",
+                        "Seller's user",
+                        FieldType::link("user"),
+                    )
+                    .help(
+                        "A user of the selling company: mirrored sales orders, and amendments \
+                         carried over to the seller's documents, are made as them.",
+                    ),
+                )
+                .field(
+                    FieldMeta::new(
+                        "seller_warehouse_id",
+                        "Shipping warehouse",
+                        FieldType::link("warehouse"),
+                    )
+                    .help("The selling company's warehouse mirrored sales orders ship from."),
+                )
+                .field(
+                    FieldMeta::new("carry_amendments", "Carry amendments", FieldType::Bool).help(
+                        "An amendment of one document of a mirrored pair is carried over to the \
+                         other.",
+                    ),
+                )
                 .field(FieldMeta::new("active", "Active", FieldType::Bool))
                 .field(created())
                 .order_by(&["company_id", "customer_id"])
@@ -191,6 +240,21 @@ impl Module for IntercompanyModule {
                 ))
                 .field(FieldMeta::new("message", "Why not", FieldType::Text))
                 .field(FieldMeta::new(
+                    "carried_status",
+                    "Last amendment",
+                    FieldType::options(&["carried", "refused"]),
+                ))
+                .field(FieldMeta::new(
+                    "carried_message",
+                    "Why not carried",
+                    FieldType::Text,
+                ))
+                .field(FieldMeta::new(
+                    "carried_at",
+                    "Carried",
+                    FieldType::Timestamp,
+                ))
+                .field(FieldMeta::new(
                     "updated_at",
                     "Updated",
                     FieldType::Timestamp,
@@ -214,7 +278,11 @@ impl Module for IntercompanyModule {
     }
 
     fn subscribers(&self) -> Vec<Arc<dyn Subscriber>> {
-        vec![Arc::new(Mirroring), Arc::new(lots::LotLinking)]
+        vec![
+            Arc::new(Mirroring),
+            Arc::new(lots::LotLinking),
+            Arc::new(carry::Carrying),
+        ]
     }
 }
 
@@ -243,30 +311,84 @@ fn check_rule_write(
 // ------------------------------------------------------------- the rule
 
 #[derive(Debug, Clone, sqlx::FromRow)]
-struct Rule {
-    id: Uuid,
-    buyer_company_id: Uuid,
-    vendor_id: Uuid,
-    run_as_user_id: Uuid,
-    warehouse_id: Option<Uuid>,
-    account_id: Option<Uuid>,
+pub(crate) struct Rule {
+    pub(crate) id: Uuid,
+    pub(crate) company_id: Uuid,
+    pub(crate) buyer_company_id: Uuid,
+    pub(crate) customer_id: Uuid,
+    pub(crate) vendor_id: Uuid,
+    pub(crate) run_as_user_id: Uuid,
+    pub(crate) warehouse_id: Option<Uuid>,
+    pub(crate) account_id: Option<Uuid>,
     mirror_orders: bool,
     mirror_invoices: bool,
+    mirror_purchase_orders: bool,
+    pub(crate) seller_run_as_user_id: Option<Uuid>,
+    pub(crate) seller_warehouse_id: Option<Uuid>,
+    pub(crate) carry_amendments: bool,
+    pub(crate) active: bool,
 }
+
+const RULE: &str = "SELECT id, company_id, buyer_company_id, customer_id, vendor_id, run_as_user_id,
+        warehouse_id, account_id, mirror_orders, mirror_invoices, mirror_purchase_orders,
+        seller_run_as_user_id, seller_warehouse_id, carry_amendments, active
+    FROM intercompany_rule";
 
 async fn rule_for(
     conn: &mut PgConnection,
     company_id: Uuid,
     customer_id: Uuid,
 ) -> Result<Option<Rule>> {
-    Ok(sqlx::query_as(
-        "SELECT id, buyer_company_id, vendor_id, run_as_user_id, warehouse_id,
-                account_id, mirror_orders, mirror_invoices
-         FROM intercompany_rule WHERE company_id = $1 AND customer_id = $2 AND active",
-    )
+    Ok(sqlx::query_as(&format!(
+        "{RULE} WHERE company_id = $1 AND customer_id = $2 AND active"
+    ))
     .bind(company_id)
     .bind(customer_id)
     .fetch_optional(&mut *conn)
+    .await?)
+}
+
+/// The rule that mirrors the buyer's purchase orders to this vendor.
+async fn rule_for_vendor(
+    conn: &mut PgConnection,
+    buyer_company_id: Uuid,
+    vendor_id: Uuid,
+) -> Result<Option<Rule>> {
+    Ok(sqlx::query_as(&format!(
+        "{RULE} WHERE buyer_company_id = $1 AND vendor_id = $2 AND active
+           AND mirror_purchase_orders"
+    ))
+    .bind(buyer_company_id)
+    .bind(vendor_id)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+/// A rule by id, active or not.
+pub(crate) async fn rule_by_id(conn: &mut PgConnection, id: Uuid) -> Result<Rule> {
+    Ok(sqlx::query_as(&format!("{RULE} WHERE id = $1"))
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?)
+}
+
+/// The rule a source document falls under, if any.
+async fn rule_of(conn: &mut PgConnection, source: &Source) -> Result<Option<Rule>> {
+    if source.doc.doc_type == PURCHASE_ORDER {
+        rule_for_vendor(conn, source.doc.company_id, source.party_id).await
+    } else {
+        rule_for(conn, source.doc.company_id, source.party_id).await
+    }
+}
+
+/// Whether the document is itself a mirror of another company's: then it
+/// is never mirrored back, so that an order goes round once.
+pub(crate) async fn is_mirror(conn: &mut PgConnection, id: Uuid) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM intercompany_document WHERE mirror_id = $1)",
+    )
+    .bind(id)
+    .fetch_one(&mut *conn)
     .await?)
 }
 
@@ -274,10 +396,11 @@ async fn rule_for(
 struct Source {
     doc: Document,
     body: Value,
-    customer_id: Uuid,
+    /// The customer of a sales document, the vendor of a purchase order.
+    party_id: Uuid,
 }
 
-async fn load_doc(conn: &mut PgConnection, id: Uuid) -> Result<Option<Document>> {
+pub(crate) async fn load_doc(conn: &mut PgConnection, id: Uuid) -> Result<Option<Document>> {
     Ok(sqlx::query_as("SELECT * FROM document WHERE id = $1")
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -288,13 +411,22 @@ async fn load_source(kernel: &Kernel, conn: &mut PgConnection, id: Uuid) -> Resu
     let doc = load_doc(conn, id)
         .await?
         .ok_or_else(|| Error::not_found("document"))?;
-    if doc.doc_type != SALES_ORDER && doc.doc_type != SALES_INVOICE {
+    if ![SALES_ORDER, SALES_INVOICE, PURCHASE_ORDER].contains(&doc.doc_type.as_str()) {
         return Err(Error::validation(
-            "only a sales order or a sales invoice is mirrored",
+            "only a sales order, a sales invoice or a purchase order is mirrored",
         ));
     }
     let handler = kernel.registry().doc_type(&doc.doc_type)?.handler.clone();
     let body = handler.load_body(conn, &doc).await?;
+    if doc.doc_type == PURCHASE_ORDER {
+        let vendor = document::body::uuid(&body["vendor_id"])
+            .ok_or_else(|| Error::internal("a purchase order without vendor"))?;
+        return Ok(Source {
+            doc,
+            body,
+            party_id: vendor,
+        });
+    }
     let customer = match document::body::uuid(&body["customer_id"]) {
         Some(customer) => customer,
         None => {
@@ -316,7 +448,7 @@ async fn load_source(kernel: &Kernel, conn: &mut PgConnection, id: Uuid) -> Resu
     Ok(Source {
         doc,
         body,
-        customer_id: customer,
+        party_id: customer,
     })
 }
 
@@ -325,7 +457,8 @@ async fn load_source(kernel: &Kernel, conn: &mut PgConnection, id: Uuid) -> Resu
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct MirrorInput {
-    /// The approved sales order or posted sales invoice to mirror.
+    /// The approved sales order, posted sales invoice, or approved purchase
+    /// order to mirror.
     #[schemars(extend("x-field-type" = { "kind": "document", "doc_type": "sales_invoice", "states": [] }))]
     source_id: Uuid,
 }
@@ -344,9 +477,12 @@ impl Command for Mirror {
              for an approved sales order a purchase order, for a posted sales invoice a vendor \
              invoice (against the mirrored purchase order where there is one), both of the \
              vendor the intercompany rule names, as a draft for the buyer to check and post. \
-             Run by the outbox as the rule's user when the order is approved or the invoice \
-             posted; run it by hand to try again once a refusal is fixed. A document mirrored \
-             already returns its mirror.",
+             The other way round, where the rule mirrors purchase orders: for the buyer's \
+             approved purchase order a draft sales order of the seller to the customer the rule \
+             names. Run by the outbox as the rule's user when the order is approved or the \
+             invoice posted; run it by hand to try again once a refusal is fixed. A document \
+             mirrored already returns its mirror; a document that is itself a mirror is not \
+             mirrored back.",
         )
         .permission("intercompany:mirror")
         .creates(VENDOR_INVOICE)
@@ -356,7 +492,9 @@ impl Command for Mirror {
         let kernel = ctx.kernel;
         let source = load_source(kernel, &mut *ctx.conn, input.source_id).await?;
         let wanted = match source.doc.doc_type.as_str() {
-            SALES_ORDER => ["open", "closed"].contains(&source.doc.status.as_str()),
+            SALES_ORDER | PURCHASE_ORDER => {
+                ["open", "closed"].contains(&source.doc.status.as_str())
+            }
             _ => source.doc.status == "posted",
         };
         if !wanted {
@@ -366,12 +504,26 @@ impl Command for Mirror {
                 source.doc.doc_type.replace('_', " ")
             )));
         }
-        let rule = rule_for(&mut *ctx.conn, source.doc.company_id, source.customer_id)
-            .await?
-            .ok_or_else(|| {
-                Error::validation("no active intercompany rule covers the document's customer")
-            })?;
-        ctx.require("intercompany:mirror", rule.buyer_company_id)?;
+        let purchase = source.doc.doc_type == PURCHASE_ORDER;
+        if source.doc.doc_type != SALES_INVOICE && is_mirror(&mut *ctx.conn, source.doc.id).await? {
+            return Err(Error::state(
+                "this order is itself the mirror of another company's: it is not mirrored back",
+            ));
+        }
+        let rule = rule_of(&mut *ctx.conn, &source).await?.ok_or_else(|| {
+            Error::validation(if purchase {
+                "no active intercompany rule mirrors purchase orders to the document's vendor"
+            } else {
+                "no active intercompany rule covers the document's customer"
+            })
+        })?;
+        // The company the mirror is made in.
+        let target = if purchase {
+            rule.company_id
+        } else {
+            rule.buyer_company_id
+        };
+        ctx.require("intercompany:mirror", target)?;
 
         // Once: a mirror that still exists is the answer.
         let done: Option<Uuid> = sqlx::query_scalar(
@@ -385,10 +537,10 @@ impl Command for Mirror {
         .flatten();
         if let Some(mirror) = done {
             ctx.no_change();
-            let doc_type = if source.doc.doc_type == SALES_ORDER {
-                PURCHASE_ORDER
-            } else {
-                VENDOR_INVOICE
+            let doc_type = match source.doc.doc_type.as_str() {
+                SALES_ORDER => PURCHASE_ORDER,
+                PURCHASE_ORDER => SALES_ORDER,
+                _ => VENDOR_INVOICE,
             };
             return document::get(ctx, doc_type, mirror).await;
         }
@@ -399,23 +551,19 @@ impl Command for Mirror {
             .await?;
         let memo = Some(format!(
             "Intercompany: {} {} of {seller_code}",
-            if source.doc.doc_type == SALES_ORDER {
-                "sales order"
-            } else {
-                "sales invoice"
-            },
+            source.doc.doc_type.replace('_', " "),
             source.doc.number.clone().unwrap_or_default()
         ));
-        let (doc_type, body, source_lines) = if source.doc.doc_type == SALES_ORDER {
-            order_mirror(&source, &rule)?
-        } else {
-            invoice_mirror(ctx, &source, &rule).await?
+        let (doc_type, body, source_lines) = match source.doc.doc_type.as_str() {
+            SALES_ORDER => order_mirror(&source, &rule)?,
+            PURCHASE_ORDER => purchase_mirror(&source, &rule)?,
+            _ => invoice_mirror(ctx, &source, &rule).await?,
         };
         let view = document::create(
             ctx,
             NewDocument {
                 doc_type: doc_type.into(),
-                company_id: rule.buyer_company_id,
+                company_id: target,
                 doc_date: source.doc.doc_date,
                 memo,
                 body,
@@ -431,7 +579,7 @@ impl Command for Mirror {
                  rule_id = EXCLUDED.rule_id, status = 'drafted', message = NULL, updated_at = now()",
         )
         .bind(source.doc.id)
-        .bind(source.doc.company_id)
+        .bind(rule.company_id)
         .bind(rule.buyer_company_id)
         .bind(rule.id)
         .bind(mirror_id)
@@ -447,7 +595,7 @@ impl Command for Mirror {
                     .collect()
             })
             .unwrap_or_default();
-        if source.doc.doc_type == SALES_ORDER && mirror_lines.len() == source_lines.len() {
+        if source.doc.doc_type != SALES_INVOICE && mirror_lines.len() == source_lines.len() {
             sqlx::query(
                 "INSERT INTO intercompany_line (source_line_id, mirror_line_id, source_id, mirror_id)
                  SELECT s, m, $3, $4 FROM unnest($1::uuid[], $2::uuid[]) AS u(s, m)
@@ -540,6 +688,65 @@ fn order_mirror(source: &Source, rule: &Rule) -> Result<(&'static str, Value, Ve
         json!({
             "vendor_id": rule.vendor_id,
             "currency": source.body["currency"],
+            "lines": lines,
+        }),
+        ids,
+    ))
+}
+
+/// A sales order of the seller for the buyer's approved purchase order: to
+/// the customer that stands for the buyer, from the rule's warehouse of the
+/// seller, at the purchase order's prices, with its number as the
+/// customer's reference and its expected date as the requested date.
+fn purchase_mirror(source: &Source, rule: &Rule) -> Result<(&'static str, Value, Vec<Uuid>)> {
+    if !rule.mirror_purchase_orders {
+        return Err(Error::validation(
+            "the intercompany rule does not mirror purchase orders",
+        ));
+    }
+    let mut lines = vec![];
+    let mut ids = vec![];
+    for (index, line) in source.body["lines"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        let mut out = priced(line);
+        if !line["uom"].is_null() {
+            out.insert("uom".into(), line["uom"].clone());
+        }
+        if !line["item_id"].is_null() {
+            let warehouse = rule.seller_warehouse_id.ok_or_else(|| {
+                Error::validation(
+                    "the order has goods, and the intercompany rule names no shipping warehouse \
+                     of the selling company",
+                )
+            })?;
+            out.insert("item_id".into(), line["item_id"].clone());
+            out.insert("warehouse_id".into(), json!(warehouse));
+        } else if !line["charge_id"].is_null() {
+            out.insert("charge_id".into(), line["charge_id"].clone());
+        } else {
+            return Err(Error::validation(format!(
+                "line {} is on an account of the buyer: the seller has no line for it; put it \
+                 on a charge",
+                index + 1
+            )));
+        }
+        if let Some(id) = document::body::uuid(&line["id"]) {
+            ids.push(id);
+        }
+        lines.push(Value::Object(out));
+    }
+    Ok((
+        SALES_ORDER,
+        json!({
+            "customer_id": rule.customer_id,
+            "currency": source.body["currency"],
+            "customer_reference": source.doc.number,
+            "requested_date": source.body["expected_date"],
             "lines": lines,
         }),
         ids,
@@ -651,7 +858,9 @@ impl Subscriber for Mirroring {
     }
 
     fn wants(&self, topic: &str) -> bool {
-        topic == "sales_order.approve" || topic == "sales_invoice.post"
+        topic == "sales_order.approve"
+            || topic == "sales_invoice.post"
+            || topic == "purchase_order.approve"
     }
 
     async fn handle(&self, kernel: &Kernel, event: &Event) -> Result<()> {
@@ -663,27 +872,31 @@ impl Subscriber for Mirroring {
             return Ok(());
         };
         // An approval request, a refusal or a reversal since: nothing to do.
-        let wanted = if event.topic == "sales_order.approve" {
-            doc.status == "open" || doc.status == "closed"
-        } else {
+        let wanted = if event.topic == "sales_invoice.post" {
             doc.status == "posted"
+        } else {
+            doc.status == "open" || doc.status == "closed"
         };
         if !wanted {
             return Ok(());
         }
-        let source = load_source(kernel, &mut conn, source_id).await?;
-        let Some(rule) = rule_for(&mut conn, doc.company_id, source.customer_id).await? else {
-            return Ok(());
-        };
-        let wants = if doc.doc_type == SALES_ORDER {
-            rule.mirror_orders
-        } else {
-            rule.mirror_invoices
-        };
-        if !wants {
+        // A mirror approved by its company is not mirrored back.
+        if doc.doc_type != SALES_INVOICE && is_mirror(&mut conn, doc.id).await? {
             return Ok(());
         }
-        let outcome = match load_actor(kernel.pool(), rule.run_as_user_id, None).await {
+        let source = load_source(kernel, &mut conn, source_id).await?;
+        let Some(rule) = rule_of(&mut conn, &source).await? else {
+            return Ok(());
+        };
+        let (wants, run_as) = match doc.doc_type.as_str() {
+            SALES_ORDER => (rule.mirror_orders, Some(rule.run_as_user_id)),
+            PURCHASE_ORDER => (rule.mirror_purchase_orders, rule.seller_run_as_user_id),
+            _ => (rule.mirror_invoices, Some(rule.run_as_user_id)),
+        };
+        let Some(run_as) = run_as.filter(|_| wants) else {
+            return Ok(());
+        };
+        let outcome = match load_actor(kernel.pool(), run_as, None).await {
             Ok(actor) => {
                 execute(
                     kernel,
@@ -723,7 +936,7 @@ async fn refused(conn: &mut PgConnection, doc: &Document, rule: &Rule, why: &str
          WHERE intercompany_document.mirror_id IS NULL",
     )
     .bind(doc.id)
-    .bind(doc.company_id)
+    .bind(rule.company_id)
     .bind(rule.buyer_company_id)
     .bind(rule.id)
     .bind(why)

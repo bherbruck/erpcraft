@@ -84,6 +84,29 @@ fn ids(answer: &Value, field: &str) -> Vec<Uuid> {
     ids
 }
 
+/// Who a crew or shift task's people are, as far as can be told now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Told {
+    /// These people (perhaps nobody, for now).
+    People(Vec<Uuid>),
+    /// Not now: crews and shifts cannot be asked about (the module is
+    /// missing or turned off), the caller has no standing to ask, or
+    /// asking failed. Asked again later.
+    Unknown,
+    /// The crew or shift the task goes to is not there any more: asking
+    /// again will not help until the task goes to someone else.
+    Gone(&'static str),
+}
+
+/// Whether an answer confirms the task's crew or shift (`what`) is not in
+/// its company: the module that keeps them answers not found naming the
+/// crew or the shift itself, to a caller with standing in the company (one
+/// without has a refusal). Any other not found (a command, a record the
+/// module reads along the way) is not a confirmation and is asked again.
+fn confirmed_gone(error: &Error, what: &str) -> bool {
+    matches!(error, Error::NotFound(subject) if subject == what)
+}
+
 /// A query that answers nothing the caller may know: a crew or shift
 /// gone, or not theirs to ask about.
 fn nothing(error: &Error) -> bool {
@@ -163,30 +186,34 @@ pub(crate) async fn on_shift(
 }
 
 /// The people a crew or shift task goes to now: the crew's members, or
-/// who is on the shift. `None` when that cannot be told now: crews and
-/// shifts cannot be asked about in the company (the module is missing or
-/// turned off), the caller has no standing to ask, or asking failed. The
-/// caller tries again later rather than taking it for nobody.
-pub(crate) async fn people(ctx: &mut Ctx<'_>, task: &Task) -> Result<Option<Vec<Uuid>>> {
+/// who is on the shift. [`Told::Unknown`] when that cannot be told now;
+/// the caller tries again later rather than taking it for nobody.
+/// [`Told::Gone`] only when the module confirms the crew or shift is not
+/// in the task's company (see [`confirmed_gone`]); any other failure,
+/// a not found of something else included, is [`Told::Unknown`].
+pub(crate) async fn people(ctx: &mut Ctx<'_>, task: &Task) -> Result<Told> {
     if unavailable(ctx, task.company_id).await?.is_some() {
-        return Ok(None);
+        return Ok(Told::Unknown);
     }
-    let (command, input) = match (task.assignee_crew_id, task.assignee_shift_id) {
+    let (command, input, what) = match (task.assignee_crew_id, task.assignee_shift_id) {
         (Some(crew), _) => (
             MEMBERS,
             json!({ "company_id": task.company_id, "crew_id": crew }),
+            "crew",
         ),
         (None, Some(shift)) => (
             ON_SHIFT,
             json!({ "company_id": task.company_id, "shift_id": shift }),
+            "shift",
         ),
-        _ => return Ok(Some(vec![])),
+        _ => return Ok(Told::People(vec![])),
     };
     match ask(ctx, command, input).await {
-        Ok(answer) => Ok(Some(ids(&answer, "user_id"))),
+        Ok(answer) => Ok(Told::People(ids(&answer, "user_id"))),
+        Err(e) if confirmed_gone(&e, what) => Ok(Told::Gone(what)),
         Err(e) => {
             untold(task, command, &e);
-            Ok(None)
+            Ok(Told::Unknown)
         }
     }
 }
@@ -211,26 +238,30 @@ pub(crate) fn leads_known(ctx: &Ctx<'_>) -> bool {
 /// claimer's, once claimed). Nobody for a role, or when no module names
 /// leads.
 ///
-/// `None` when they cannot be told now, as for [`people`].
-pub(crate) async fn leads(ctx: &mut Ctx<'_>, task: &Task) -> Result<Option<Vec<Uuid>>> {
+/// [`Told::Unknown`] when they cannot be told now, and [`Told::Gone`]
+/// when the task's crew or shift is not found, as for [`people`].
+pub(crate) async fn leads(ctx: &mut Ctx<'_>, task: &Task) -> Result<Told> {
     if !leads_known(ctx) {
-        return Ok(Some(vec![]));
+        return Ok(Told::People(vec![]));
     }
     if unavailable(ctx, task.company_id).await?.is_some() {
-        return Ok(None);
+        return Ok(Told::Unknown);
     }
     let mut input = json!({ "company_id": task.company_id });
+    let mut what = None;
     if let Some(crew) = task.assignee_crew_id {
         input["crew_id"] = json!(crew);
+        what = Some("crew");
     } else if let Some(shift) = task.assignee_shift_id {
         input["shift_id"] = json!(shift);
+        what = Some("shift");
     } else if let Some(user) = task.claimed_by.or(task.assignee_id) {
         input["user_id"] = json!(user);
     } else {
-        return Ok(Some(vec![]));
+        return Ok(Told::People(vec![]));
     }
     match ask(ctx, LEAD_OF, input).await {
-        Ok(answer) => Ok(Some(
+        Ok(answer) => Ok(Told::People(
             answer["leads"]
                 .as_array()
                 .into_iter()
@@ -238,9 +269,15 @@ pub(crate) async fn leads(ctx: &mut Ctx<'_>, task: &Task) -> Result<Option<Vec<U
                 .filter_map(|id| id.as_str()?.parse().ok())
                 .collect(),
         )),
+        Err(e)
+            if let Some(what) = what
+                && confirmed_gone(&e, what) =>
+        {
+            Ok(Told::Gone(what))
+        }
         Err(e) => {
             untold(task, LEAD_OF, &e);
-            Ok(None)
+            Ok(Told::Unknown)
         }
     }
 }
@@ -271,4 +308,22 @@ pub(crate) async fn mine(
         Err(e) => return Err(e),
     };
     Ok((crews, shifts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_not_found_of_the_crew_or_shift_itself_is_gone() {
+        assert!(confirmed_gone(&Error::not_found("crew"), "crew"));
+        assert!(confirmed_gone(&Error::not_found("shift"), "shift"));
+        assert!(!confirmed_gone(&Error::not_found("shift"), "crew"));
+        assert!(!confirmed_gone(&Error::not_found("record"), "crew"));
+        assert!(!confirmed_gone(
+            &Error::not_found("command 'workforce.members'"),
+            "crew"
+        ));
+        assert!(!confirmed_gone(&Error::forbidden("no standing"), "crew"));
+    }
 }

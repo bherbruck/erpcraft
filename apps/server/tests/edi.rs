@@ -2416,7 +2416,7 @@ fn partner_860(control: u32, change: u32, lines: &str) -> String {
 }
 
 #[tokio::test]
-async fn an_860_changes_a_draft_and_only_reaches_a_person_once_approved() {
+async fn an_860_changes_a_draft_and_amends_an_approved_order_under_its_policy() {
     let t = TestApp::start().await;
     let f = setup(&t).await;
     answering(&t, &f).await;
@@ -2491,7 +2491,7 @@ async fn an_860_changes_a_draft_and_only_reaches_a_person_once_approved() {
     assert!(ack.contains("PO1*4*10*EA*12.5*"), "{ack}");
     assert!(!ack.contains("PO1*3*"), "{ack}");
 
-    // A change to the approved order changes nothing: it is for a person.
+    // A change to the approved order amends it, through sales_order.amend.
     let got = received(
         &t,
         &partner_860(951, 2, "POC*2*QI*130**CA*31.2**UK*10400001000202~"),
@@ -2504,23 +2504,69 @@ async fn an_860_changes_a_draft_and_only_reaches_a_person_once_approved() {
         json!({ "message_id": message["id"] }),
     )
     .await;
-    assert_eq!(p["would_apply"], false, "{p}");
-    assert_eq!(findings(&p, "order_not_draft").len(), 1, "{p}");
+    assert_eq!(p["would_apply"], true, "{p}");
+    assert_eq!(p["applies_by"], "amend", "{p}");
+    assert!(findings(&p, "order_not_draft").is_empty(), "{p}");
+    let amended = run(
+        &t,
+        "edi.apply_change",
+        json!({ "message_id": message["id"] }),
+    )
+    .await;
+    assert_eq!(amended["status"], "open", "{amended}");
+    assert_eq!(dec(&amended["body"]["lines"][1]["qty"]), 780.0);
+    let history = run(
+        &t,
+        "sales_order.amendments",
+        json!({ "id": order["id"] }),
+    )
+    .await;
+    assert_eq!(history[0]["source"], "edi", "{history}");
+
+    // What the amendment policy refuses reaches a person, with the reason.
     let (status, body) = t
-        .command(
+        .post(
             &t.admin,
-            "edi.apply_change",
-            json!({ "message_id": message["id"] }),
+            "/api/entities/policy_rule",
+            json!({ "company_id": f.c.id, "point": "sales_order.amend", "effect": "refuse",
+                    "condition": "facts.source == 'edi'",
+                    "message": "partner changes are taken by phone now" }),
         )
         .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let got = received(
+        &t,
+        &partner_860(952, 3, "POC*2*QI*140**CA*31.2**UK*10400001000202~"),
+    )
+    .await;
+    let message = &got["messages"][0];
+    let refused = run(
+        &t,
+        "edi.apply_change",
+        json!({ "message_id": message["id"] }),
+    )
+    .await;
+    assert_eq!(refused["applied"], false, "{refused}");
+    assert!(
+        refused["reason"].as_str().unwrap().contains("taken by phone"),
+        "{refused}"
+    );
+    let p = run(
+        &t,
+        "edi.change_proposal",
+        json!({ "message_id": message["id"] }),
+    )
+    .await;
+    assert_eq!(p["would_apply"], false, "{p}");
+    assert_eq!(findings(&p, "amend_refused").len(), 1, "{p}");
+    assert_eq!(p["state"], "proposed");
     let (_, still) = t
         .get(
             &t.admin,
             &format!("/api/documents/sales_order/{}", id(&order)),
         )
         .await;
-    assert_eq!(dec(&still["body"]["lines"][1]["qty"]), 660.0);
+    assert_eq!(dec(&still["body"]["lines"][1]["qty"]), 780.0);
     t.stop().await;
 }
 

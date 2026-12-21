@@ -74,6 +74,26 @@ item.weight numeric
 item.shelf_life_days integer
 item.active boolean
 item.custom jsonb
+load.company_id uuid
+load.company_code text
+load.document_id uuid
+load.document_number text
+load.status text
+load.doc_date date
+load.planned_date date
+load.carrier_account_id uuid
+load.carrier_code text
+load.vehicle_type_code text
+load.rate numeric
+load.currency text
+load.dispatched_at timestamp with time zone
+load.completed_at timestamp with time zone
+load.stops bigint
+load.shipments bigint
+load.tenders bigint
+load.first_tendered_at timestamp with time zone
+load.accepted_at timestamp with time zone
+load.custom jsonb
 open_item.company_id uuid
 open_item.company_code text
 open_item.open_item_id uuid
@@ -268,6 +288,33 @@ sales_order_line.discount_percent numeric
 sales_order_line.discount_amount numeric
 sales_order_line.custom jsonb
 sales_order_line.line_custom jsonb
+shipment.company_id uuid
+shipment.company_code text
+shipment.document_id uuid
+shipment.document_number text
+shipment.status text
+shipment.doc_date date
+shipment.direction text
+shipment.party_id uuid
+shipment.carrier_account_id uuid
+shipment.carrier_code text
+shipment.service text
+shipment.tracking_number text
+shipment.warehouse_id uuid
+shipment.promised_date date
+shipment.expected_date date
+shipment.shipped_at timestamp with time zone
+shipment.delivered_at timestamp with time zone
+shipment.received_at timestamp with time zone
+shipment.days_late integer
+shipment.packages bigint
+shipment.weight numeric
+shipment.freight_amount numeric
+shipment.freight_currency text
+shipment.freight_to text
+shipment.load_id uuid
+shipment.exceptions bigint
+shipment.custom jsonb
 stock_movement.company_id uuid
 stock_movement.company_code text
 stock_movement.entry_id uuid

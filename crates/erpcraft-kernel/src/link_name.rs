@@ -37,7 +37,7 @@ pub(crate) fn commands() -> Vec<Arc<dyn DynCommand>> {
 }
 
 /// What one link shows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LinkName {
     /// The id the link holds, always.
     pub id: Uuid,
@@ -130,13 +130,14 @@ pub async fn names(
     if let Ok(meta) = registry.entity(resource) {
         module = Some(meta.module.clone());
         let (display, company_field) = (meta.display.clone(), meta.company_field.clone());
-        let readable = crate::entity::readable_ids(ctx, resource, &wanted).await?;
-        for id in readable {
-            let record = match crate::entity::get(ctx, resource, id).await {
-                Ok(record) => record,
-                Err(Error::NotFound(_) | Error::Forbidden(_)) => continue,
-                Err(error) => return Err(error),
-            };
+        // One query for all: the reader's row rules and field rules apply
+        // as in `entity.get`.
+        let records = match crate::entity::get_many(ctx, resource, &wanted).await {
+            Ok(records) => records,
+            Err(Error::NotFound(_) | Error::Forbidden(_)) => vec![],
+            Err(error) => return Err(error),
+        };
+        for (id, record) in records {
             let of = company_field
                 .as_deref()
                 .and_then(|f| record.get(f))
@@ -166,14 +167,13 @@ pub async fn names(
         && crate::record_type::exists(&mut *ctx.conn, resource).await?
     {
         module = crate::record_type::namespace_of(resource).map(str::to_owned);
-        for id in &wanted {
-            match crate::record_type::get(ctx, resource, *id).await {
-                Ok(record) => {
-                    found.insert(*id, (record.display, record.company_id));
-                }
-                Err(Error::NotFound(_) | Error::Forbidden(_)) => {}
-                Err(error) => return Err(error),
-            }
+        let records = match crate::record_type::get_many(ctx, resource, &wanted).await {
+            Ok(records) => records,
+            Err(Error::NotFound(_) | Error::Forbidden(_)) => vec![],
+            Err(error) => return Err(error),
+        };
+        for record in records {
+            found.insert(record.id, (record.display, record.company_id));
         }
     } else {
         // The module that keeps these records is not installed: the links
@@ -196,6 +196,76 @@ pub async fn names(
             None => LinkName::missing(*id),
         })
         .collect())
+}
+
+/// The links a record holds, gathered by the resource they name, so that a
+/// `*.get` names them all with one lookup per resource instead of one per
+/// link. See [`Wanted::resolve`].
+#[derive(Debug, Default)]
+pub(crate) struct Wanted(BTreeMap<String, BTreeSet<Uuid>>);
+
+impl Wanted {
+    fn add(&mut self, target: &str, value: Option<&Value>) {
+        if let Some(id) = value
+            .and_then(Value::as_str)
+            .and_then(|text| Uuid::parse_str(text).ok())
+        {
+            self.0.entry(target.to_owned()).or_default().insert(id);
+        }
+    }
+
+    /// The links among `fields` of `record`: links to an entity by id, to
+    /// a document, and to an entity another field names.
+    pub(crate) fn fields(&mut self, fields: &[crate::registry::FieldMeta], record: &Value) {
+        use crate::registry::FieldType;
+        for field in fields {
+            let value = record.get(&field.name);
+            match &field.ty {
+                FieldType::Link { entity, key, .. } if key == "id" => self.add(entity, value),
+                FieldType::DocumentLink { doc_type, .. } => self.add(doc_type, value),
+                FieldType::EntityLink { entity_field } => {
+                    if let Some(entity) = record.get(entity_field).and_then(Value::as_str) {
+                        self.add(entity, value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The links among the custom fields `defs` of `custom`, the object of
+    /// custom values a record shows.
+    pub(crate) fn custom(&mut self, defs: &[Arc<crate::custom_field::FieldDef>], custom: &Value) {
+        for def in defs {
+            if def.kind == crate::custom_field::Kind::Link
+                && let Some(target) = def.settings.target.as_deref()
+            {
+                self.add(target, custom.get(&def.name));
+            }
+        }
+    }
+
+    /// What each link shows, by id: one lookup per resource named. A link
+    /// the reader may not follow reads "not available", as in `link.names`.
+    pub(crate) async fn resolve(
+        self,
+        ctx: &mut Ctx<'_>,
+        company: Option<Uuid>,
+    ) -> Result<BTreeMap<Uuid, LinkName>> {
+        let mut out = BTreeMap::new();
+        for (resource, ids) in self.0 {
+            let ids: Vec<Uuid> = ids.into_iter().collect();
+            for name in names(ctx, &resource, &ids, company).await? {
+                // Ids are unique across resources; should two fields name
+                // the same id under different resources, the first shown wins.
+                let kept = out.entry(name.id).or_insert_with(|| name.clone());
+                if !kept.available && name.available {
+                    *kept = name;
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]

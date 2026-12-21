@@ -680,6 +680,89 @@ pub async fn get(ctx: &mut Ctx<'_>, entity: &str, id: Uuid) -> Result<Value> {
     Ok(present(actor, meta, &fields, row))
 }
 
+/// Of `ids`, the records of `entity` the actor may read, each as [`get`]
+/// returns it, with one query for all: for naming many links at once.
+pub(crate) async fn get_many(
+    ctx: &mut Ctx<'_>,
+    entity: &str,
+    ids: &[Uuid],
+) -> Result<Vec<(Uuid, Value)>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let (kernel, actor) = (ctx.kernel, ctx.actor);
+    let meta = kernel.registry().entity(entity)?;
+    let columns = meta.rule_columns();
+    let scope = RowScope {
+        alias: "t",
+        columns: &columns,
+        company_column: meta.company_field.as_deref(),
+    };
+    let mut binds = vec![Bind::Texts(ids.iter().map(Uuid::to_string).collect())];
+    let mut sql = format!(
+        "SELECT {} FROM {} AS t WHERE t.id = ANY($1::uuid[])",
+        select_expr(meta),
+        meta.table
+    );
+    if let Some(filter) = actor.row_filter(
+        &format!("{entity}:read"),
+        &scope,
+        meta.read_needs_global,
+        &mut binds,
+    )? {
+        let _ = write!(sql, " AND {filter}");
+    }
+    let mut rows = sqlx::query_scalar_with::<_, Value, _>(&sql, checked(&sql, arguments(&binds)?)?)
+        .persistent(false)
+        .fetch_all(&mut *ctx.conn)
+        .await?;
+    let fields = custom_field::defs(kernel, &mut *ctx.conn)
+        .await?
+        .shown(entity, None);
+    hide_links(ctx, &fields, &mut rows).await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())?;
+            Some((id, present(actor, meta, &fields, row)))
+        })
+        .collect())
+}
+
+/// Where `entity.get` puts what each link of the record shows, by id.
+pub const LINK_NAMES_KEY: &str = "_link_names";
+
+/// One record as `entity.get` returns it: [`get`], with what each of its
+/// links shows (#11) under [`LINK_NAMES_KEY`], named with one lookup per
+/// resource linked. A link the reader may not follow reads "not
+/// available"; a field the reader may not read was left out already.
+pub async fn get_named(ctx: &mut Ctx<'_>, entity: &str, id: Uuid) -> Result<Value> {
+    let mut record = get(ctx, entity, id).await?;
+    let meta = ctx.kernel.registry().entity(entity)?;
+    let mut wanted = crate::link_name::Wanted::default();
+    wanted.fields(&meta.fields, &record);
+    if let Some(custom) = record.get(CUSTOM) {
+        let defs = custom_field::defs(ctx.kernel, &mut *ctx.conn)
+            .await?
+            .shown(entity, None);
+        wanted.custom(&defs, custom);
+    }
+    let company = meta
+        .company_field
+        .as_deref()
+        .and_then(|field| record.get(field))
+        .and_then(Value::as_str)
+        .and_then(|text| Uuid::parse_str(text).ok());
+    let names = wanted.resolve(ctx, company).await?;
+    if let Value::Object(map) = &mut record {
+        map.insert(LINK_NAMES_KEY.into(), serde_json::json!(names));
+    }
+    Ok(record)
+}
+
 /// Of `ids`, the records of `entity` the actor may read, by the same rules
 /// as reading them: for showing what a document copied from records it
 /// links to. An actor without the right to read the entity reads none.
@@ -1101,6 +1184,8 @@ pub async fn update(
         .fetch_one(&mut *ctx.conn)
         .await
         .map_err(|error| schema::describe(meta, &table, error))?;
+    // Field by field, for the command's event: see `crate::changes`.
+    ctx.note_change(entity, id, &current, &changed);
 
     // The record must still be one the actor may update, or a user could
     // hand a record to a place they have no business with.

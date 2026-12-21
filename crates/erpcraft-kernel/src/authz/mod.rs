@@ -20,6 +20,7 @@ pub use access::{Access, EntityAccess, FieldReach};
 pub use actor::{
     Actor, Effect, FieldAccess, Grant, PermissionRule, Reach, RowScope, Target, TokenRef,
 };
+pub use actor::permission_matches;
 pub use client::{
     ClientPolicy, Gate, Permit, Principal, PrincipalKind, Refusal, TRUSTED_PROXIES,
     check_command_pattern, command_matches, parse_trusted_proxies,

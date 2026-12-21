@@ -152,6 +152,34 @@ pub fn envelope_schema() -> Value {
                     "root_event_id": { "type": "string", "format": "uuid" },
                 },
             },
+            "changes": {
+                "type": "object",
+                "description": "What the command changed in its record, field by field: each field changed (a custom field as `custom.<name>`) with its value before and after, as `{ field: { before, after } }`. Set when the command changed a record and noted it (entity, record and document updates and transitions do). A field that a field-level read rule of any role can withhold is left out; a wire whose user may read it sees it. Left out for a command that handles secrets.",
+                "additionalProperties": {
+                    "type": "object",
+                    "properties": { "before": {}, "after": {} },
+                },
+            },
+            "changes_of": {
+                "type": "object",
+                "description": "The record `changes` is about.",
+                "properties": {
+                    "resource": { "type": "string" },
+                    "id": { "type": "string", "format": "uuid" },
+                },
+            },
+            "more_changes": {
+                "type": "array",
+                "description": "The changes of any other record the command changed, each as `{ resource, id, changes }`.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "resource": { "type": "string" },
+                        "id": { "type": "string", "format": "uuid" },
+                        "changes": { "type": "object" },
+                    },
+                },
+            },
         },
     })
 }

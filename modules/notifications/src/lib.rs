@@ -9,7 +9,8 @@
 //! - [`dispatch`]: the channels, the holding back (quiet hours, the daily
 //!   summary, the hourly cap) and the delivery log;
 //! - [`channels`]: the adapters (in the app, email, webhook, Teams, Slack,
-//!   SMS);
+//!   SMS, push);
+//! - [`push`]: a person's devices for push;
 //! - [`prefs`]: a person's choices and a company's defaults.
 //!
 //! Buttons (approve, claim) are not links that act: a link only opens the
@@ -22,6 +23,7 @@
 pub mod channels;
 pub mod dispatch;
 pub mod prefs;
+pub mod push;
 pub mod route;
 
 use std::collections::BTreeMap;
@@ -39,7 +41,7 @@ use erpcraft_kernel::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::channels::{Channels, Http, HttpSms, SmsProvider};
+use crate::channels::{Channels, Http, HttpSms, PushGateway, SmsProvider};
 use crate::dispatch::{Notifier, Release, Sender};
 use crate::prefs::{ChannelName, ChannelPref, Preferences, Priority, QuietHours, Source};
 use crate::route::{Candidate, Kind, Probe, Render};
@@ -91,6 +93,16 @@ fn migrations() -> Vec<Migration> {
             name: "sealed_address",
             sql: include_str!("../migrations/0003_sealed_address.sql"),
         },
+        Migration {
+            version: 4,
+            name: "push",
+            sql: include_str!("../migrations/0004_push.sql"),
+        },
+        Migration {
+            version: 5,
+            name: "push_digest_key",
+            sql: include_str!("../migrations/0005_push_digest_key.sql"),
+        },
     ]
 }
 
@@ -120,7 +132,7 @@ impl NotificationsModule {
             .ok()
             .map(|u| u.trim().trim_end_matches('/').to_owned())
             .filter(|u| !u.is_empty());
-        Self::with(allow_private, sms, public_url)
+        Self::with_push(allow_private, sms, PushGateway::from_env(), public_url)
     }
 
     /// Say directly how the channels are set up: with an SMS provider of
@@ -130,10 +142,21 @@ impl NotificationsModule {
         sms: Option<Arc<dyn SmsProvider>>,
         public_url: Option<String>,
     ) -> Self {
+        Self::with_push(allow_private, sms, None, public_url)
+    }
+
+    /// [`NotificationsModule::with`], with a push gateway
+    /// ([`channels::PUSH_URL`]).
+    pub fn with_push(
+        allow_private: bool,
+        sms: Option<Arc<dyn SmsProvider>>,
+        push: Option<PushGateway>,
+        public_url: Option<String>,
+    ) -> Self {
         let http = Arc::new(Http::new(allow_private, egress::env_list()));
         NotificationsModule {
             sender: Arc::new(Sender {
-                channels: Channels::new(http, sms),
+                channels: Channels::new(http, sms, push.map(Arc::new)),
                 public_url,
             }),
         }
@@ -218,6 +241,9 @@ impl Module for NotificationsModule {
                 sender: self.sender.clone(),
             }),
             command(Bindings),
+            command(push::Register),
+            command(push::Devices),
+            command(push::Remove),
         ]
     }
 
@@ -661,7 +687,7 @@ struct DeliveryView {
     /// The notification's title; for a summary, how many it carried.
     title: Option<String>,
     user_id: Uuid,
-    /// `in_app`, `email`, `sms`, `webhook`, `teams` or `slack`.
+    /// `in_app`, `email`, `sms`, `webhook`, `teams`, `slack` or `push`.
     channel: String,
     /// `sent`, `held`, `summarized`, `failed` or `skipped`.
     status: String,
@@ -991,7 +1017,7 @@ struct SetPreferenceInput {
     /// the caller's own. Takes notification:manage for the company.
     company_id: Option<Uuid>,
     /// The channels to use (`in_app`, `email`, `sms`, `webhook`, `teams`,
-    /// `slack`), each with the lowest priority it carries and whether it
+    /// `slack`, `push`), each with the lowest priority it carries and whether it
     /// collects a daily summary. A channel left out is not used; the inbox
     /// in the app always is.
     channels: BTreeMap<ChannelName, ChannelPref>,
@@ -1526,6 +1552,12 @@ impl Command for SetBinding {
             return Err(Error::field(
                 "channel",
                 "needs no address: in-app is the inbox, email uses the account's address",
+            ));
+        }
+        if channel == ChannelName::Push {
+            return Err(Error::field(
+                "channel",
+                "push goes to registered devices: use push_device.register",
             ));
         }
         let Some(address) = input.address else {

@@ -59,16 +59,20 @@ pub enum ChannelName {
     Teams,
     /// A chat webhook URL that takes `{"text"}`.
     Slack,
+    /// The person's registered devices, through the installation's push
+    /// gateway.
+    Push,
 }
 
 impl ChannelName {
-    pub const ALL: [ChannelName; 6] = [
+    pub const ALL: [ChannelName; 7] = [
         ChannelName::InApp,
         ChannelName::Email,
         ChannelName::Sms,
         ChannelName::Webhook,
         ChannelName::Teams,
         ChannelName::Slack,
+        ChannelName::Push,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -79,6 +83,7 @@ impl ChannelName {
             ChannelName::Webhook => "webhook",
             ChannelName::Teams => "teams",
             ChannelName::Slack => "slack",
+            ChannelName::Push => "push",
         }
     }
 

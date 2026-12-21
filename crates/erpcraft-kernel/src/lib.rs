@@ -61,6 +61,11 @@ pub mod form;
 pub mod home;
 pub mod block;
 pub mod link_name;
+pub mod code;
+pub mod gs1;
+pub mod scan;
+pub mod changes;
+pub mod trail;
 
 use std::sync::Arc;
 

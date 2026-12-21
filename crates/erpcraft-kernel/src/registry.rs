@@ -175,6 +175,19 @@ pub trait Module: Send + Sync + 'static {
     fn screens(&self) -> Vec<crate::screen::ScreenSpec> {
         vec![]
     }
+
+    /// What a person may do with a scanned record, offered by
+    /// `scan.resolve`. See [`crate::scan::ScanAction`].
+    fn scan_actions(&self) -> Vec<crate::scan::ScanAction> {
+        vec![]
+    }
+
+    /// Fields of the module's entities whose values are themselves codes,
+    /// found by `scan.resolve` without a code row. See
+    /// [`crate::scan::ScanKey`].
+    fn scan_keys(&self) -> Vec<crate::scan::ScanKey> {
+        vec![]
+    }
 }
 
 /// See [`Module::owned_resources`]: a table of the module's own, and the
@@ -1218,6 +1231,10 @@ pub struct Registry {
     report_views: BTreeMap<String, crate::report_view::ReportView>,
     /// The modules' touch screens, with the module of each.
     screens: Vec<(&'static str, crate::screen::ScreenSpec)>,
+    /// What may be done with scanned records, with the module of each.
+    scan_actions: Vec<(&'static str, crate::scan::ScanAction)>,
+    /// Entity fields that are codes, with the module of each.
+    scan_keys: Vec<(&'static str, crate::scan::ScanKey)>,
 }
 
 pub(crate) fn is_ident(s: &str) -> bool {
@@ -1256,6 +1273,8 @@ impl Registry {
             owned_resources: BTreeMap::new(),
             report_views: BTreeMap::new(),
             screens: vec![],
+            scan_actions: vec![],
+            scan_keys: vec![],
         };
         let mut seen = BTreeSet::new();
 
@@ -1459,6 +1478,39 @@ impl Registry {
                     )));
                 }
                 reg.screens.push((name, screen));
+            }
+            for action in module.scan_actions() {
+                action
+                    .check()
+                    .map_err(|why| bad(format!("module '{name}': {why}")))?;
+                if reg.scan_actions.iter().any(|(_, a)| {
+                    a.resource == action.resource
+                        && a.command == action.command
+                        && a.line_field.is_some() == action.line_field.is_some()
+                }) {
+                    return Err(bad(format!(
+                        "the scan action '{}' on '{}' is declared twice",
+                        action.command, action.resource
+                    )));
+                }
+                reg.scan_actions.push((name, action));
+            }
+            for key in module.scan_keys() {
+                key.check()
+                    .map_err(|why| bad(format!("module '{name}': {why}")))?;
+                if reg
+                    .scan_keys
+                    .iter()
+                    .any(|(_, k)| {
+                        k.entity == key.entity && k.field == key.field && k.gs1_ai == key.gs1_ai
+                    })
+                {
+                    return Err(bad(format!(
+                        "the scan key '{}.{}' is declared twice",
+                        key.entity, key.field
+                    )));
+                }
+                reg.scan_keys.push((name, key));
             }
             for owned in module.owned_resources() {
                 for ident in [owned.name, owned.table, owned.company_column] {
@@ -2012,6 +2064,18 @@ impl Registry {
     /// The modules' touch screens, with the module of each.
     pub fn screens(&self) -> impl Iterator<Item = (&'static str, &crate::screen::ScreenSpec)> {
         self.screens.iter().map(|(m, s)| (*m, s))
+    }
+
+    /// What may be done with scanned records, with the module of each.
+    /// See [`crate::scan::ScanAction`].
+    pub fn scan_actions(&self) -> impl Iterator<Item = (&'static str, &crate::scan::ScanAction)> {
+        self.scan_actions.iter().map(|(m, a)| (*m, a))
+    }
+
+    /// Entity fields that are codes, with the module of each. See
+    /// [`crate::scan::ScanKey`].
+    pub fn scan_keys(&self) -> impl Iterator<Item = (&'static str, &crate::scan::ScanKey)> {
+        self.scan_keys.iter().map(|(m, k)| (*m, k))
     }
 
     /// The modules' HTTP routes, with the module of each.

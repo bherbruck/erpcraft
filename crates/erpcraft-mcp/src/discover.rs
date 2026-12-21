@@ -413,6 +413,13 @@ fn custom_fields(request: &Request<'_>, resource: &str, collection: Option<&str>
                         format!("link to {target} (id)")
                     }
                 }
+                custom_field::Kind::File if f.settings.accept.is_empty() => {
+                    "id of an attachment (attachment.add)".into()
+                }
+                custom_field::Kind::File => format!(
+                    "id of an attachment (attachment.add) of type {}",
+                    f.settings.accept.join(" or ")
+                ),
                 _ => "text".into(),
             };
             let mut field = json!({ "name": f.name, "type": ty, "label": f.label });

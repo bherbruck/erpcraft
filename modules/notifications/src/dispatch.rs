@@ -686,7 +686,7 @@ async fn tell_suspended(kernel: &Kernel, user: Uuid, channel: ChannelName) -> Re
         ChannelName::Webhook => "webhook address",
         ChannelName::Teams => "Teams address",
         ChannelName::Slack => "Slack address",
-        ChannelName::InApp | ChannelName::Email => "address",
+        ChannelName::InApp | ChannelName::Email | ChannelName::Push => "address",
     };
     let mut tx = kernel.pool().begin().await?;
     let id = new_id();

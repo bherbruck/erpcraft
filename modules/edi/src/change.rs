@@ -1,8 +1,12 @@
 //! A partner's change to an order: an 860, an ORDCHG, or an 850 (or
 //! ORDERS) that cancels or replaces an order sent before. It is proposed
-//! against the sales order the first order became, line by line, and
-//! applied only to a draft: once the order is approved, every change is a
-//! finding for a person, who decides what follows (and answers it).
+//! against the sales order the first order became, line by line. A draft
+//! is changed through its own update; an approved order that is still
+//! open is amended through `sales_order.amend`, whose checks and policy
+//! (`sales_order.amend`, with the source `edi`) decide. What that refuses
+//! is kept on the message as a blocking finding with the reason, for a
+//! person, who decides what follows (and answers it). A closed or
+//! cancelled order, and a cancellation, always go to a person.
 
 use erpcraft_kernel::document::{self, DocumentChange};
 use erpcraft_kernel::{
@@ -65,6 +69,10 @@ pub struct ChangeProposal {
     pub findings: Vec<Finding>,
     /// Whether edi.apply_change would apply it as it stands.
     pub would_apply: bool,
+    /// How it would be applied: `update` for a draft order, `amend` for an
+    /// approved one (through sales_order.amend, whose policy may still
+    /// refuse it). Absent when no order was found.
+    pub applies_by: Option<String>,
 }
 
 /// The messages a change can come as.
@@ -248,6 +256,7 @@ pub async fn propose(ctx: &mut Ctx<'_>, message_id: Uuid, lock: bool) -> Result<
         changes: vec![],
         findings: vec![],
         would_apply: false,
+        applies_by: None,
     };
 
     // The order the partner's first order became.
@@ -280,18 +289,20 @@ pub async fn propose(ctx: &mut Ctx<'_>, message_id: Uuid, lock: bool) -> Result<
         status: view.header.status.clone(),
         version: view.header.version,
     });
-    if view.header.status != "draft" {
-        findings.push(Finding::blocking(
+    match view.header.status.as_str() {
+        "draft" => out.applies_by = Some("update".into()),
+        // Approved and still open: amended, under its policy.
+        "open" => out.applies_by = Some("amend".into()),
+        status => findings.push(Finding::blocking(
             "order_not_draft",
             None,
             format!(
-                "Sales order {} is {}: a change to it is never applied by itself. A person \
-                 decides what follows: change or cancel the order by hand, and answer the \
-                 partner.",
+                "Sales order {} is {status}: a change to it is never applied by itself. A \
+                 person decides what follows: change or cancel the order by hand, and answer \
+                 the partner.",
                 view.header.number.clone().unwrap_or_default(),
-                view.header.status
             ),
-        ));
+        )),
     }
     if cancels_order {
         findings.push(Finding::blocking(
@@ -632,6 +643,9 @@ pub async fn apply(ctx: &mut Ctx<'_>, message_id: Uuid, accept_notes: bool) -> R
     )
     .await?;
 
+    if order.status == "open" {
+        return amend(ctx, &proposal, &order, &partner, message_id).await;
+    }
     let view = document::get(ctx, "sales_order", order.id).await?;
     let mut body = view.body.clone();
     let warehouse = partner.warehouse_id;
@@ -690,7 +704,25 @@ pub async fn apply(ctx: &mut Ctx<'_>, message_id: Uuid, accept_notes: bool) -> R
     )
     .await?;
 
-    // What the partner sent, for what is answered later.
+    let new_ids: Vec<Uuid> = document::body::lines(&updated.body, "lines")
+        .iter()
+        .skip(first_new)
+        .filter_map(|l| document::body::uuid(&l["id"]))
+        .collect();
+    record_applied(ctx, &proposal, order.id, &added, &new_ids, message_id).await?;
+    Ok(json!(updated))
+}
+
+/// Keep what the partner sent for what is answered later, and mark the
+/// change applied.
+async fn record_applied(
+    ctx: &mut Ctx<'_>,
+    proposal: &ChangeProposal,
+    order_id: Uuid,
+    added: &[&LineChange],
+    new_ids: &[Uuid],
+    message_id: Uuid,
+) -> Result<()> {
     for c in &proposal.changes {
         match (c.what.as_str(), c.order_line_id) {
             ("delete", Some(line)) => {
@@ -698,7 +730,7 @@ pub async fn apply(ctx: &mut Ctx<'_>, message_id: Uuid, accept_notes: bool) -> R
                     "DELETE FROM edi_document_line
                      WHERE doc_type = 'sales_order' AND document_id = $1 AND line_id = $2",
                 )
-                .bind(order.id)
+                .bind(order_id)
                 .bind(line)
                 .execute(&mut *ctx.conn)
                 .await?;
@@ -710,7 +742,7 @@ pub async fn apply(ctx: &mut Ctx<'_>, message_id: Uuid, accept_notes: bool) -> R
                          partner_price = COALESCE($4, partner_price)
                      WHERE doc_type = 'sales_order' AND document_id = $1 AND line_id = $2",
                 )
-                .bind(order.id)
+                .bind(order_id)
                 .bind(line)
                 .bind(c.partner_qty)
                 .bind(c.partner_price)
@@ -720,11 +752,6 @@ pub async fn apply(ctx: &mut Ctx<'_>, message_id: Uuid, accept_notes: bool) -> R
             _ => {}
         }
     }
-    let new_ids: Vec<Uuid> = document::body::lines(&updated.body, "lines")
-        .iter()
-        .skip(first_new)
-        .filter_map(|l| document::body::uuid(&l["id"]))
-        .collect();
     for (c, line_id) in added.iter().zip(new_ids) {
         let proposed = c.added.as_ref();
         sqlx::query(
@@ -732,7 +759,7 @@ pub async fn apply(ctx: &mut Ctx<'_>, message_id: Uuid, accept_notes: bool) -> R
                  product_ids, partner_uom, partner_qty, partner_price, units_per)
              VALUES ('sales_order', $1, $2, $3, $4, $5, $6, $7, $8)",
         )
-        .bind(order.id)
+        .bind(order_id)
         .bind(line_id)
         .bind(&c.line_id)
         .bind(proposed.map(|p| p.product_ids.clone()).unwrap_or(json!([])))
@@ -748,11 +775,125 @@ pub async fn apply(ctx: &mut Ctx<'_>, message_id: Uuid, accept_notes: bool) -> R
          WHERE id = $1",
     )
     .bind(message_id)
-    .bind(order.id)
+    .bind(order_id)
     .execute(&mut *ctx.conn)
     .await?;
     ctx.touch("edi_message", message_id);
-    Ok(json!(updated))
+    Ok(())
+}
+
+/// The amendment a change makes to an approved order, as
+/// sales_order.amend takes it.
+fn amendment(proposal: &ChangeProposal, order: &OrderRef, warehouse: Option<Uuid>) -> Value {
+    let mut lines = vec![];
+    for c in &proposal.changes {
+        match (c.what.as_str(), c.order_line_id) {
+            ("delete", Some(id)) => lines.push(json!({ "id": id, "remove": true })),
+            ("quantity" | "price", Some(id)) => {
+                let mut line = json!({ "id": id });
+                if let Some(q) = c.qty_after {
+                    line["qty"] = json!(q);
+                }
+                if let Some(p) = c.price_after {
+                    line["unit_price"] = json!(p);
+                }
+                lines.push(line);
+            }
+            ("add", _) => lines.push(json!({
+                "item_id": c.item_id,
+                "warehouse_id": warehouse,
+                "qty": c.qty_after,
+                "unit_price": c.price_after,
+            })),
+            _ => {}
+        }
+    }
+    json!({
+        "id": order.id,
+        "version": order.version,
+        "lines": lines,
+        "source": "edi",
+        "reason": format!("Change to the partner's order {}", proposal.order_number),
+    })
+}
+
+/// Apply a change to an approved order through sales_order.amend. What it
+/// refuses (its policy, or a line already delivered) is kept on the
+/// message as a blocking finding with the reason, for a person; the call
+/// then answers `applied: false` with that reason. An amendment that needs
+/// approval asks for it, as any command does.
+async fn amend(
+    ctx: &mut Ctx<'_>,
+    proposal: &ChangeProposal,
+    order: &OrderRef,
+    partner: &Partner,
+    message_id: Uuid,
+) -> Result<Value> {
+    let entry = ctx
+        .kernel
+        .registry()
+        .command("sales_order.amend")
+        .map_err(|_| Error::state("approved orders are amended by the sales module, which is off"))?;
+    let handler = entry.handler.clone();
+    // Lines added leave from the warehouse of the order's first line, else
+    // the partner's.
+    let first: Option<Uuid> = sqlx::query_scalar(
+        "SELECT warehouse_id FROM sales_order_line
+         WHERE document_id = $1 AND warehouse_id IS NOT NULL ORDER BY line_no LIMIT 1",
+    )
+    .bind(order.id)
+    .fetch_optional(&mut *ctx.conn)
+    .await?;
+    let input = amendment(proposal, order, first.or(partner.warehouse_id));
+    let point = ctx.savepoint().await?;
+    let output = match handler.run_json(ctx, input).await {
+        Ok(output) => {
+            ctx.release(point).await?;
+            output
+        }
+        Err(error @ (Error::Validation(_) | Error::Conflict(_)))
+            if matches!(error, Error::Validation(_))
+                || error.detail().and_then(|d| d.reason) == Some(erpcraft_kernel::Reason::State) =>
+        {
+            ctx.roll_back_to(point).await?;
+            let reason = error.to_string();
+            let row = proposal::message_row(ctx, message_id, false).await?;
+            let mut findings: Vec<Finding> =
+                serde_json::from_value(row.findings.clone()).unwrap_or_default();
+            findings.retain(|f| f.code != "amend_refused");
+            findings.push(Finding::blocking(
+                "amend_refused",
+                None,
+                format!(
+                    "Sales order {} was not amended: {reason}. A person decides what follows: \
+                     change the order by hand, or dismiss the change, and answer the partner.",
+                    order.number.clone().unwrap_or_default()
+                ),
+            ));
+            sqlx::query("UPDATE edi_message SET findings = $2 WHERE id = $1")
+                .bind(message_id)
+                .bind(serde_json::to_value(&findings).map_err(Error::internal)?)
+                .execute(&mut *ctx.conn)
+                .await?;
+            ctx.touch("edi_message", message_id);
+            return Ok(json!({
+                "applied": false,
+                "message_id": message_id,
+                "order_id": order.id,
+                "reason": reason,
+            }));
+        }
+        Err(error) => return Err(error),
+    };
+    let added: Vec<&LineChange> = proposal.changes.iter().filter(|c| c.what == "add").collect();
+    let new_ids: Vec<Uuid> = output["added_line_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(document::body::uuid)
+        .collect();
+    record_applied(ctx, proposal, order.id, &added, &new_ids, message_id).await?;
+    Ok(output["order"].clone())
 }
 
 // ---------------------------------------------------------------- commands
@@ -778,9 +919,10 @@ impl Command for ProposeChange {
             "edi.change_proposal",
             "What a partner's change to an order would do, without doing it: the sales order \
              its first order became, and per line what is added, deleted, or changed in \
-             quantity or price, in the item's own unit. A change to an order that is no longer \
-             a draft is a blocking finding: a person decides what follows. A cancellation is \
-             one too.",
+             quantity or price, in the item's own unit, and how it would be applied \
+             (applies_by: update for a draft, amend for an approved open order). A change to a \
+             closed or cancelled order is a blocking finding: a person decides what follows. A \
+             cancellation is one too.",
         )
         .permission("edi_message:read")
         .label("Change proposal")
@@ -814,11 +956,13 @@ impl Command for ApplyChange {
     fn spec(&self) -> CommandSpec {
         CommandSpec::action(
             "edi.apply_change",
-            "Apply a partner's change to the draft sales order it changes, through the order's \
-             own update, as edi.change_proposal shows it: refused while a blocking finding \
-             stands (an order that is no longer a draft among them), and while notes stand \
-             unless accept_notes. The policy edi_order.change is asked first. Returns the \
-             order.",
+            "Apply a partner's change to the sales order it changes, as edi.change_proposal \
+             shows it: a draft through the order's own update, an approved open order through \
+             sales_order.amend (source edi). Refused while a blocking finding stands (a closed \
+             or cancelled order among them), and while notes stand unless accept_notes. The \
+             policy edi_order.change is asked first. Returns the order; when the amendment is \
+             refused (its policy, or lines already delivered), returns applied: false with the \
+             reason, which stays on the message as a blocking finding for a person.",
         )
         .permission(crate::inbound::PERMISSION)
         .label("Apply change")

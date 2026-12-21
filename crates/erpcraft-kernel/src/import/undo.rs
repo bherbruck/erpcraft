@@ -456,13 +456,42 @@ fn same_value(a: &Value, b: &Value) -> bool {
 
 // ------------------------------------------------------------ references
 
-/// A single-column foreign key: the table and column that refer, and what
-/// deleting the row referred to does to them (`a` and `r` refuse).
+/// A foreign key: the table and columns that refer, the columns of the
+/// table referred to, and what deleting the row referred to does to them
+/// (`a` and `r` refuse). A key may have several columns, such as
+/// `(company_id, item_id)` referring to `(company_id, id)`.
 #[derive(Debug, Clone, sqlx::FromRow)]
 struct ForeignKey {
     child: String,
+    /// The referring columns, joined for a message: `company_id, item_id`.
     column: String,
+    columns: Vec<String>,
+    parent_columns: Vec<String>,
     on_delete: String,
+}
+
+impl ForeignKey {
+    /// A condition over the referring table, as `c`, that holds for the
+    /// rows referring to a row of `parent` whose id is one of `$1`.
+    fn matching(&self, parent: &str) -> String {
+        if let ([column], [key]) = (self.columns.as_slice(), self.parent_columns.as_slice())
+            && key == "id"
+        {
+            return format!("c.{column} = ANY($1)");
+        }
+        let list = |alias: &str, columns: &[String]| {
+            columns
+                .iter()
+                .map(|c| format!("{alias}.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "({}) IN (SELECT {} FROM {parent} p WHERE p.id = ANY($1))",
+            list("c", &self.columns),
+            list("p", &self.parent_columns)
+        )
+    }
 }
 
 /// The database's foreign keys and columns, read once.
@@ -481,15 +510,24 @@ impl Catalog {
             return Ok(found.clone());
         }
         let found: Vec<ForeignKey> = sqlx::query_as(
-            "SELECT cl.relname::text AS child, a.attname::text AS column,
-                    c.confdeltype::text AS on_delete
-             FROM pg_constraint c
-             JOIN pg_class cl ON cl.oid = c.conrelid
-             JOIN pg_namespace n ON n.oid = cl.relnamespace
-             JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = c.conkey[1]
-             WHERE c.contype = 'f' AND cardinality(c.conkey) = 1
-               AND n.nspname = current_schema()
-               AND c.confrelid = to_regclass($1)
+            "SELECT child, array_to_string(columns, ', ') AS column, columns, parent_columns,
+                    on_delete
+             FROM (
+                SELECT cl.relname::text AS child,
+                       ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(n, i)
+                             JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n
+                             ORDER BY k.i) AS columns,
+                       ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(n, i)
+                             JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.n
+                             ORDER BY k.i) AS parent_columns,
+                       c.confdeltype::text AS on_delete
+                FROM pg_constraint c
+                JOIN pg_class cl ON cl.oid = c.conrelid
+                JOIN pg_namespace n ON n.oid = cl.relnamespace
+                WHERE c.contype = 'f'
+                  AND n.nspname = current_schema()
+                  AND c.confrelid = to_regclass($1)
+             ) f
              ORDER BY 1, 2",
         )
         .bind(table)
@@ -520,7 +558,7 @@ impl Catalog {
         }
         let mut tables = vec![];
         for fk in self.refs(conn, "posting").await? {
-            if fk.column == "posting_id"
+            if fk.columns == ["posting_id"]
                 && fk.child != "posting"
                 && self.has(conn, &fk.child, "id").await?
             {
@@ -556,7 +594,8 @@ impl DocRef {
     }
 }
 
-/// How the rows of `child` whose `column` is one of `keys` are named: the
+/// How the rows of `child` that `matching` (a condition over `c`, with the
+/// keys as `$1`) picks are named: the
 /// documents they belong to, or the records they are. Rows of documents,
 /// records or postings in `own` (what the import made, with their
 /// postings) are left out.
@@ -566,7 +605,7 @@ async fn referrers(
     catalog: &mut Catalog,
     registry: &crate::Registry,
     child: &str,
-    column: &str,
+    matching: &str,
     keys: &[Uuid],
     own: &[Uuid],
     own_postings: &[Uuid],
@@ -581,7 +620,7 @@ async fn referrers(
         let rows: Vec<DocRef> = sqlx::query_as(&format!(
             "SELECT DISTINCT d.id, d.doc_type, d.number, d.status
              FROM {child} c JOIN document d ON d.id = {document}
-             WHERE c.{column} = ANY($1) AND d.id <> ALL($2)
+             WHERE {matching} AND d.id <> ALL($2)
              LIMIT {MAX_REFS}"
         ))
         .bind(keys)
@@ -594,7 +633,7 @@ async fn referrers(
             "SELECT DISTINCT d.id, d.doc_type, d.number, d.status
              FROM {child} c JOIN posting p ON p.id = c.posting_id
              JOIN document d ON d.id = p.document_id
-             WHERE c.{column} = ANY($1) AND p.id <> ALL($2) AND d.id <> ALL($3)
+             WHERE {matching} AND p.id <> ALL($2) AND d.id <> ALL($3)
              LIMIT {MAX_REFS}"
         ))
         .bind(keys)
@@ -605,7 +644,7 @@ async fn referrers(
         out.extend(rows.into_iter().map(|d| (d.describe(), d.value())));
     } else if catalog.has(conn, child, "id").await? {
         let ids: Vec<Uuid> = sqlx::query_scalar(&format!(
-            "SELECT c.id FROM {child} c WHERE c.{column} = ANY($1) AND c.id <> ALL($2)
+            "SELECT c.id FROM {child} c WHERE {matching} AND c.id <> ALL($2)
              LIMIT {MAX_REFS}"
         ))
         .bind(keys)
@@ -624,12 +663,11 @@ async fn referrers(
             )
         }));
     } else {
-        let count: i64 = sqlx::query_scalar(&format!(
-            "SELECT count(*) FROM {child} c WHERE c.{column} = ANY($1)"
-        ))
-        .bind(keys)
-        .fetch_one(&mut *conn)
-        .await?;
+        let count: i64 =
+            sqlx::query_scalar(&format!("SELECT count(*) FROM {child} c WHERE {matching}"))
+                .bind(keys)
+                .fetch_one(&mut *conn)
+                .await?;
         if count > 0 {
             out.push((
                 format!("{count} rows of {child}"),
@@ -673,7 +711,7 @@ async fn references(
             catalog,
             registry,
             &fk.child,
-            &fk.column,
+            &fk.matching(table),
             &[record],
             own,
             &own_postings,
@@ -732,7 +770,7 @@ async fn references(
                 catalog,
                 registry,
                 &fk.child,
-                &fk.column,
+                &fk.matching(&entries),
                 &ids,
                 own,
                 &own_postings,

@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod report_views;
+mod amend;
 mod credit;
 mod policy;
 mod returns;
@@ -205,7 +206,9 @@ impl Module for PurchasingModule {
     }
 
     fn policies(&self) -> Vec<erpcraft_kernel::PolicyPoint> {
-        policy::points()
+        let mut points = policy::points();
+        points.push(amend::point());
+        points
     }
 
     fn commands(&self) -> Vec<Arc<dyn DynCommand>> {
@@ -264,6 +267,7 @@ impl Module for PurchasingModule {
             command(returns::AwaitingCredit),
             command(credit::PostCredit),
             command(credit::ReverseCredit),
+            command(amend::Amend),
         ]
     }
 

@@ -90,6 +90,11 @@ pub struct DocumentView {
     pub postings: Vec<PostingView>,
     /// Only the linked documents the reader may read.
     pub links: Vec<LinkedDocument>,
+    /// What each link of the header, body, lines and summary shows, by the
+    /// id it holds (#11): its display name, or "not available" when the
+    /// reader may not follow it. Only `document.get` fills it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub link_names: BTreeMap<Uuid, crate::link_name::LinkName>,
 }
 
 /// A posting with what it wrote to the ledgers.
@@ -1137,6 +1142,7 @@ pub async fn view(ctx: &mut Ctx<'_>, mut header: Document) -> Result<DocumentVie
             body: Value::Null,
             postings: vec![],
             links: vec![],
+            link_names: BTreeMap::new(),
         });
     }
     let mut body = match ctx.bodies.remove(&(header.id, header.version)) {
@@ -1170,6 +1176,7 @@ pub async fn view(ctx: &mut Ctx<'_>, mut header: Document) -> Result<DocumentVie
         body,
         postings,
         links,
+        link_names: BTreeMap::new(),
     })
 }
 
@@ -1408,6 +1415,27 @@ pub async fn create_with(
     view(ctx, doc).await
 }
 
+/// What a change of a document is noted over (see `crate::changes`): the
+/// header's date, memo, state, number and custom fields, and, when `body`
+/// is given, the body's own fields (not its collections of lines), by
+/// their names. A header field wins over a body field of the same name.
+fn changeable(meta: &DocTypeMeta, doc: &Document, body: Option<&Value>) -> Value {
+    let mut map = serde_json::Map::new();
+    if let Some(body) = body {
+        for field in &meta.fields {
+            if let Some(value) = body.get(&field.name) {
+                map.insert(field.name.clone(), value.clone());
+            }
+        }
+    }
+    map.insert("doc_date".into(), json!(doc.doc_date));
+    map.insert("memo".into(), json!(doc.memo));
+    map.insert("status".into(), json!(doc.status));
+    map.insert("number".into(), json!(doc.number));
+    map.insert("custom".into(), doc.custom.clone());
+    Value::Object(map)
+}
+
 /// Load a document and lock its row until the transaction ends, after
 /// checking `action` against the document's company. Every command that
 /// changes a document starts here, which is what makes two concurrent
@@ -1462,6 +1490,12 @@ pub async fn update_with(
             change.version, doc.version
         )));
     }
+    // As it was, for the change noted at the end: see `crate::changes`.
+    let before_body = match &change.body {
+        Some(_) => Some(entry.handler.load_body(&mut *ctx.conn, &doc).await?),
+        None => None,
+    };
+    let before = changeable(&entry.meta, &doc, before_body.as_ref());
     let doc: Document = sqlx::query_as(
         "UPDATE document SET
             doc_date = COALESCE($2, doc_date),
@@ -1509,6 +1543,18 @@ pub async fn update_with(
     )
     .await?;
     store_custom(ctx, doc.id, header, lines).await?;
+    {
+        let stored: Document = sqlx::query_as("SELECT * FROM document WHERE id = $1")
+            .bind(doc.id)
+            .fetch_one(&mut *ctx.conn)
+            .await?;
+        let after_body = match &before_body {
+            Some(_) => Some(entry.handler.load_body(&mut *ctx.conn, &stored).await?),
+            None => None,
+        };
+        let after = changeable(&entry.meta, &stored, after_body.as_ref());
+        ctx.note_change(&doc.doc_type, doc.id, &before, &after);
+    }
     view(ctx, doc).await
 }
 
@@ -1532,6 +1578,35 @@ pub async fn header(ctx: &mut Ctx<'_>, doc_type: &str, id: Uuid) -> Result<Docum
 pub async fn get(ctx: &mut Ctx<'_>, doc_type: &str, id: Uuid) -> Result<DocumentView> {
     let doc = header(ctx, doc_type, id).await?;
     view(ctx, doc).await
+}
+
+/// One document as `document.get` returns it: [`get`], with what each of
+/// its links shows in `link_names`, named with one lookup per resource.
+pub async fn get_named(ctx: &mut Ctx<'_>, doc_type: &str, id: Uuid) -> Result<DocumentView> {
+    let mut doc = get(ctx, doc_type, id).await?;
+    let entry = ctx.kernel.registry().doc_type(doc_type)?;
+    let defs = crate::custom_field::defs(ctx.kernel, &mut *ctx.conn).await?;
+    let mut wanted = crate::link_name::Wanted::default();
+    wanted.fields(&entry.meta.fields, &doc.body);
+    wanted.fields(&entry.meta.summary, &doc.header.summary);
+    wanted.custom(&defs.shown(doc_type, None), &doc.header.custom);
+    for collection in &entry.meta.collections {
+        let line_defs = defs.shown(doc_type, Some(&collection.name));
+        for row in doc
+            .body
+            .get(&collection.name)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            wanted.fields(&collection.fields, row);
+            if let Some(custom) = row.get("custom") {
+                wanted.custom(&line_defs, custom);
+            }
+        }
+    }
+    doc.link_names = wanted.resolve(ctx, Some(doc.header.company_id)).await?;
+    Ok(doc)
 }
 
 /// What a list of documents is asked for.
@@ -1856,6 +1931,7 @@ pub async fn transition(ctx: &mut Ctx<'_>, doc: &mut Document, to: &str) -> Resu
         .state(to)
         .filter(|_| allowed)
         .ok_or_else(|| Error::state(format!("a {} document cannot become {to}", doc.status)))?;
+    let before = json!({ "status": doc.status, "number": doc.number });
     if state.assigns_number {
         assign_number(ctx, doc).await?;
     }
@@ -1868,6 +1944,8 @@ pub async fn transition(ctx: &mut Ctx<'_>, doc: &mut Document, to: &str) -> Resu
     .bind(state.locked)
     .fetch_one(&mut *ctx.conn)
     .await?;
+    let after = json!({ "status": doc.status, "number": doc.number });
+    ctx.note_change(&doc.doc_type, doc.id, &before, &after);
     refresh_summary(ctx, doc).await
 }
 

@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod report_views;
+mod amend;
 mod blockers;
 mod credit;
 mod policy;
@@ -143,6 +144,11 @@ impl Module for SalesModule {
                 version: 17,
                 name: "report_views",
                 sql: include_str!("../migrations/0017_report_views.sql"),
+            },
+            Migration {
+                version: 18,
+                name: "amendments",
+                sql: include_str!("../migrations/0018_amendments.sql"),
             },
         ]
     }
@@ -278,6 +284,8 @@ impl Module for SalesModule {
             command(Reserve),
             command(credit::PostCredit),
             command(credit::ReverseCredit),
+            command(amend::Amend),
+            command(amend::Amendments),
         ]
     }
 
@@ -348,6 +356,9 @@ struct OrderLine {
     unit_price: Decimal,
     discount_percent: Option<Decimal>,
     discount_amount: Option<Decimal>,
+    /// The day the customer asks for this line's goods; the order's
+    /// requested date when absent.
+    requested_date: Option<NaiveDate>,
     /// A line that is not stock counts as delivered in full: invoicing it
     /// is what completes it.
     qty_delivered: Decimal,
@@ -404,7 +415,7 @@ async fn order_lines(conn: &mut PgConnection, order_id: Uuid) -> Result<Vec<Orde
     let lines = sqlx::query_as(
         "SELECT l.id, l.line_no, l.item_id, l.warehouse_id, l.charge_id, l.account_id,
                 l.description, l.qty, l.uom, l.factor, l.unit_price, l.discount_percent,
-                l.discount_amount,
+                l.discount_amount, l.requested_date,
                 CASE WHEN l.item_id IS NULL THEN l.qty
                      ELSE COALESCE(p.qty_delivered - p.qty_returned, 0) END AS qty_delivered,
                 COALESCE(p.qty_invoiced - p.qty_credited, 0) AS qty_invoiced,
@@ -1092,6 +1103,9 @@ struct OrderLineInput {
     /// The part of the unit price that is freight, per unit. Left out:
     /// what the price list says, when the line takes its price from one.
     freight_unit_price: Option<Decimal>,
+    /// The day the customer asks for this line's goods; the order's
+    /// requested date when omitted.
+    requested_date: Option<NaiveDate>,
 }
 
 /// The item lines of an order as the price check reads them.
@@ -1189,6 +1203,10 @@ impl DocumentHandler for SalesOrder {
                         .quantity()
                         .unit_in("uom")
                         .required(),
+                    FieldMeta::new("requested_date", "Requested date", FieldType::Date).help(
+                        "The day the customer asks for this line's goods; the order's requested \
+                         date when left out. sales_order.amend changes it on an approved order.",
+                    ),
                     FieldMeta::new("uom", "Unit", FieldType::Text).help(
                         "One of the item's sales units (item_uom), or its stock unit when left \
                          out; the quantity and the price are per this unit. A line that is not \
@@ -1472,7 +1490,16 @@ impl DocumentHandler for SalesOrder {
             body.lines.iter().map(|l| l.id),
         )
         .await?;
-        sqlx::query("DELETE FROM sales_order_line WHERE document_id = $1")
+        // Lines kept keep their rows, so that what was delivered and
+        // invoiced of them stays with them when an approved order is
+        // amended (amend.rs); lines left out go. Kept lines are renumbered
+        // out of the way first, so that no two share a number meanwhile.
+        sqlx::query("DELETE FROM sales_order_line WHERE document_id = $1 AND id <> ALL($2)")
+            .bind(doc.id)
+            .bind(&line_ids)
+            .execute(&mut *ctx.conn)
+            .await?;
+        sqlx::query("UPDATE sales_order_line SET line_no = -line_no WHERE document_id = $1")
             .bind(doc.id)
             .execute(&mut *ctx.conn)
             .await?;
@@ -1494,16 +1521,25 @@ impl DocumentHandler for SalesOrder {
             sqlx::query(
                 "INSERT INTO sales_order_line (id, document_id, line_no, item_id, warehouse_id, qty,
                     unit_price, charge_id, account_id, description, discount_percent,
-                    discount_amount, uom, factor)
+                    discount_amount, uom, factor, requested_date)
                  SELECT r.id, $1, r.line_no, r.item_id, r.warehouse_id, r.qty, r.unit_price,
                     r.charge_id, r.account_id, NULLIF(trim(r.description), ''),
-                    r.discount_percent, r.discount_amount, r.uom, r.factor
+                    r.discount_percent, r.discount_amount, r.uom, r.factor, r.requested_date
                  FROM unnest($2::uuid[], $3::int4[], $4::uuid[], $5::uuid[], $6::numeric[],
                              $7::numeric[], $8::uuid[], $9::uuid[], $10::text[], $11::numeric[],
-                             $12::numeric[], $13::text[], $14::numeric[])
+                             $12::numeric[], $13::text[], $14::numeric[], $15::date[])
                     AS r (id, line_no, item_id, warehouse_id, qty, unit_price, charge_id,
                           account_id, description, discount_percent, discount_amount, uom,
-                          factor)",
+                          factor, requested_date)
+                 ON CONFLICT (id) DO UPDATE SET line_no = EXCLUDED.line_no,
+                    item_id = EXCLUDED.item_id, warehouse_id = EXCLUDED.warehouse_id,
+                    qty = EXCLUDED.qty, unit_price = EXCLUDED.unit_price,
+                    charge_id = EXCLUDED.charge_id, account_id = EXCLUDED.account_id,
+                    description = EXCLUDED.description,
+                    discount_percent = EXCLUDED.discount_percent,
+                    discount_amount = EXCLUDED.discount_amount, uom = EXCLUDED.uom,
+                    factor = EXCLUDED.factor, requested_date = EXCLUDED.requested_date
+                 WHERE sales_order_line.document_id = EXCLUDED.document_id",
             )
             .bind(doc.id)
             .bind(&line_ids)
@@ -1519,6 +1555,7 @@ impl DocumentHandler for SalesOrder {
             .bind(body.lines.iter().map(|line| line.discount_amount).collect::<Vec<_>>())
             .bind(units.iter().map(|(uom, _)| uom.clone()).collect::<Vec<_>>())
             .bind(units.iter().map(|(_, factor)| *factor).collect::<Vec<_>>())
+            .bind(body.lines.iter().map(|line| line.requested_date).collect::<Vec<_>>())
             .execute(&mut *ctx.conn)
             .await?;
         }

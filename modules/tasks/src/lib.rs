@@ -94,6 +94,11 @@ impl Module for TasksModule {
                 name: "task_retry_signature_once",
                 sql: include_str!("../migrations/0004_task_retry_signature_once.sql"),
             },
+            Migration {
+                version: 5,
+                name: "task_stop_unknown_assignee",
+                sql: include_str!("../migrations/0005_task_stop_unknown_assignee.sql"),
+            },
         ]
     }
 

@@ -56,6 +56,9 @@ pub fn modules(pool: PgPool) -> KernelBuilder {
         .module(erpcraft_tasks::TasksModule)
         .module(erpcraft_comments::CommentsModule)
         .module(erpcraft_connectors::ConnectorsModule::from_env())
+        .module(erpcraft_warehouse::WarehouseModule)
+        .module(erpcraft_quality::QualityModule)
+        .module(erpcraft_shipping::ShippingModule)
 }
 
 /// The kernel with every in-tree module.

@@ -15,6 +15,13 @@
 //!   request is rendered and checked in the command (so a preview shows it,
 //!   credentials redacted, and sends nothing) and kept as a call; it is
 //!   sent after commit.
+//!   An action marked inline (a GET or HEAD read) is sent in the command
+//!   instead and its answer returned; a preview still sends nothing.
+//! - [`inbound`]: events another system sends to a connection's own URL,
+//!   checked against its secret, kept as they came, and mapped onto one
+//!   command run once per event id.
+//! - [`manifest`]: a connection as data, exported and imported, each
+//!   action with an example answer that a test double gives.
 //! - [`deliver`]: sending what is due, at most the connection's rate, with
 //!   retries and growing waits for methods that are safe to repeat; and the
 //!   connection's health, with the events `connectors.connection_failing`
@@ -24,6 +31,8 @@ pub mod call;
 pub mod connection;
 pub mod deliver;
 pub mod http;
+pub mod inbound;
+pub mod manifest;
 pub mod template;
 
 use std::sync::Arc;
@@ -108,11 +117,28 @@ impl ConnectorsModule {
 }
 
 fn migrations() -> Vec<Migration> {
-    vec![Migration {
-        version: 1,
-        name: "connectors",
-        sql: include_str!("../migrations/0001_connectors.sql"),
-    }]
+    vec![
+        Migration {
+            version: 1,
+            name: "connectors",
+            sql: include_str!("../migrations/0001_connectors.sql"),
+        },
+        Migration {
+            version: 2,
+            name: "inline_double",
+            sql: include_str!("../migrations/0002_inline_double.sql"),
+        },
+        Migration {
+            version: 3,
+            name: "inbound",
+            sql: include_str!("../migrations/0003_inbound.sql"),
+        },
+        Migration {
+            version: 4,
+            name: "refused_kept_small",
+            sql: include_str!("../migrations/0004_refused_kept_small.sql"),
+        },
+    ]
 }
 
 impl Module for ConnectorsModule {
@@ -164,7 +190,18 @@ impl Module for ConnectorsModule {
             command(call::GetCall),
             command(call::ListCalls),
             command(call::Retry),
+            command(inbound::SetInbound),
+            command(inbound::RemoveInbound),
+            command(inbound::ListEvents),
+            command(manifest::Export),
+            command(manifest::Import {
+                state: state.clone(),
+            }),
         ]
+    }
+
+    fn routes(&self) -> Vec<erpcraft_kernel::route::RouteSpec> {
+        vec![inbound::route()]
     }
 
     fn subscribers(&self) -> Vec<Arc<dyn Subscriber>> {
@@ -174,9 +211,12 @@ impl Module for ConnectorsModule {
     }
 
     fn jobs(&self) -> Vec<Arc<dyn Job>> {
-        vec![Arc::new(Deliver {
-            state: self.state.clone(),
-        })]
+        vec![
+            Arc::new(Deliver {
+                state: self.state.clone(),
+            }),
+            Arc::new(Purge),
+        ]
     }
 
     fn events(&self) -> Vec<EventSpec> {
@@ -259,6 +299,24 @@ impl Job for Deliver {
     async fn run(&self, kernel: &Kernel) -> Result<()> {
         self.state.sweep_in_background(kernel);
         Ok(())
+    }
+}
+
+/// Forgets old inbound signatures and events past their keeping.
+struct Purge;
+
+#[async_trait]
+impl Job for Purge {
+    fn name(&self) -> &'static str {
+        "connectors.purge"
+    }
+
+    fn every(&self) -> Duration {
+        Duration::from_secs(3600)
+    }
+
+    async fn run(&self, kernel: &Kernel) -> Result<()> {
+        inbound::purge(kernel).await.map(|_| ())
     }
 }
 

@@ -22,6 +22,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crate::connection::{ActionRow, AuthSpec, Stored, visible};
+use crate::deliver;
 use crate::http;
 use crate::template::{self, scalar_text};
 use crate::{CALL, MANAGE, READ, State};
@@ -193,6 +194,7 @@ pub struct CallRow {
     pub cause: Option<Value>,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    pub inline: bool,
 }
 
 impl CallRow {
@@ -226,6 +228,7 @@ impl CallRow {
             requested_by: self.requested_by,
             created_at: self.created_at,
             finished_at: self.finished_at,
+            inline: self.inline,
         }
     }
 }
@@ -256,12 +259,14 @@ pub struct CallView {
     pub requested_by: Uuid,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
+    /// It was answered in the command that made it.
+    pub inline: bool,
 }
 
 pub const CALL_COLUMNS: &str = "id, company_id, connection_id, action, key, input, method, url, \
     headers, body, timeout_seconds, max_attempts, retryable, idempotency_header, \
     response_mapping, status, attempts, next_attempt_at, claimed_until, sent_at, status_code, \
-    result, error, error_kind, requested_by, cause, created_at, finished_at";
+    result, error, error_kind, requested_by, cause, created_at, finished_at, inline";
 
 // --------------------------------------------------------------- call
 
@@ -297,8 +302,11 @@ impl Command for Call {
              input and checked against the egress policy now, and sent after commit: a \
              preview shows the exact request, credentials as [secret], and sends nothing. The \
              answer comes in connector_call.get and as the event connectors.call_succeeded or \
-             connectors.call_failed. The same key on the same connection returns the first \
-             call. Takes connector:call for the connection's company, and the connection's \
+             connectors.call_failed. An action marked inline (a GET or HEAD read) is sent in \
+             the command instead, within its timeout (at most 15 seconds), and the call \
+             returns with its result; a preview of it still sends nothing, and when the \
+             connection is off or at its rate limit it is queued as any other. The same key on \
+             the same connection returns the first call. Takes connector:call for the connection's company, and the connection's \
              own permission if it names one.",
         )
         .permission(CALL)
@@ -391,6 +399,13 @@ impl Command for Call {
         .fetch_one(&mut *ctx.conn)
         .await?;
         ctx.touch("connector_call", id);
+        // An inline read is answered now, last in the handler, and never in
+        // a trial run (a preview, a blockers check, or a run a policy point
+        // sent for approval, which is rolled back): those send nothing.
+        if action.inline && !ctx.is_trial() {
+            let row = deliver::inline(ctx, &self.state, row, &connection).await?;
+            return Ok(row.view(&auth));
+        }
         Ok(row.view(&auth))
     }
 }

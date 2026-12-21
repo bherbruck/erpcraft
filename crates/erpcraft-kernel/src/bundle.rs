@@ -3,10 +3,13 @@
 //!
 //! A bundle holds definitions only, never data rows and never secrets:
 //! record types (with their fields), custom fields of built-in entities
-//! and document types, saved views, wires, policy rules, schedules and
-//! number series. Everything in it names what it refers to by code or
+//! and document types, saved views, wires, policy rules, schedules,
+//! number series, forms and role home pages. Everything in it names what it refers to by code or
 //! name, never by id: a record type by its name, a role by its name, a
-//! wire and a schedule by their code. The one id a definition may need,
+//! wire and a schedule by their code, a policy rule by its code where it
+//! has one, a saved view by its list and name (whoever made it), a form by
+//! its name, a home page by its role's name and the views its blocks
+//! show by `<resource>/<name>`. The one id a definition may need,
 //! its company's, is written `$company` and becomes the company the
 //! bundle is applied to.
 //!
@@ -45,7 +48,7 @@
 //! is installed for another company. Number series are counters, which
 //! are data: they stay.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -178,6 +181,51 @@ pub struct Bundle {
     /// Number series the bundle's types number records in.
     #[serde(default)]
     pub number_series: Vec<BundleSeries>,
+    /// Forms, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forms: Vec<BundleForm>,
+    /// Home pages of roles, by the role's name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub home_pages: Vec<BundleHome>,
+}
+
+/// A form that runs one command, by its name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BundleForm {
+    /// The form's code, as `form.save` takes it.
+    pub name: String,
+    /// What it is called on screen.
+    pub title: String,
+    /// The one command it runs.
+    pub command: String,
+    /// Its fields, as `form.save` takes them.
+    #[serde(default)]
+    pub fields: Vec<Value>,
+    /// Inputs sent as they are; `$company` stands for the company's id.
+    #[serde(default)]
+    pub fixed: Map<String, Value>,
+    /// What the send button says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_label: Option<String>,
+    /// The roles whose holders see it, by name; empty for everyone who may
+    /// run its command.
+    #[serde(default)]
+    pub shared_with_roles: Vec<String>,
+}
+
+/// The home page of a role, by the role's name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BundleHome {
+    /// The role whose holders see the page.
+    pub role: String,
+    /// What the page is called.
+    pub title: String,
+    /// The blocks, as `home.save` takes them, except that a block showing a
+    /// saved view names it as `"view": "<resource>/<name>"` instead of by
+    /// its id.
+    pub blocks: Vec<Value>,
 }
 
 /// A custom field of a built-in entity or document type.
@@ -240,10 +288,15 @@ pub struct BundleWire {
     pub per_company: bool,
 }
 
-/// A policy rule, by its point, effect and condition.
+/// A policy rule, by its code; one without a code by its point, effect
+/// and condition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BundleRule {
+    /// A stable name for the rule: what it is matched by, so that a new
+    /// version that changes its condition updates it in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     pub point: String,
     /// allow, refuse, approve or value.
     pub effect: String,
@@ -659,6 +712,14 @@ struct ExportInput {
     /// resources in `custom_fields_of`; true when omitted.
     #[serde(default = "yes")]
     saved_views: bool,
+    /// These forms, by name.
+    #[serde(default)]
+    forms: Vec<String>,
+    /// The home pages of these roles, by the role's name. The saved views
+    /// their blocks show are named by `<resource>/<name>`, and come with
+    /// the bundle.
+    #[serde(default)]
+    home_pages: Vec<String>,
     /// The company whose definitions of one company (wires, schedules,
     /// policy rules) are taken; its id is written `$company`.
     #[schemars(extend("x-field-type" = { "kind": "link", "entity": "company", "key": "id" }))]
@@ -729,6 +790,8 @@ async fn export(ctx: &mut Ctx<'_>, input: ExportInput) -> Result<Bundle> {
         policy_rules: vec![],
         schedules: vec![],
         number_series: vec![],
+        forms: vec![],
+        home_pages: vec![],
     };
 
     // Record types.
@@ -969,8 +1032,8 @@ async fn export(ctx: &mut Ctx<'_>, input: ExportInput) -> Result<Bundle> {
         ctx.actor.require_global("policy_rule:read")?;
     }
     let rules: Vec<RuleRow> = sqlx::query_as(
-        "SELECT id, company_id, point, effect, condition, value, message, priority, active,
-             approver_role_id, approver_permission, approvals_needed, approval_days
+        "SELECT id, company_id, code, point, effect, condition, value, message, priority,
+             active, approver_role_id, approver_permission, approvals_needed, approval_days
          FROM policy_rule
          WHERE point = ANY($1) AND (company_id IS NULL OR company_id = $2)
          ORDER BY point, priority, created_at",
@@ -997,6 +1060,7 @@ async fn export(ctx: &mut Ctx<'_>, input: ExportInput) -> Result<Bundle> {
         let value = text_without_ids(&row.value, &format!("{path} value"))?;
         let message = text_without_ids(&row.message, &format!("{path} message"))?;
         bundle.policy_rules.push(BundleRule {
+            code: row.code,
             point: row.point,
             effect: row.effect,
             condition,
@@ -1009,6 +1073,112 @@ async fn export(ctx: &mut Ctx<'_>, input: ExportInput) -> Result<Bundle> {
             approvals_needed: row.approvals_needed,
             approval_days: row.approval_days,
             per_company: row.company_id.is_some(),
+        });
+    }
+
+    // Forms, by name.
+    if !input.forms.is_empty() {
+        ctx.actor.require_global(crate::form::MANAGE)?;
+    }
+    for name in &input.forms {
+        let row: Option<(String, String, Value, Vec<Uuid>)> = sqlx::query_as(
+            "SELECT title, command, definition, shared_with FROM form_def WHERE name = $1",
+        )
+        .bind(name)
+        .fetch_optional(&mut *ctx.conn)
+        .await?;
+        let (title, command, definition, shared) =
+            row.ok_or_else(|| Error::field("forms", format_args!("there is no form '{name}'")))?;
+        let path = format!("form {name}");
+        refuse_secret(find_secret(&definition, &path), input.include_literals)?;
+        let definition: crate::form::Definition =
+            serde_json::from_value(without_ids(&definition, company, &path)?)
+                .map_err(Error::internal)?;
+        let mut roles = vec![];
+        for id in shared {
+            roles.push(role_name(ctx, id).await?);
+        }
+        roles.sort();
+        bundle.forms.push(BundleForm {
+            name: name.clone(),
+            title,
+            command,
+            fields: definition
+                .fields
+                .iter()
+                .map(to_value)
+                .collect::<Result<_>>()?,
+            fixed: definition.fixed,
+            submit_label: definition.submit_label,
+            shared_with_roles: roles,
+        });
+    }
+
+    // Home pages, by role, with the views they show.
+    if !input.home_pages.is_empty() {
+        ctx.actor.require_global(crate::home::MANAGE)?;
+    }
+    for role in &input.home_pages {
+        let row: Option<(String, Value)> = sqlx::query_as(
+            "SELECT h.title, h.blocks FROM home_page h JOIN role r ON r.id = h.role_id
+             WHERE r.name = $1",
+        )
+        .bind(role)
+        .fetch_optional(&mut *ctx.conn)
+        .await?;
+        let (title, stored) = row.ok_or_else(|| {
+            Error::field(
+                "home_pages",
+                format_args!("the role '{role}' has no home page"),
+            )
+        })?;
+        let path = format!("home page {role}");
+        refuse_secret(find_secret(&stored, &path), input.include_literals)?;
+        // The views it shows travel with it.
+        let ids: Vec<Uuid> = stored
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b["view_id"].as_str().and_then(|t| Uuid::parse_str(t).ok()))
+            .collect();
+        let views: Vec<(String, String, String, Value, Vec<Uuid>)> = sqlx::query_as(
+            "SELECT resource, name, view_type, definition, shared_with FROM saved_view
+             WHERE id = ANY($1) ORDER BY resource, name",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *ctx.conn)
+        .await?;
+        for (resource, name, view_type, definition, shared) in views {
+            if bundle
+                .saved_views
+                .iter()
+                .any(|v| v.resource == resource && v.name == name)
+            {
+                continue;
+            }
+            let mut roles = vec![];
+            for id in shared {
+                roles.push(role_name(ctx, id).await?);
+            }
+            roles.sort();
+            let path = format!("saved view {resource}/{name}");
+            bundle.saved_views.push(BundleView {
+                definition: without_ids(&definition, company, &path)?,
+                resource,
+                name,
+                view_type: serde_json::from_value(json!(view_type)).map_err(Error::internal)?,
+                shared_with_roles: roles,
+            });
+        }
+        let blocks = blocks_with_keys(ctx, &stored).await?;
+        let blocks = blocks
+            .iter()
+            .map(|b| without_ids(b, company, &path))
+            .collect::<Result<_>>()?;
+        bundle.home_pages.push(BundleHome {
+            role: role.clone(),
+            title,
+            blocks,
         });
     }
     Ok(bundle)
@@ -1043,6 +1213,7 @@ struct ScheduleRow {
 struct RuleRow {
     id: Uuid,
     company_id: Option<Uuid>,
+    code: Option<String>,
     point: String,
     effect: String,
     condition: Option<String>,
@@ -1134,6 +1305,21 @@ enum Step {
     RecordType(Box<Definition>),
     Command(&'static str, Value),
     Series(Uuid, String),
+    /// A saved view another person made, updated in place.
+    View {
+        id: Uuid,
+        resource: String,
+        view_type: crate::saved_view::ViewType,
+        definition: Box<crate::saved_view::Definition>,
+        shared: Vec<Uuid>,
+    },
+    /// A home page, its blocks' views named by `<resource>/<name>` until
+    /// they are found, once the views the bundle adds are there.
+    Home {
+        role_id: Uuid,
+        title: String,
+        blocks: Vec<Value>,
+    },
 }
 
 /// What is recorded of an item once applied: the bundle's version of it,
@@ -1165,6 +1351,9 @@ struct ItemRow {
     version: String,
     installed: Value,
     installed_hash: String,
+    /// The bundle made the row, rather than taking over one already here;
+    /// `None` for what was recorded before this was kept.
+    created: Option<bool>,
 }
 
 /// The items a bundle recorded, for a company and for the installation.
@@ -1174,7 +1363,7 @@ async fn installed_items(
     company: Option<Uuid>,
 ) -> Result<Vec<ItemRow>> {
     Ok(sqlx::query_as(
-        "SELECT kind, key, company_id, target_id, version, installed, installed_hash
+        "SELECT kind, key, company_id, target_id, version, installed, installed_hash, created
          FROM bundle_item
          WHERE bundle = $1 AND (company_id IS NULL OR company_id = $2)
          ORDER BY kind, key",
@@ -1425,6 +1614,7 @@ fn schedule_value(row: &ScheduleRow) -> Value {
 
 fn rule_value(row: &RuleRow) -> Value {
     json!({
+        "code": row.code,
         "point": row.point, "effect": row.effect, "condition": row.condition,
         "value": row.value, "message": row.message, "priority": row.priority,
         "active": row.active, "approver_role_id": row.approver_role_id,
@@ -1433,7 +1623,8 @@ fn rule_value(row: &RuleRow) -> Value {
     })
 }
 
-const RULE_COLUMNS: &str = "id, company_id, point, effect, condition, value, message, priority,
+const RULE_COLUMNS: &str =
+    "id, company_id, code, point, effect, condition, value, message, priority,
     active, approver_role_id, approver_permission, approvals_needed, approval_days";
 
 /// Work out what applying a bundle to `company` would do, as `run_as` for
@@ -1540,13 +1731,20 @@ async fn plan(
         for role in &wanted.shared_with_roles {
             shared.push(role_id(ctx, role).await?);
         }
-        let row: Option<(Uuid, String, Value, Vec<Uuid>)> = sqlx::query_as(
-            "SELECT id, view_type, definition, shared_with FROM saved_view
-             WHERE owner_id = $1 AND resource = $2 AND name = $3",
+        // The view the bundle installed, whoever installed it; else the
+        // caller's own of that list and name. Never another person's view,
+        // shared or not: the bundle makes its own beside it.
+        let base_view = find_base(&installed, "saved_view", &key, None).and_then(|b| b.target_id);
+        let row: Option<(Uuid, Uuid, String, Value, Vec<Uuid>)> = sqlx::query_as(
+            "SELECT id, owner_id, view_type, definition, shared_with FROM saved_view
+             WHERE resource = $2 AND name = $3 AND (id = $4 OR owner_id = $1)
+             ORDER BY id = $4 DESC, created_at
+             LIMIT 1",
         )
         .bind(ctx.actor.user_id)
         .bind(&wanted.resource)
         .bind(&wanted.name)
+        .bind(base_view.unwrap_or(Uuid::nil()))
         .fetch_optional(&mut *ctx.conn)
         .await?;
         let definition: crate::saved_view::Definition =
@@ -1571,15 +1769,29 @@ async fn plan(
         input["name"] = json!(wanted.name);
         input["view_type"] = to_value(&wanted.view_type)?;
         input["shared_with_roles"] = json!(shared);
-        let (have, target) = match &row {
-            None => (None, None),
-            Some((id, view_type, stored, roles)) => {
-                input["id"] = json!(id);
+        let (have, target, step) = match &row {
+            None => (None, None, Step::Command("view.save", input)),
+            Some((id, owner, view_type, stored, roles)) => {
                 let stored: crate::saved_view::Definition =
                     serde_json::from_value(stored.clone()).unwrap_or_default();
+                let step = if *owner == ctx.actor.user_id {
+                    input["id"] = json!(id);
+                    Step::Command("view.save", input)
+                } else {
+                    // Another person installed it: the bundle's manager
+                    // updates it in place, checked as view.save checks.
+                    Step::View {
+                        id: *id,
+                        resource: wanted.resource.clone(),
+                        view_type: wanted.view_type,
+                        definition: Box::new(definition.clone()),
+                        shared: shared.clone(),
+                    }
+                };
                 (
                     Some(view_value(json!(view_type), &stored, roles)?),
                     Some(*id),
+                    step,
                 )
             }
         };
@@ -1592,7 +1804,7 @@ async fn plan(
             want,
             base,
             choices,
-            Step::Command("view.save", input),
+            step,
             target,
             None,
             before,
@@ -1677,12 +1889,17 @@ async fn plan(
             None => None,
         };
         let condition = clean(&wanted.condition);
-        let key = format!(
-            "{} {} {}",
-            wanted.point,
-            wanted.effect,
-            condition.as_deref().unwrap_or("always")
-        );
+        let code = clean(&wanted.code);
+        // A rule with a code is known by it, whatever its condition.
+        let key = match &code {
+            Some(code) => code.clone(),
+            None => format!(
+                "{} {} {}",
+                wanted.point,
+                wanted.effect,
+                condition.as_deref().unwrap_or("always")
+            ),
+        };
         let base = find_base(&installed, "policy_rule", &key, rule_company);
         // The rule the bundle installed, by its id, however it was changed
         // here since; else one that matches.
@@ -1697,21 +1914,37 @@ async fn plan(
             }
             None => None,
         };
+        if row.is_none()
+            && let Some(code) = &code
+        {
+            row = sqlx::query_as(&format!(
+                "SELECT {RULE_COLUMNS} FROM policy_rule
+                 WHERE code = $1 AND company_id IS NOT DISTINCT FROM $2"
+            ))
+            .bind(code)
+            .bind(rule_company)
+            .fetch_optional(&mut *ctx.conn)
+            .await?;
+        }
         if row.is_none() {
+            // A rule without a code that matches takes the bundle's code.
             row = sqlx::query_as(&format!(
                 "SELECT {RULE_COLUMNS} FROM policy_rule
                  WHERE point = $1 AND effect = $2 AND coalesce(condition, '') = coalesce($3, '')
                    AND company_id IS NOT DISTINCT FROM $4
+                   AND (code IS NULL OR code IS NOT DISTINCT FROM $5)
                  ORDER BY created_at LIMIT 1"
             ))
             .bind(&wanted.point)
             .bind(&wanted.effect)
             .bind(&condition)
             .bind(rule_company)
+            .bind(&code)
             .fetch_optional(&mut *ctx.conn)
             .await?;
         }
         let mut data = json!({
+            "code": code,
             "point": wanted.point,
             "effect": wanted.effect,
             "condition": condition,
@@ -1850,6 +2083,99 @@ async fn plan(
         .fetch_one(&mut *ctx.conn)
         .await?;
         out.push(same(prefix, Step::Series(company, series), exists));
+    }
+
+    for wanted in &bundle.forms {
+        let key = wanted.name.trim().to_owned();
+        let mut shared = vec![];
+        for role in &wanted.shared_with_roles {
+            shared.push(role_id(ctx, role).await?);
+        }
+        shared.sort();
+        shared.dedup();
+        let fixed = with_company(&Value::Object(wanted.fixed.clone()), company)?;
+        let definition: crate::form::Definition = serde_json::from_value(json!({
+            "fields": wanted.fields, "fixed": fixed, "submit_label": clean(&wanted.submit_label),
+        }))
+        .map_err(|error| Error::validation(format!("the form {key}: {error}")))?;
+        let row: Option<(Uuid, String, String, Value, Vec<Uuid>)> = sqlx::query_as(
+            "SELECT id, title, command, definition, shared_with FROM form_def WHERE name = $1",
+        )
+        .bind(&key)
+        .fetch_optional(&mut *ctx.conn)
+        .await?;
+        let (have, target) = match row {
+            None => (None, None),
+            Some((id, title, command, stored, roles)) => {
+                let stored: crate::form::Definition =
+                    serde_json::from_value(stored).unwrap_or_default();
+                (
+                    Some(form_value(&title, &command, &stored, &roles)?),
+                    Some(id),
+                )
+            }
+        };
+        let title = wanted.title.trim();
+        let want = form_value(title, &wanted.command, &definition, &shared)?;
+        let mut input = to_value(&definition)?;
+        input["name"] = json!(key);
+        input["title"] = json!(title);
+        input["command"] = json!(wanted.command);
+        input["shared_with_roles"] = json!(shared);
+        if input["submit_label"].is_null()
+            && let Some(map) = input.as_object_mut()
+        {
+            map.remove("submit_label");
+        }
+        let base = find_base(&installed, "form", &key, None);
+        out.push(decide(
+            "form",
+            key,
+            have,
+            want,
+            base,
+            choices,
+            Step::Command("form.save", input),
+            target,
+            None,
+            before,
+        ));
+    }
+
+    for wanted in &bundle.home_pages {
+        let key = wanted.role.trim().to_owned();
+        let role = role_id(ctx, &key).await?;
+        let blocks = normal_blocks(&wanted.blocks)?;
+        let row: Option<(String, Value)> =
+            sqlx::query_as("SELECT title, blocks FROM home_page WHERE role_id = $1")
+                .bind(role)
+                .fetch_optional(&mut *ctx.conn)
+                .await?;
+        let have = match row {
+            None => None,
+            Some((title, stored)) => {
+                Some(home_value(&title, &blocks_with_keys(ctx, &stored).await?))
+            }
+        };
+        let title = wanted.title.trim().to_owned();
+        let want = home_value(&title, &blocks);
+        let base = find_base(&installed, "home_page", &key, None);
+        out.push(decide(
+            "home_page",
+            key,
+            have,
+            want,
+            base,
+            choices,
+            Step::Home {
+                role_id: role,
+                title,
+                blocks,
+            },
+            Some(role),
+            None,
+            before,
+        ));
     }
 
     // A choice names a conflict of this plan, or it is a mistake.
@@ -2243,6 +2569,45 @@ impl Command for Apply {
                     .await?;
                     targets.push(None);
                 }
+                Step::View {
+                    id,
+                    resource,
+                    view_type,
+                    definition,
+                    shared,
+                } => {
+                    update_view(ctx, *id, resource, *view_type, definition, shared)
+                        .await
+                        .map_err(at)?;
+                    targets.push(Some(*id));
+                }
+                Step::Home {
+                    role_id,
+                    title,
+                    blocks,
+                } => {
+                    // The views this bundle installed: written in this run,
+                    // else as recorded before.
+                    let mut views: HashMap<String, Uuid> = installed
+                        .iter()
+                        .filter(|r| r.kind == "saved_view")
+                        .filter_map(|r| Some((r.key.clone(), r.target_id?)))
+                        .collect();
+                    for (done, id) in planned.iter().zip(&targets) {
+                        if let (true, Some(id)) = (done.item.kind == "saved_view", id) {
+                            views.insert(done.item.key.clone(), *id);
+                        }
+                    }
+                    let blocks = blocks_with_ids(ctx, blocks, &views).await.map_err(at)?;
+                    run(
+                        ctx,
+                        "home.save",
+                        json!({ "role_id": role_id, "title": title, "blocks": blocks }),
+                    )
+                    .await
+                    .map_err(at)?;
+                    targets.push(Some(*role_id));
+                }
             }
         }
         // What the bundle installed, as this version has it: an item
@@ -2262,19 +2627,28 @@ impl Command for Apply {
                     version: String::new(),
                     installed: Value::Null,
                     installed_hash: String::new(),
+                    created: None,
                 };
                 if let Some((now, ..)) = current_of(ctx, &defs, &written).await? {
                     installed = project(&item.item.kind, now, &[&track.installed]);
                 }
             }
+            // Whether this run made the row: a view saved without an id.
+            // The same row as recorded before keeps what was recorded.
+            let created = matches!(&item.step, Step::Command("view.save", input)
+                if input.get("id").is_none());
             sqlx::query(
                 "INSERT INTO bundle_item (bundle, kind, key, company_id, target_id, version,
-                     installed, installed_hash, installed_by)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     installed, installed_hash, installed_by, created)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                  ON CONFLICT (bundle, kind, key, company_id) DO UPDATE SET
                      target_id = EXCLUDED.target_id, version = EXCLUDED.version,
                      installed = EXCLUDED.installed, installed_hash = EXCLUDED.installed_hash,
-                     installed_by = EXCLUDED.installed_by, installed_at = now()",
+                     installed_by = EXCLUDED.installed_by, installed_at = now(),
+                     created = CASE
+                         WHEN bundle_item.target_id IS NOT DISTINCT FROM EXCLUDED.target_id
+                         THEN bundle_item.created OR EXCLUDED.created
+                         ELSE EXCLUDED.created END",
             )
             .bind(&summary.name)
             .bind(&item.item.kind)
@@ -2285,6 +2659,7 @@ impl Command for Apply {
             .bind(&installed)
             .bind(hash(&installed))
             .bind(ctx.actor.user_id)
+            .bind(created)
             .execute(&mut *ctx.conn)
             .await?;
         }
@@ -2327,6 +2702,180 @@ impl Command for Apply {
             applied_id: Some(id),
         })
     }
+}
+
+// ------------------------------------------------------- views, forms, homes
+
+/// Update in place a saved view another person made, as `view.save` would
+/// check it: its list's fields, and the right to share where the sharing
+/// changes.
+async fn update_view(
+    ctx: &mut Ctx<'_>,
+    id: Uuid,
+    resource: &str,
+    view_type: crate::saved_view::ViewType,
+    definition: &crate::saved_view::Definition,
+    shared: &[Uuid],
+) -> Result<()> {
+    let mut definition = definition.clone();
+    crate::saved_view::check(ctx, resource, view_type, &mut definition).await?;
+    let current: Vec<Uuid> =
+        sqlx::query_scalar("SELECT shared_with FROM saved_view WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *ctx.conn)
+            .await?;
+    let sorted = |ids: &[Uuid]| {
+        ids.iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    if sorted(&current) != sorted(shared) {
+        ctx.actor.require_global(crate::saved_view::SHARE)?;
+    }
+    sqlx::query(
+        "UPDATE saved_view SET view_type = $2, definition = $3, shared_with = $4,
+             updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(to_value(&view_type)?.as_str().unwrap_or("table").to_owned())
+    .bind(to_value(&definition)?)
+    .bind(shared)
+    .execute(&mut *ctx.conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM saved_view_default
+         WHERE view_id = $1 AND role_id IS NOT NULL AND NOT (role_id = ANY($2::uuid[]))",
+    )
+    .bind(id)
+    .bind(shared)
+    .execute(&mut *ctx.conn)
+    .await?;
+    ctx.touch("saved_view", id);
+    Ok(())
+}
+
+/// The id of the saved view a bundle names `<resource>/<name>`, by the
+/// rule a bundle adopts a view by: the one the bundle installed (`views`,
+/// by key), else the caller's own. Never another person's view.
+async fn view_id_of(
+    ctx: &mut Ctx<'_>,
+    key: &str,
+    views: &HashMap<String, Uuid>,
+) -> Result<Option<Uuid>> {
+    let Some((resource, name)) = key.split_once('/') else {
+        return Ok(None);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM saved_view
+         WHERE resource = $1 AND name = $2 AND (id = $4 OR owner_id = $3)
+         ORDER BY id = $4 DESC, created_at
+         LIMIT 1",
+    )
+    .bind(resource)
+    .bind(name)
+    .bind(ctx.actor.user_id)
+    .bind(views.get(key).copied().unwrap_or(Uuid::nil()))
+    .fetch_optional(&mut *ctx.conn)
+    .await?)
+}
+
+/// Blocks as a bundle has them, `view` named by key, made what `home.save`
+/// takes: each view found by its key.
+async fn blocks_with_ids(
+    ctx: &mut Ctx<'_>,
+    blocks: &[Value],
+    views: &HashMap<String, Uuid>,
+) -> Result<Vec<Value>> {
+    let mut out = vec![];
+    for (index, block) in blocks.iter().enumerate() {
+        let mut block = block.clone();
+        if let Some(map) = block.as_object_mut()
+            && let Some(key) = map.remove("view")
+        {
+            let key = key.as_str().unwrap_or_default().to_owned();
+            let id = view_id_of(ctx, &key, views).await?.ok_or_else(|| {
+                Error::validation(format!(
+                    "home page block {index} names the view '{key}', which is not here; put it \
+                     in the bundle, or save it as your own first"
+                ))
+            })?;
+            map.insert("view_id".into(), json!(id));
+        }
+        out.push(block);
+    }
+    Ok(out)
+}
+
+/// Blocks as stored, made what a bundle has: a view named by its key.
+async fn blocks_with_keys(ctx: &mut Ctx<'_>, blocks: &Value) -> Result<Vec<Value>> {
+    let mut out = vec![];
+    for block in blocks.as_array().into_iter().flatten() {
+        let mut block = block.clone();
+        if let Some(map) = block.as_object_mut()
+            && let Some(id) = map.remove("view_id")
+        {
+            let found: Option<(String, String)> =
+                sqlx::query_as("SELECT resource, name FROM saved_view WHERE id = $1")
+                    .bind(id.as_str().and_then(|t| Uuid::parse_str(t).ok()))
+                    .fetch_optional(&mut *ctx.conn)
+                    .await?;
+            let key = found.map_or_else(
+                || "(a view no longer here)".to_owned(),
+                |(r, n)| format!("{r}/{n}"),
+            );
+            map.insert("view".into(), json!(key));
+        }
+        out.push(block);
+    }
+    Ok(out)
+}
+
+/// Blocks of a bundle as `home.save` keeps them, for comparing: each read
+/// as a block and written again, so that what it leaves out by default
+/// reads the same as what is stored.
+fn normal_blocks(blocks: &[Value]) -> Result<Vec<Value>> {
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            let mut block = block.clone();
+            let key = block.as_object_mut().and_then(|m| m.remove("view"));
+            if key.is_some()
+                && let Some(map) = block.as_object_mut()
+            {
+                map.insert("view_id".into(), json!(Uuid::nil()));
+            }
+            let parsed: crate::block::Block = serde_json::from_value(block)
+                .map_err(|error| Error::validation(format!("home page block {index}: {error}")))?;
+            let mut block = to_value(&parsed)?;
+            if let (Some(key), Some(map)) = (key, block.as_object_mut()) {
+                map.remove("view_id");
+                map.insert("view".into(), key);
+            }
+            Ok(block)
+        })
+        .collect()
+}
+
+/// A form as a bundle compares it.
+fn form_value(
+    title: &str,
+    command: &str,
+    definition: &crate::form::Definition,
+    roles: &[Uuid],
+) -> Result<Value> {
+    let mut roles = roles.to_vec();
+    roles.sort();
+    Ok(json!({
+        "title": title, "command": command, "definition": to_value(definition)?,
+        "shared_with_roles": roles,
+    }))
+}
+
+/// A home page as a bundle compares it.
+fn home_value(title: &str, blocks: &[Value]) -> Value {
+    json!({ "title": title, "blocks": blocks })
 }
 
 // ------------------------------------------------------------------ remove
@@ -2380,6 +2929,8 @@ enum Undo {
     None,
     Archive(String),
     Command(&'static str, Value),
+    /// A saved view the bundle installed, whoever installed it.
+    DeleteView(Uuid),
 }
 
 struct Removal {
@@ -2431,11 +2982,14 @@ async fn current_of(
                 Some((id, owner, view_type, stored, roles)) => {
                     let stored: crate::saved_view::Definition =
                         serde_json::from_value(stored).unwrap_or_default();
+                    // The bundle's view, whoever installed it: the
+                    // bundle's manager takes it away.
+                    let _ = owner;
                     Some((
                         view_value(json!(view_type), &stored, &roles)?,
-                        Undo::Command("view.delete", json!({ "id": id })),
+                        Undo::DeleteView(id),
                         "delete",
-                        Some(owner),
+                        None,
                     ))
                 }
                 None => None,
@@ -2499,6 +3053,50 @@ async fn current_of(
                 )
             })
         }
+        "form" => {
+            let found: Option<(Uuid, String, String, String, Value, Vec<Uuid>)> = sqlx::query_as(
+                "SELECT id, name, title, command, definition, shared_with FROM form_def
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *ctx.conn)
+            .await?;
+            match found {
+                Some((_, name, title, command, stored, roles)) => {
+                    let stored: crate::form::Definition =
+                        serde_json::from_value(stored).unwrap_or_default();
+                    Some((
+                        form_value(&title, &command, &stored, &roles)?,
+                        Undo::Command("form.delete", json!({ "name": name })),
+                        "delete",
+                        None,
+                    ))
+                }
+                None => None,
+            }
+        }
+        "home_page" => {
+            let found: Option<(Uuid, String, Value)> =
+                sqlx::query_as("SELECT role_id, title, blocks FROM home_page WHERE role_id = $1")
+                    .bind(id)
+                    .fetch_optional(&mut *ctx.conn)
+                    .await?;
+            match found {
+                Some((role, title, stored)) => {
+                    let blocks = blocks_with_keys(ctx, &stored).await?;
+                    Some((
+                        home_value(&title, &blocks),
+                        Undo::Command(
+                            "home.save",
+                            json!({ "role_id": role, "title": title, "blocks": [] }),
+                        ),
+                        "delete",
+                        None,
+                    ))
+                }
+                None => None,
+            }
+        }
         _ => None,
     })
 }
@@ -2540,12 +3138,14 @@ async fn plan_removal(
         .collect();
     // Views before what they show, types last.
     let order = |kind: &str| match kind {
-        "saved_view" => 0,
-        "wire" => 1,
-        "schedule" => 2,
-        "policy_rule" => 3,
-        "custom_field" => 4,
-        _ => 5,
+        "home_page" => 0,
+        "form" => 1,
+        "saved_view" => 2,
+        "wire" => 3,
+        "schedule" => 4,
+        "policy_rule" => 5,
+        "custom_field" => 6,
+        _ => 7,
     };
     let mut rows = rows;
     rows.sort_by(|a, b| {
@@ -2589,6 +3189,17 @@ async fn plan_removal(
                             RemoveAction::Keep,
                             "changed here since it was installed",
                             here,
+                        ),
+                        undo: Undo::None,
+                        forget: true,
+                        company: row.company_id,
+                    }
+                } else if row.kind == "saved_view" && row.created != Some(true) {
+                    Removal {
+                        item: item(
+                            RemoveAction::Keep,
+                            "a view that was here before the bundle: it stays",
+                            vec![],
                         ),
                         undo: Undo::None,
                         forget: true,
@@ -2790,6 +3401,23 @@ impl Command for Remove {
                 }
                 Undo::Command(command, input) => {
                     run(ctx, command, input.clone()).await.map_err(at)?;
+                }
+                Undo::DeleteView(id) => {
+                    // Another person's view, shared with roles, takes the
+                    // right to share views to take away.
+                    let owner: Option<Uuid> =
+                        sqlx::query_scalar("SELECT owner_id FROM saved_view WHERE id = $1")
+                            .bind(id)
+                            .fetch_optional(&mut *ctx.conn)
+                            .await?;
+                    if owner.is_some_and(|o| o != ctx.actor.user_id) {
+                        ctx.actor.require_global(crate::saved_view::SHARE)?;
+                    }
+                    sqlx::query("DELETE FROM saved_view WHERE id = $1")
+                        .bind(id)
+                        .execute(&mut *ctx.conn)
+                        .await?;
+                    ctx.touch("saved_view", *id);
                 }
             }
             if removal.forget {

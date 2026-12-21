@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::people::Told;
 use crate::{MANAGE, Task, holders, note, people, user_reads};
 
 /// The payload of `tasks.escalated`.
@@ -46,8 +47,12 @@ pub struct EscalateOutput {
     /// Events published, one per person told.
     events: usize,
     /// Tasks whose people to tell could not be learnt (crews and shifts
-    /// could not be asked about), tried again after a wait.
+    /// could not be asked about), or whose crew or shift has nobody in it
+    /// now, tried again after a wait.
     deferred: usize,
+    /// Tasks whose crew or shift is not there any more: their reminder or
+    /// escalation stops, with a note on the task, until it is reassigned.
+    stopped: usize,
 }
 
 /// The most tasks one run looks at.
@@ -84,8 +89,10 @@ impl Command for EscalateDue {
              named, the lead is the assignee's, from workforce.lead_of when installed. \
              Publishes tasks.escalated for each person to tell who may read the task's record. \
              Nothing happens to a claimed task. When who to tell cannot be learnt (crews and \
-             shifts cannot be asked about), the step is tried again after 10 minutes, not \
-             taken as done. Run every minute by the schedule \
+             shifts cannot be asked about), or the crew or shift has nobody in it now, the \
+             step is tried again after 10 minutes, not taken as done. When the crew or shift \
+             is not there any more, the step stops with a note on the task until it is \
+             reassigned. Run every minute by the schedule \
              tasks.escalate; takes task:manage for the company.",
         )
         .permission(MANAGE)
@@ -101,16 +108,23 @@ impl Command for EscalateDue {
             escalated: 0,
             events: 0,
             deferred: 0,
+            stopped: 0,
         };
         // Each step is due once its minutes have passed since the task
         // opened (or its snooze ended), and not while it waits to be tried
         // again.
+        // A step stopped for a crew or shift that is gone stays stopped
+        // while the task still goes to it.
         let remind = "(remind_after_minutes IS NOT NULL AND reminded_at IS NULL
              AND (remind_retry_at IS NULL OR remind_retry_at <= now())
+             AND (remind_stopped_for IS NULL OR remind_stopped_for
+                  IS DISTINCT FROM COALESCE(assignee_crew_id, assignee_shift_id))
              AND GREATEST(opened_at, COALESCE(snoozed_until, opened_at))
                  + make_interval(mins => remind_after_minutes) <= now())";
         let escalate = "(escalate_after_minutes IS NOT NULL AND escalated_at IS NULL
              AND (escalate_retry_at IS NULL OR escalate_retry_at <= now())
+             AND (escalate_stopped_for IS NULL OR escalate_stopped_for
+                  IS DISTINCT FROM COALESCE(assignee_crew_id, assignee_shift_id))
              AND GREATEST(opened_at, COALESCE(snoozed_until, opened_at))
                  + make_interval(mins => escalate_after_minutes) <= now())";
         let due: Vec<Due> = sqlx::query_as(&format!(
@@ -133,19 +147,30 @@ impl Command for EscalateDue {
         {
             if remind_due {
                 let people = match (task.assignee_id, task.assignee_role_id) {
-                    (Some(user), _) => Some(vec![user]),
-                    (None, Some(role)) => Some(holders(ctx.conn, role, task.company_id).await?),
-                    // A crew's members, or who is on the shift now.
-                    _ => people::people(ctx, &task).await?,
+                    (Some(user), _) => Told::People(vec![user]),
+                    (None, Some(role)) => {
+                        Told::People(holders(ctx.conn, role, task.company_id).await?)
+                    }
+                    // A crew's members, or who is on the shift now; a crew
+                    // or shift with nobody in it now is waited for, as
+                    // people may join it or come on shift.
+                    _ => match people::people(ctx, &task).await? {
+                        Told::People(people) if people.is_empty() => Told::Unknown,
+                        told => told,
+                    },
                 };
                 match people {
                     // Not reminded: who to remind was not learnt, which is
                     // not nobody to remind.
-                    None => {
-                        retry_later(ctx, task.id, "remind_retry_at").await?;
+                    Told::Unknown => {
+                        retry_later(ctx, task.id, "remind").await?;
                         output.deferred += 1;
                     }
-                    Some(people) => {
+                    Told::Gone(what) => {
+                        stop(ctx, &task, "remind", what).await?;
+                        output.stopped += 1;
+                    }
+                    Told::People(people) => {
                         output.events += tell(ctx, &task, "remind", people).await?;
                         sqlx::query("UPDATE task SET reminded_at = now() WHERE id = $1")
                             .bind(task.id)
@@ -158,8 +183,8 @@ impl Command for EscalateDue {
                 }
             }
             if escalate_due {
-                let mut people: Option<Vec<Uuid>> = Some(task.lead_id.into_iter().collect());
-                if let (Some(role), Some(people)) = (task.lead_role_id, people.as_mut()) {
+                let mut people = Told::People(task.lead_id.into_iter().collect());
+                if let (Some(role), Told::People(people)) = (task.lead_role_id, &mut people) {
                     people.extend(holders(ctx.conn, role, task.company_id).await?);
                 }
                 // No lead named: the assignee's lead, as the module that
@@ -168,11 +193,15 @@ impl Command for EscalateDue {
                     people = people::leads(ctx, &task).await?;
                 }
                 match people {
-                    None => {
-                        retry_later(ctx, task.id, "escalate_retry_at").await?;
+                    Told::Unknown => {
+                        retry_later(ctx, task.id, "escalate").await?;
                         output.deferred += 1;
                     }
-                    Some(people) => {
+                    Told::Gone(what) => {
+                        stop(ctx, &task, "escalate", what).await?;
+                        output.stopped += 1;
+                    }
+                    Told::People(people) => {
                         output.events += tell(ctx, &task, "lead", people).await?;
                         sqlx::query("UPDATE task SET escalated_at = now() WHERE id = $1")
                             .bind(task.id)
@@ -185,23 +214,61 @@ impl Command for EscalateDue {
                 }
             }
         }
-        if output.reminded == 0 && output.escalated == 0 {
+        if output.reminded == 0 && output.escalated == 0 && output.stopped == 0 {
             ctx.no_change();
         }
         Ok(output)
     }
 }
 
-/// Put off a reminder or escalation (`column`) of a task by
-/// [`RETRY_MINUTES`].
-async fn retry_later(ctx: &mut Ctx<'_>, task: Uuid, column: &str) -> Result<()> {
+/// Put off a reminder or escalation (`step`: remind or escalate) of a task
+/// whose people could not be learnt: by half the time it is overdue, at
+/// least [`RETRY_MINUTES`] and at most a day, so a cause that lasts is
+/// asked about less and less often.
+async fn retry_later(ctx: &mut Ctx<'_>, task: Uuid, step: &str) -> Result<()> {
     sqlx::query(&format!(
-        "UPDATE task SET {column} = now() + make_interval(mins => $2) WHERE id = $1"
+        "UPDATE task SET {step}_retry_at = now() + LEAST(interval '1 day', GREATEST(
+             make_interval(mins => $2),
+             (now() - GREATEST(opened_at, COALESCE(snoozed_until, opened_at))
+                  - make_interval(mins => COALESCE({step}_after_minutes, 0))) / 2))
+         WHERE id = $1"
     ))
     .bind(task)
     .bind(RETRY_MINUTES)
     .execute(&mut *ctx.conn)
     .await?;
+    tracing::info!(task_id = %task, step, "who to tell of a task is asked again later");
+    Ok(())
+}
+
+/// Stop a reminder or escalation (`step`) of a task whose crew or shift
+/// (`what`) is not there any more, with a note saying so: asking again
+/// would find nothing until the task goes to someone else, and then it
+/// starts again by itself.
+async fn stop(ctx: &mut Ctx<'_>, task: &Task, step: &str, what: &str) -> Result<()> {
+    let gone = task.assignee_crew_id.or(task.assignee_shift_id);
+    sqlx::query(&format!(
+        "UPDATE task SET {step}_stopped_for = $2, {step}_retry_at = NULL WHERE id = $1"
+    ))
+    .bind(task.id)
+    .bind(gone)
+    .execute(&mut *ctx.conn)
+    .await?;
+    note(
+        ctx,
+        task.id,
+        &format!("{step}_stopped"),
+        json!({
+            "reason": format!(
+                "the task's {what} is not there any more; reassign the task to have it {}",
+                if step == "remind" { "reminded" } else { "escalated" }
+            ),
+            "assignee_crew_id": task.assignee_crew_id,
+            "assignee_shift_id": task.assignee_shift_id,
+        }),
+    )
+    .await?;
+    ctx.touch("task", task.id);
     Ok(())
 }
 

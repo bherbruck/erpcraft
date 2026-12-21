@@ -442,6 +442,9 @@ async fn trial(
             view: crate::command::View::Header,
             approval: slot.clone(),
             origin: ctx.origin.clone(),
+            // A trial: rolled back, so nothing may leave the system.
+            preview: true,
+            changes: Default::default(),
         };
         let first = registry
             .command(&step.name)?
