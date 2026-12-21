@@ -32,6 +32,18 @@ pub struct AuditEntry {
     /// is then the device.
     pub acting_user_id: Option<Uuid>,
     pub acting_user_name: Option<String>,
+    /// The stored token the command came in through, and the name it was
+    /// given when made: the app or device acting with the user's rights,
+    /// or a sign-in. Null where no token was used (a schedule, a wire) and
+    /// for entries written before tokens were recorded.
+    pub token_id: Option<Uuid>,
+    pub token_name: Option<String>,
+    /// The token of the person a device acted for, when it named one.
+    pub acting_token_id: Option<Uuid>,
+    pub acting_token_name: Option<String>,
+    /// When `user_id` is a service principal (an app or a device), its
+    /// code; null for a person.
+    pub service_code: Option<String>,
     pub command: String,
     /// `ok` or `error`.
     pub outcome: String,
@@ -46,7 +58,9 @@ pub struct AuditEntry {
 
 const COLUMNS: &str = "a.id, a.at, a.user_id, u.name AS user_name, a.acting_user_id, \
                        (SELECT p.name FROM app_user p WHERE p.id = a.acting_user_id) \
-                       AS acting_user_name, a.command, a.outcome, a.error_code";
+                       AS acting_user_name, a.command, a.outcome, a.error_code, a.token_id, \
+                       a.token_name, a.acting_token_id, a.acting_token_name, \
+                       CASE WHEN u.kind = 'service' THEN u.code END AS service_code";
 
 fn page(limit: Option<i64>, offset: Option<i64>) -> (i64, i64) {
     (

@@ -191,18 +191,27 @@ pub async fn store(
 
 /// The address a person bound for a channel, and whether it is suspended.
 async fn binding(
+    kernel: &Kernel,
     conn: &mut PgConnection,
     user: Uuid,
     channel: ChannelName,
 ) -> Result<Option<(String, bool)>> {
-    Ok(sqlx::query_as(
-        "SELECT address, suspended_at IS NOT NULL FROM notification_channel_binding
+    let row: Option<(String, bool)> = sqlx::query_as(
+        "SELECT address_sealed, suspended_at IS NOT NULL FROM notification_channel_binding
          WHERE user_id = $1 AND channel = $2",
     )
     .bind(user)
     .bind(channel.as_str())
     .fetch_optional(&mut *conn)
-    .await?)
+    .await?;
+    let Some((sealed, suspended)) = row else {
+        return Ok(None);
+    };
+    let address = kernel
+        .secrets()
+        .open(&crate::address_context(user, channel.as_str()), &sealed)
+        .await?;
+    Ok(Some((address.expose().to_owned(), suspended)))
 }
 
 const NO_ADDRESS: &str = "no address is bound for this channel";
@@ -379,7 +388,7 @@ pub async fn deliver(kernel: &Kernel, sender: &Sender, reader: &Actor, n: &Store
             continue;
         }
         if adapter.needs_address() {
-            let skip = match binding(&mut tx, n.user_id, channel).await? {
+            let skip = match binding(kernel, &mut tx, n.user_id, channel).await? {
                 None => Some(NO_ADDRESS),
                 Some((_, true)) => Some(SUSPENDED),
                 Some((_, false)) => None,
@@ -755,7 +764,7 @@ async fn send_due(
         .get(channel)
         .is_some_and(|c| c.needs_address());
     let mut conn = kernel.pool().acquire().await?;
-    let bound = binding(&mut conn, n.user_id, channel).await?;
+    let bound = binding(kernel, &mut conn, n.user_id, channel).await?;
     drop(conn);
     let address = match bound {
         Some((_, true)) if needs_address => {
@@ -926,7 +935,7 @@ async fn release(
     let company = notes.first().and_then(|n| n.company_id);
     let mut conn = kernel.pool().acquire().await?;
     let prefs = prefs::resolve(&mut conn, user, company).await?;
-    let bound = binding(&mut conn, user, channel).await?;
+    let bound = binding(kernel, &mut conn, user, channel).await?;
     drop(conn);
     // Still quiet (the hours were changed, or this was held for the cap
     // during them): wait for them to end.

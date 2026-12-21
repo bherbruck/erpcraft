@@ -995,6 +995,13 @@ pub async fn execute_with(
     let entry = kernel.registry().command(name)?;
     let meta = &entry.meta;
 
+    // Sending a form runs another command: done here, so that the form is
+    // read on a connection given back before that command takes its own.
+    // See [`crate::form::submit`].
+    if name == crate::form::SUBMIT {
+        return crate::form::submit(kernel, actor, entry, input, options).await;
+    }
+
     if meta.read_only {
         if let Some(permission) = &meta.permission {
             actor.require_any(permission)?;
@@ -1048,7 +1055,7 @@ pub async fn execute_with(
         };
         if let Err(audit_error) = record_failure(
             kernel.pool(),
-            (actor.user_id, actor.acting_user_id()),
+            actor,
             name,
             recorded_input.as_ref(),
             error.code(),
@@ -1128,12 +1135,40 @@ fn redacted(key: &str, value: &Value) -> Value {
     })
 }
 
+/// Put on record a command refused before it had a transaction, as
+/// [`execute_with`] records a failed one. A failure to record is logged.
+pub(crate) async fn record_refusal(
+    kernel: &Kernel,
+    actor: &Actor,
+    name: &str,
+    input: &Value,
+    error: &Error,
+    options: &Options,
+) {
+    let entry = kernel.registry().command(name);
+    let recorded_input = entry.ok().and_then(|entry| recorded(&entry.meta, input));
+    if let Err(audit_error) = record_failure(
+        kernel.pool(),
+        actor,
+        name,
+        recorded_input.as_ref(),
+        error.code(),
+        &error.to_string(),
+        &Subjects::new(),
+        &options.origin,
+    )
+    .await
+    {
+        tracing::error!(%audit_error, command = name, "could not audit a failed command");
+    }
+}
+
 /// Write the audit record of a failed command. The command's transaction
 /// is gone, so this is a transaction of its own.
 #[allow(clippy::too_many_arguments)]
 async fn record_failure(
     pool: &PgPool,
-    (user_id, acting_user_id): (Uuid, Option<Uuid>),
+    actor: &Actor,
     name: &str,
     input: Option<&Value>,
     error_code: &str,
@@ -1145,22 +1180,45 @@ async fn record_failure(
     let audit_id = new_id();
     sqlx::query(
         "INSERT INTO audit_log (id, user_id, command, input, outcome, error_code, error_message,
-             origin, acting_user_id)
-         VALUES ($1, $2, $3, $4, 'error', $5, $6, $7, $8)",
+             origin, acting_user_id, token_id, token_name, acting_token_id, acting_token_name)
+         VALUES ($1, $2, $3, $4, 'error', $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(audit_id)
-    .bind(user_id)
+    .bind(actor.user_id)
     .bind(name)
     .bind(input)
     .bind(error_code)
     .bind(error_message)
     .bind(origin.to_string())
-    .bind(acting_user_id)
+    .bind(actor.acting_user_id())
+    .bind(audit_tokens(actor).0)
+    .bind(audit_tokens(actor).1)
+    .bind(audit_tokens(actor).2)
+    .bind(audit_tokens(actor).3)
     .execute(&mut *tx)
     .await?;
     record_subjects(&mut tx, audit_id, touched).await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// The tokens the audit log names for `actor`: the one it came in with,
+/// and the one of the person a device acted for, each by id and name.
+#[allow(clippy::type_complexity)]
+pub(crate) fn audit_tokens(
+    actor: &Actor,
+) -> (Option<Uuid>, Option<&str>, Option<Uuid>, Option<&str>) {
+    let token = actor.token.as_ref();
+    let acting = actor
+        .acting
+        .as_ref()
+        .and_then(|person| person.token.as_ref());
+    (
+        token.map(|t| t.id),
+        token.map(|t| t.name.as_str()),
+        acting.map(|t| t.id),
+        acting.map(|t| t.name.as_str()),
+    )
 }
 
 pub(crate) async fn record_subjects(
@@ -1393,8 +1451,9 @@ async fn run_action(
     let recorded_input = recorded(meta, input);
     let audit_id = new_id();
     sqlx::query(
-        "INSERT INTO audit_log (id, user_id, command, input, origin, acting_user_id)
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO audit_log (id, user_id, command, input, origin, acting_user_id, token_id,
+             token_name, acting_token_id, acting_token_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(audit_id)
     .bind(actor.user_id)
@@ -1402,6 +1461,10 @@ async fn run_action(
     .bind(&recorded_input)
     .bind(options.origin.to_string())
     .bind(actor.acting_user_id())
+    .bind(audit_tokens(actor).0)
+    .bind(audit_tokens(actor).1)
+    .bind(audit_tokens(actor).2)
+    .bind(audit_tokens(actor).3)
     .execute(&mut *tx)
     .await?;
     record_subjects(&mut tx, audit_id, touched).await?;

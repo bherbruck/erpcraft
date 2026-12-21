@@ -2396,7 +2396,7 @@ async fn an_invoice_is_sent_by_email() {
         .command(&t.admin, "smtp_settings.set", set(port, None))
         .await;
     assert_eq!(settings["has_password"], false, "moved, it is cleared");
-    let password: Option<String> = sqlx::query_scalar("SELECT password FROM smtp_secret")
+    let password: Option<String> = sqlx::query_scalar("SELECT password_sealed FROM smtp_secret")
         .fetch_optional(&t.pool)
         .await
         .unwrap();

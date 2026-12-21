@@ -24,7 +24,28 @@
 //! and a bundle applied twice changes nothing the second time. Applying
 //! never removes anything: a field or a wire the target has and the
 //! bundle does not stays.
+//!
+//! **Updates keep the company's changes.** Applying records, per item,
+//! what the bundle installed (`bundle_item`: the item in the form items
+//! are compared in, and its hash) and where the bundle is installed
+//! (`bundle_install`). A later version compares three things: what was
+//! installed, the item here now, and the new version's. An item nobody
+//! changed here takes the new version; an item changed here (or taken
+//! away) that the new version has otherwise is a `conflict`, kept as it
+//! is here unless the apply's `choices` say `take_theirs` for it under
+//! `<kind>:<key>`. The digest covers the choices.
+//!
+//! **Removing** (`bundle.preview_remove`, then `bundle.remove` with its
+//! digest) takes away what the bundle installed and nobody changed since,
+//! and never deletes data: a record type is archived (its records stay
+//! readable, none is made or changed), a custom field hidden (its values
+//! stay), wires, schedules and policy rules are turned off (their logs
+//! stay), saved views are deleted. What was changed here is kept as the
+//! company's own. Items of the whole installation stay while the bundle
+//! is installed for another company. Number series are counters, which
+//! are data: they stay.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -47,6 +68,9 @@ pub const MANAGE: &str = "bundle:manage";
 /// The policy point asked before a bundle is applied.
 pub const APPLY: &str = "bundle.apply";
 
+/// The policy point asked before a bundle is removed.
+pub const REMOVE: &str = "bundle.remove";
+
 /// What a bundle file says it is.
 pub const FORMAT: &str = "erpcraft.bundle";
 
@@ -57,7 +81,13 @@ pub const FORMAT_VERSION: u32 = 1;
 const COMPANY: &str = "$company";
 
 pub(crate) fn commands() -> Vec<Arc<dyn DynCommand>> {
-    vec![command(Export), command(Preview), command(Apply)]
+    vec![
+        command(Export),
+        command(Preview),
+        command(Apply),
+        command(PreviewRemove),
+        command(Remove),
+    ]
 }
 
 pub(crate) fn policy_points() -> Vec<crate::policy::PolicyPoint> {
@@ -75,7 +105,24 @@ pub(crate) fn policy_points() -> Vec<crate::policy::PolicyPoint> {
         .text("version", "The bundle's version")
         .number("adds", "How many items it adds")
         .number("changes", "How many existing items it changes")
+        .number(
+            "conflicts",
+            "How many items changed here since the bundle installed them it has otherwise",
+        )
         .refusal("this bundle may not be applied"),
+        crate::policy::PolicyPoint::new(
+            REMOVE,
+            "Asked before an installed bundle is removed. Unless configured otherwise it is \
+             allowed. Removing never deletes data, but it archives record types, hides fields \
+             and turns wires, schedules and policy rules off; a company that wants a second \
+             person to agree sends it for approval. Asked for the company the bundle is removed \
+             from.",
+        )
+        .text("name", "The bundle's name")
+        .text("version", "The version installed")
+        .number("removes", "How many items it takes away")
+        .number("kept", "How many items it keeps")
+        .refusal("this bundle may not be removed"),
     ]
 }
 
@@ -154,10 +201,10 @@ pub struct BundleView {
     pub resource: String,
     /// Its name.
     pub name: String,
-    /// table, board or calendar.
+    /// table, board, calendar or gallery.
     pub view_type: crate::saved_view::ViewType,
     /// What it keeps of its list: columns, filters, where, sort, group_by,
-    /// date_field.
+    /// date_field, image_field.
     #[serde(default)]
     pub definition: Value,
     /// The roles it is shared with, by name.
@@ -693,11 +740,13 @@ async fn export(ctx: &mut Ctx<'_>, input: ExportInput) -> Result<Bundle> {
                 format_args!("'{ns}' is not a namespace"),
             ));
         }
-        let types: Vec<String> =
-            sqlx::query_scalar("SELECT name FROM record_type WHERE namespace = $1 ORDER BY name")
-                .bind(ns)
-                .fetch_all(&mut *ctx.conn)
-                .await?;
+        let types: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM record_type WHERE namespace = $1 AND archived_at IS NULL
+                 ORDER BY name",
+        )
+        .bind(ns)
+        .fetch_all(&mut *ctx.conn)
+        .await?;
         names.extend(types);
     }
     names.sort();
@@ -1015,10 +1064,25 @@ struct RuleRow {
 pub enum Action {
     /// It is not there yet and is added.
     Add,
-    /// It is there and differs: it is changed to the bundle's.
+    /// It is there and differs: it is changed to the bundle's. Either the
+    /// bundle never installed it, or nobody changed it here since it did.
     Change,
     /// It is there as the bundle has it: nothing is done.
     Same,
+    /// It was changed here (or taken away) since the bundle installed it,
+    /// and the bundle has it otherwise: kept as it is here unless the apply
+    /// chooses `take_theirs` for it.
+    Conflict,
+}
+
+/// What applying does with a conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Choice {
+    /// Keep the item as it is here; the default.
+    KeepMine,
+    /// Make it the bundle's, undoing what was changed here.
+    TakeTheirs,
 }
 
 /// One item of a plan.
@@ -1030,8 +1094,17 @@ pub struct PlanItem {
     /// What it is known by: a type's name, `resource.field`, a code.
     pub key: String,
     pub action: Action,
-    /// For a change: what differs, such as `label` or `fields.severity`.
+    /// For a change or a conflict: what differs between the item here and
+    /// the bundle's, such as `label` or `fields.severity`.
     pub changes: Vec<String>,
+    /// For a conflict: what was changed here since the bundle installed
+    /// it; `removed` when it is no longer here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed_here: Vec<String>,
+    /// For a conflict: what applying does with it, as `choices` says under
+    /// `<kind>:<key>`; keep_mine when it says nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub choice: Option<Choice>,
 }
 
 /// What applying a bundle would do.
@@ -1041,11 +1114,17 @@ pub struct Plan {
     pub version: String,
     /// The company it would be applied to.
     pub company_id: Option<Uuid>,
+    /// The version installed there now, if it is.
+    pub installed_version: Option<String>,
     pub items: Vec<PlanItem>,
     pub adds: usize,
     pub changes: usize,
     pub same: usize,
-    /// What `bundle.apply` takes to apply exactly this plan.
+    /// Items changed here since the bundle installed them, which the
+    /// bundle has otherwise; each is kept unless chosen otherwise.
+    pub conflicts: usize,
+    /// What `bundle.apply` takes to apply exactly this plan, with these
+    /// choices.
     pub digest: String,
 }
 
@@ -1057,29 +1136,193 @@ enum Step {
     Series(Uuid, String),
 }
 
+/// What is recorded of an item once applied: the bundle's version of it,
+/// in the form items are compared in.
+struct Track {
+    company: Option<Uuid>,
+    target: Option<Uuid>,
+    /// The bundle's version of the item.
+    installed: Value,
+    /// What is recorded when nothing is written to the item: the item here
+    /// for one that is the same, what was installed before for a conflict
+    /// kept. An item written is read back after it is.
+    record: Value,
+}
+
 struct Planned {
     item: PlanItem,
     step: Step,
+    track: Option<Track>,
 }
 
-fn planned(kind: &str, key: String, changes: Option<Vec<String>>, step: Step) -> Planned {
-    let action = match &changes {
-        None => Action::Add,
-        Some(changes) if changes.is_empty() => Action::Same,
-        Some(_) => Action::Change,
+/// What a bundle recorded of one item it installed.
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct ItemRow {
+    kind: String,
+    key: String,
+    company_id: Option<Uuid>,
+    target_id: Option<Uuid>,
+    version: String,
+    installed: Value,
+    installed_hash: String,
+}
+
+/// The items a bundle recorded, for a company and for the installation.
+async fn installed_items(
+    ctx: &mut Ctx<'_>,
+    name: &str,
+    company: Option<Uuid>,
+) -> Result<Vec<ItemRow>> {
+    Ok(sqlx::query_as(
+        "SELECT kind, key, company_id, target_id, version, installed, installed_hash
+         FROM bundle_item
+         WHERE bundle = $1 AND (company_id IS NULL OR company_id = $2)
+         ORDER BY kind, key",
+    )
+    .bind(name)
+    .bind(company)
+    .fetch_all(&mut *ctx.conn)
+    .await?)
+}
+
+fn find_base<'a>(
+    rows: &'a [ItemRow],
+    kind: &str,
+    key: &str,
+    company: Option<Uuid>,
+) -> Option<&'a ItemRow> {
+    rows.iter()
+        .find(|r| r.kind == kind && r.key == key && r.company_id == company)
+}
+
+/// A value with its keys in order, at every depth: what is hashed.
+fn sorted(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            Value::Object(
+                keys.into_iter()
+                    .map(|k| (k.clone(), sorted(&map[k])))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The hash of an item as it is compared.
+fn hash(value: &Value) -> String {
+    format!("{:x}", Sha256::digest(sorted(value).to_string().as_bytes()))
+}
+
+/// An item here, cut to what a bundle compares: of a record type, only
+/// the fields the bundle's versions name; fields added here stay out.
+fn project(kind: &str, have: Value, keep: &[&Value]) -> Value {
+    if kind != "record_type" {
+        return have;
+    }
+    let Value::Object(map) = have else {
+        return have;
+    };
+    Value::Object(
+        map.into_iter()
+            .filter(|(k, _)| {
+                !k.starts_with("fields.") || keep.iter().any(|v| v.get(k.as_str()).is_some())
+            })
+            .collect(),
+    )
+}
+
+/// The key a choice names an item by: `<kind>:<key>`.
+fn choice_key(kind: &str, key: &str) -> String {
+    format!("{kind}:{key}")
+}
+
+/// Decide what applying does to one item: compare the item here (`have`),
+/// the bundle's (`want`) and what the bundle installed (`base`).
+#[allow(clippy::too_many_arguments)]
+fn decide(
+    kind: &str,
+    key: String,
+    have: Option<Value>,
+    want: Value,
+    base: Option<&ItemRow>,
+    choices: &BTreeMap<String, Choice>,
+    step: Step,
+    target: Option<Uuid>,
+    company: Option<Uuid>,
+    before: Before,
+) -> Planned {
+    let mut keep: Vec<&Value> = vec![&want];
+    if let Some(base) = base {
+        keep.push(&base.installed);
+    }
+    let have = have.map(|h| project(kind, h, &keep));
+    let (action, changes, changed_here) = match (&have, base) {
+        (None, None) => (Action::Add, vec![], vec![]),
+        (Some(have), None) => {
+            let changes = differences(have, &want);
+            if changes.is_empty() {
+                (Action::Same, changes, vec![])
+            } else if before.of(company) {
+                // Applied here before with nothing recorded of this item
+                // (an install from before items were recorded, or an item
+                // made here that a later version also has): whether it was
+                // changed here cannot be told, so it is kept unless chosen
+                // otherwise.
+                (Action::Conflict, changes, vec![UNRECORDED.to_owned()])
+            } else {
+                (Action::Change, changes, vec![])
+            }
+        }
+        (None, Some(_)) => (Action::Conflict, vec![], vec!["removed".to_owned()]),
+        (Some(have), Some(base)) => {
+            let changes = differences(have, &want);
+            let here = differences(&base.installed, have);
+            if changes.is_empty() {
+                (Action::Same, changes, vec![])
+            } else if here.is_empty() {
+                (Action::Change, changes, vec![])
+            } else {
+                (Action::Conflict, changes, here)
+            }
+        }
+    };
+    let choice = (action == Action::Conflict).then(|| {
+        choices
+            .get(&choice_key(kind, &key))
+            .copied()
+            .unwrap_or(Choice::KeepMine)
+    });
+    let runs = match action {
+        Action::Add | Action::Change => true,
+        Action::Same => false,
+        Action::Conflict => choice == Some(Choice::TakeTheirs),
     };
     Planned {
         item: PlanItem {
             kind: kind.to_owned(),
             key,
             action,
-            changes: changes.unwrap_or_default(),
+            changes,
+            changed_here,
+            choice,
         },
-        step: if action == Action::Same {
-            Step::None
-        } else {
-            step
-        },
+        step: if runs { step } else { Step::None },
+        track: Some(Track {
+            company,
+            target,
+            // A conflict kept keeps what was installed as the base the
+            // company's changes are told from.
+            record: match (&have, action, base) {
+                (Some(have), Action::Same, _) => project(kind, have.clone(), &[&want]),
+                (_, Action::Conflict, Some(base)) => base.installed.clone(),
+                _ => want.clone(),
+            },
+            installed: want,
+        }),
     }
 }
 
@@ -1111,17 +1354,102 @@ fn check_format(bundle: &Bundle) -> Result<()> {
     Ok(())
 }
 
+// The forms items are compared in: one flat object per item, the same
+// for the item here, the bundle's and what a bundle installed.
+
+/// A record type here: its definition without fields, whether it is
+/// archived, and each field shown as `fields.<name>`.
+fn type_value(ty: &record_type::RecordType, defs: &custom_field::Defs) -> Result<Value> {
+    let mut value = to_value(&ty.definition(&[]))?;
+    if let Value::Object(map) = &mut value {
+        map.remove("fields");
+        map.insert("archived".into(), json!(ty.archived_at.is_some()));
+        for def in defs.shown(&ty.name, None) {
+            map.insert(
+                format!("fields.{}", def.name),
+                to_value(&FieldSpec::of(&def))?,
+            );
+        }
+    }
+    Ok(value)
+}
+
+/// A record type as a bundle has it, in the same form.
+fn wanted_type(definition: &Definition) -> Result<Value> {
+    let mut value = to_value(definition)?;
+    if let Value::Object(map) = &mut value {
+        map.remove("fields");
+        map.insert("archived".into(), json!(false));
+        for field in &definition.fields {
+            map.insert(format!("fields.{}", field.name), to_value(field)?);
+        }
+    }
+    Ok(value)
+}
+
+fn field_value(spec: &FieldSpec, hidden: bool) -> Result<Value> {
+    let mut value = to_value(spec)?;
+    value["hidden"] = json!(hidden);
+    Ok(value)
+}
+
+fn view_value(
+    view_type: Value,
+    definition: &crate::saved_view::Definition,
+    roles: &[Uuid],
+) -> Result<Value> {
+    let mut roles = roles.to_vec();
+    roles.sort();
+    Ok(json!({
+        "view_type": view_type,
+        "definition": to_value(definition)?,
+        "shared_with_roles": roles,
+    }))
+}
+
+fn wire_value(row: &WireRow) -> Value {
+    json!({
+        "code": row.code, "description": row.description, "topic": row.topic,
+        "condition": row.condition, "command": row.command, "input": row.input,
+        "mapping": row.mapping, "company_id": row.company_id, "active": row.active,
+    })
+}
+
+fn schedule_value(row: &ScheduleRow) -> Value {
+    json!({
+        "code": row.code, "description": row.description, "command": row.command,
+        "input": row.input, "cron": row.cron, "time_zone": row.time_zone,
+        "company_id": row.company_id, "active": row.active,
+    })
+}
+
+fn rule_value(row: &RuleRow) -> Value {
+    json!({
+        "point": row.point, "effect": row.effect, "condition": row.condition,
+        "value": row.value, "message": row.message, "priority": row.priority,
+        "active": row.active, "approver_role_id": row.approver_role_id,
+        "approver_permission": row.approver_permission,
+        "approvals_needed": row.approvals_needed, "approval_days": row.approval_days,
+    })
+}
+
+const RULE_COLUMNS: &str = "id, company_id, point, effect, condition, value, message, priority,
+    active, approver_role_id, approver_permission, approvals_needed, approval_days";
+
 /// Work out what applying a bundle to `company` would do, as `run_as` for
-/// its wires and schedules.
+/// its wires and schedules, with `choices` for its conflicts.
 async fn plan(
     ctx: &mut Ctx<'_>,
     bundle: &Bundle,
     company: Option<Uuid>,
     run_as: Uuid,
+    choices: &BTreeMap<String, Choice>,
 ) -> Result<Vec<Planned>> {
     check_format(bundle)?;
     let mut out = vec![];
     let defs = custom_field::defs(ctx.kernel, &mut *ctx.conn).await?;
+    let installed = installed_items(ctx, &bundle.name, company).await?;
+    let before = applied_before(ctx, &bundle.name, company).await?;
 
     for wanted in &bundle.record_types {
         let wanted = clean_definition(wanted);
@@ -1129,39 +1457,22 @@ async fn plan(
             true => record_type::load(&mut *ctx.conn, &wanted.name).await?,
             false => None,
         };
-        let changes = match current {
-            None => None,
-            Some(ty) => {
-                // Only the fields the bundle names: others the target added
-                // stay as they are.
-                let fields: Vec<Arc<FieldDef>> = defs
-                    .all()
-                    .iter()
-                    .filter(|d| d.resource == ty.name && d.collection.is_none())
-                    .cloned()
-                    .collect();
-                let mut have = ty.definition(&[]);
-                have.fields = vec![];
-                let mut want = wanted.clone();
-                want.fields = vec![];
-                let mut changes = differences(&to_value(&have)?, &to_value(&want)?);
-                for field in &wanted.fields {
-                    let same = fields
-                        .iter()
-                        .find(|d| d.name == field.name)
-                        .is_some_and(|d| !d.hidden && FieldSpec::of(d) == *field);
-                    if !same {
-                        changes.push(format!("fields.{}", field.name));
-                    }
-                }
-                Some(changes)
-            }
+        let (have, target) = match &current {
+            Some(ty) => (Some(type_value(ty, &defs)?), Some(ty.id)),
+            None => (None, None),
         };
-        out.push(planned(
+        let base = find_base(&installed, "record_type", &wanted.name, None);
+        out.push(decide(
             "record_type",
             wanted.name.clone(),
-            changes,
+            have,
+            wanted_type(&wanted)?,
+            base,
+            choices,
             Step::RecordType(Box::new(wanted)),
+            target,
+            None,
+            before,
         ));
     }
 
@@ -1173,14 +1484,14 @@ async fn plan(
                 && d.collection == wanted.collection
                 && d.name == field.name
         });
-        let (changes, step) = match current {
+        let (have, step, target) = match current {
             None => {
                 let mut input = to_value(&field)?;
                 input["resource"] = json!(wanted.resource);
                 if let Some(collection) = &wanted.collection {
                     input["collection"] = json!(collection);
                 }
-                (None, Step::Command("custom_field.create", input))
+                (None, Step::Command("custom_field.create", input), None)
             }
             Some(def) => {
                 if def.kind != field.kind {
@@ -1190,10 +1501,6 @@ async fn plan(
                         def.kind.as_str(),
                         field.kind.as_str()
                     )));
-                }
-                let mut changes = differences(&to_value(&FieldSpec::of(def))?, &to_value(&field)?);
-                if def.hidden {
-                    changes.push("hidden".to_owned());
                 }
                 let text = |v: &Option<String>| json!(v.clone().unwrap_or_default());
                 let input = json!({
@@ -1205,10 +1512,26 @@ async fn plan(
                     "write_permission": text(&field.write_permission),
                     "indexed": field.indexed, "position": field.position, "hidden": false,
                 });
-                (Some(changes), Step::Command("custom_field.update", input))
+                (
+                    Some(field_value(&FieldSpec::of(def), def.hidden)?),
+                    Step::Command("custom_field.update", input),
+                    Some(def.id),
+                )
             }
         };
-        out.push(planned("custom_field", key, changes, step));
+        let base = find_base(&installed, "custom_field", &key, None);
+        out.push(decide(
+            "custom_field",
+            key,
+            have,
+            field_value(&field, false)?,
+            base,
+            choices,
+            step,
+            target,
+            None,
+            before,
+        ));
     }
 
     for wanted in &bundle.saved_views {
@@ -1229,38 +1552,50 @@ async fn plan(
         let definition: crate::saved_view::Definition =
             serde_json::from_value(with_company(&wanted.definition, company)?)
                 .map_err(|error| Error::validation(format!("the saved view {key}: {error}")))?;
+        // As view.save will keep it, where it can be told now (a view of a
+        // type the bundle adds cannot, until the type is there).
+        let mut kept = definition.clone();
+        let definition = match crate::saved_view::check(
+            ctx,
+            &wanted.resource,
+            wanted.view_type,
+            &mut kept,
+        )
+        .await
+        {
+            Ok(()) => kept,
+            Err(_) => definition,
+        };
         let mut input = to_value(&definition)?;
         input["resource"] = json!(wanted.resource);
         input["name"] = json!(wanted.name);
         input["view_type"] = to_value(&wanted.view_type)?;
         input["shared_with_roles"] = json!(shared);
-        let changes = match &row {
-            None => None,
+        let (have, target) = match &row {
+            None => (None, None),
             Some((id, view_type, stored, roles)) => {
                 input["id"] = json!(id);
-                let mut changes = vec![];
-                if to_value(&wanted.view_type)? != json!(view_type) {
-                    changes.push("view_type".to_owned());
-                }
                 let stored: crate::saved_view::Definition =
                     serde_json::from_value(stored.clone()).unwrap_or_default();
-                if to_value(&stored)? != to_value(&definition)? {
-                    changes.push("definition".to_owned());
-                }
-                let (mut a, mut b) = (roles.clone(), shared.clone());
-                a.sort();
-                b.sort();
-                if a != b {
-                    changes.push("shared_with_roles".to_owned());
-                }
-                Some(changes)
+                (
+                    Some(view_value(json!(view_type), &stored, roles)?),
+                    Some(*id),
+                )
             }
         };
-        out.push(planned(
+        let want = view_value(to_value(&wanted.view_type)?, &definition, &shared)?;
+        let base = find_base(&installed, "saved_view", &key, None);
+        out.push(decide(
             "saved_view",
             key,
-            changes,
+            have,
+            want,
+            base,
+            choices,
             Step::Command("view.save", input),
+            target,
+            None,
+            before,
         ));
     }
 
@@ -1278,7 +1613,7 @@ async fn plan(
         .fetch_optional(&mut *ctx.conn)
         .await?
         .map(WireIdRow::split);
-        let mut body = json!({
+        let body = json!({
             "code": code,
             "description": clean(&wanted.description),
             "topic": wanted.topic,
@@ -1289,18 +1624,13 @@ async fn plan(
             "company_id": wire_company,
             "active": wanted.active,
         });
-        let (changes, step) = match row {
+        let (have, step, target) = match row {
             None => {
-                body["run_as"] = json!(run_as);
-                (None, Step::Command("wire.create", body))
+                let mut create = body.clone();
+                create["run_as"] = json!(run_as);
+                (None, Step::Command("wire.create", create), None)
             }
             Some((id, row)) => {
-                let have = json!({
-                    "code": row.code, "description": row.description, "topic": row.topic,
-                    "condition": row.condition, "command": row.command, "input": row.input,
-                    "mapping": row.mapping, "company_id": row.company_id, "active": row.active,
-                });
-                let changes = differences(&have, &body);
                 let mut update = body.clone();
                 update["id"] = json!(id);
                 if update["condition"].is_null() {
@@ -1309,10 +1639,26 @@ async fn plan(
                 if let Some(map) = update.as_object_mut() {
                     map.retain(|k, v| k == "condition" || !v.is_null());
                 }
-                (Some(changes), Step::Command("wire.update", update))
+                (
+                    Some(wire_value(&row)),
+                    Step::Command("wire.update", update),
+                    Some(id),
+                )
             }
         };
-        out.push(planned("wire", code, changes, step));
+        let base = find_base(&installed, "wire", &code, wire_company);
+        out.push(decide(
+            "wire",
+            code,
+            have,
+            body,
+            base,
+            choices,
+            step,
+            target,
+            wire_company,
+            before,
+        ));
     }
 
     for wanted in &bundle.policy_rules {
@@ -1337,20 +1683,34 @@ async fn plan(
             wanted.effect,
             condition.as_deref().unwrap_or("always")
         );
-        let row: Option<RuleRow> = sqlx::query_as(
-            "SELECT id, company_id, point, effect, condition, value, message, priority, active,
-                 approver_role_id, approver_permission, approvals_needed, approval_days
-             FROM policy_rule
-             WHERE point = $1 AND effect = $2 AND coalesce(condition, '') = coalesce($3, '')
-               AND company_id IS NOT DISTINCT FROM $4
-             ORDER BY created_at LIMIT 1",
-        )
-        .bind(&wanted.point)
-        .bind(&wanted.effect)
-        .bind(&condition)
-        .bind(rule_company)
-        .fetch_optional(&mut *ctx.conn)
-        .await?;
+        let base = find_base(&installed, "policy_rule", &key, rule_company);
+        // The rule the bundle installed, by its id, however it was changed
+        // here since; else one that matches.
+        let mut row: Option<RuleRow> = match base.and_then(|b| b.target_id) {
+            Some(id) => {
+                sqlx::query_as(&format!(
+                    "SELECT {RULE_COLUMNS} FROM policy_rule WHERE id = $1"
+                ))
+                .bind(id)
+                .fetch_optional(&mut *ctx.conn)
+                .await?
+            }
+            None => None,
+        };
+        if row.is_none() {
+            row = sqlx::query_as(&format!(
+                "SELECT {RULE_COLUMNS} FROM policy_rule
+                 WHERE point = $1 AND effect = $2 AND coalesce(condition, '') = coalesce($3, '')
+                   AND company_id IS NOT DISTINCT FROM $4
+                 ORDER BY created_at LIMIT 1"
+            ))
+            .bind(&wanted.point)
+            .bind(&wanted.effect)
+            .bind(&condition)
+            .bind(rule_company)
+            .fetch_optional(&mut *ctx.conn)
+            .await?;
+        }
         let mut data = json!({
             "point": wanted.point,
             "effect": wanted.effect,
@@ -1364,7 +1724,8 @@ async fn plan(
             "approvals_needed": wanted.approvals_needed,
             "approval_days": wanted.approval_days,
         });
-        let (changes, step) = match row {
+        let want = data.clone();
+        let (have, step, target) = match row {
             None => {
                 if let Some(company) = rule_company {
                     data["company_id"] = json!(company);
@@ -1375,27 +1736,30 @@ async fn plan(
                         "entity.create",
                         json!({ "entity": "policy_rule", "data": data }),
                     ),
+                    None,
                 )
             }
-            Some(row) => {
-                let have = json!({
-                    "point": row.point, "effect": row.effect, "condition": row.condition,
-                    "value": row.value, "message": row.message, "priority": row.priority,
-                    "active": row.active, "approver_role_id": row.approver_role_id,
-                    "approver_permission": row.approver_permission,
-                    "approvals_needed": row.approvals_needed, "approval_days": row.approval_days,
-                });
-                let changes = differences(&have, &data);
-                (
-                    Some(changes),
-                    Step::Command(
-                        "entity.update",
-                        json!({ "entity": "policy_rule", "id": row.id, "data": data }),
-                    ),
-                )
-            }
+            Some(row) => (
+                Some(rule_value(&row)),
+                Step::Command(
+                    "entity.update",
+                    json!({ "entity": "policy_rule", "id": row.id, "data": data }),
+                ),
+                Some(row.id),
+            ),
         };
-        out.push(planned("policy_rule", key, changes, step));
+        out.push(decide(
+            "policy_rule",
+            key,
+            have,
+            want,
+            base,
+            choices,
+            step,
+            target,
+            rule_company,
+            before,
+        ));
     }
 
     for wanted in &bundle.schedules {
@@ -1423,35 +1787,58 @@ async fn plan(
             "company_id": schedule_company,
             "active": wanted.active,
         });
-        let (changes, step) = match row {
+        let (have, step, target) = match row {
             None => {
-                let mut body = body.clone();
-                body["run_as"] = json!(run_as);
-                (None, Step::Command("schedule.create", body))
+                let mut create = body.clone();
+                create["run_as"] = json!(run_as);
+                (None, Step::Command("schedule.create", create), None)
             }
             Some((id, row)) => {
-                let have = json!({
-                    "code": row.code, "description": row.description, "command": row.command,
-                    "input": row.input, "cron": row.cron, "time_zone": row.time_zone,
-                    "company_id": row.company_id, "active": row.active,
-                });
-                let changes = differences(&have, &body);
                 let mut update = body.clone();
                 update["id"] = json!(id);
                 if let Some(map) = update.as_object_mut() {
                     map.retain(|_, v| !v.is_null());
                 }
-                (Some(changes), Step::Command("schedule.update", update))
+                (
+                    Some(schedule_value(&row)),
+                    Step::Command("schedule.update", update),
+                    Some(id),
+                )
             }
         };
-        out.push(planned("schedule", code, changes, step));
+        let base = find_base(&installed, "schedule", &code, schedule_company);
+        out.push(decide(
+            "schedule",
+            code,
+            have,
+            body,
+            base,
+            choices,
+            step,
+            target,
+            schedule_company,
+            before,
+        ));
     }
 
     for wanted in &bundle.number_series {
         let prefix = wanted.prefix.trim().to_owned();
+        let same = |prefix: String, step: Step, exists: bool| Planned {
+            item: PlanItem {
+                kind: "number_series".to_owned(),
+                key: prefix,
+                action: if exists { Action::Same } else { Action::Add },
+                changes: vec![],
+                changed_here: vec![],
+                choice: None,
+            },
+            step: if exists { Step::None } else { step },
+            // A series' counter is data: it is never taken away.
+            track: None,
+        };
         let Some(company) = company else {
             // Series are kept per company: nothing to reserve without one.
-            out.push(planned("number_series", prefix, Some(vec![]), Step::None));
+            out.push(same(prefix, Step::None, true));
             continue;
         };
         let series = format!("{prefix}-{}", Utc::now().year());
@@ -1462,13 +1849,23 @@ async fn plan(
         .bind(&series)
         .fetch_one(&mut *ctx.conn)
         .await?;
-        let changes = exists.then(Vec::new);
-        out.push(planned(
-            "number_series",
-            prefix,
-            changes,
-            Step::Series(company, series),
-        ));
+        out.push(same(prefix, Step::Series(company, series), exists));
+    }
+
+    // A choice names a conflict of this plan, or it is a mistake.
+    for key in choices.keys() {
+        let names_conflict = out.iter().any(|p| {
+            p.item.action == Action::Conflict && choice_key(&p.item.kind, &p.item.key) == *key
+        });
+        if !names_conflict {
+            return Err(Error::field(
+                "choices",
+                format_args!(
+                    "'{key}' names no conflict of this plan; a choice is given as \
+                     <kind>:<key> of an item whose action is conflict"
+                ),
+            ));
+        }
     }
     Ok(out)
 }
@@ -1499,22 +1896,96 @@ impl ScheduleIdRow {
     }
 }
 
-/// The plan as callers see it, with the digest of the bundle and of what
-/// it would do where.
-fn summarize(bundle: &Bundle, company: Option<Uuid>, planned: &[Planned]) -> Result<Plan> {
+/// What a plan item's `changed_here` says of an item the bundle installed
+/// without a record of what it installed.
+const UNRECORDED: &str = "not recorded";
+
+/// Whether the bundle is installed (applied and not removed since),
+/// whether or not what it installed was recorded item by item.
+#[derive(Clone, Copy)]
+struct Before {
+    /// For this company (or, applied to the installation, for it).
+    here: bool,
+    /// For any company or the installation: what an item of the whole
+    /// installation is told by.
+    anywhere: bool,
+}
+
+impl Before {
+    /// For an item of `company`, or of the installation.
+    fn of(self, company: Option<Uuid>) -> bool {
+        if company.is_some() {
+            self.here
+        } else {
+            self.anywhere
+        }
+    }
+}
+
+async fn applied_before(ctx: &mut Ctx<'_>, name: &str, company: Option<Uuid>) -> Result<Before> {
+    // An apply is in `bundle_applied` as well as a removal (its summary
+    // has `removed`): a bundle removed since is not installed.
+    let (here, anywhere): (bool, bool) = sqlx::query_as(
+        "WITH last AS (
+             SELECT DISTINCT ON (company_id) company_id, NOT summary ? 'removed' AS live
+             FROM bundle_applied WHERE name = $1
+             ORDER BY company_id, applied_at DESC
+         )
+         SELECT
+             EXISTS (SELECT 1 FROM bundle_install
+                     WHERE name = $1 AND company_id IS NOT DISTINCT FROM $2)
+             OR EXISTS (SELECT 1 FROM last WHERE live AND company_id IS NOT DISTINCT FROM $2),
+             EXISTS (SELECT 1 FROM bundle_install WHERE name = $1)
+             OR EXISTS (SELECT 1 FROM last WHERE live)",
+    )
+    .bind(name)
+    .bind(company)
+    .fetch_one(&mut *ctx.conn)
+    .await?;
+    Ok(Before { here, anywhere })
+}
+
+/// The version of a bundle installed for a company (or the installation).
+async fn installed_version(
+    ctx: &mut Ctx<'_>,
+    name: &str,
+    company: Option<Uuid>,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT version FROM bundle_install WHERE name = $1 AND company_id IS NOT DISTINCT FROM $2",
+    )
+    .bind(name)
+    .bind(company)
+    .fetch_optional(&mut *ctx.conn)
+    .await?)
+}
+
+/// The plan as callers see it, with the digest of the bundle, of what it
+/// would do where and of the choices made.
+fn summarize(
+    bundle: &Bundle,
+    company: Option<Uuid>,
+    planned: &[Planned],
+    choices: &BTreeMap<String, Choice>,
+    installed_version: Option<String>,
+) -> Result<Plan> {
     let items: Vec<PlanItem> = planned.iter().map(|p| p.item.clone()).collect();
     let count = |action: Action| items.iter().filter(|i| i.action == action).count();
     let mut hasher = Sha256::new();
     hasher.update(serde_json::to_vec(bundle).map_err(Error::internal)?);
     hasher.update(serde_json::to_vec(&company).map_err(Error::internal)?);
     hasher.update(serde_json::to_vec(&items).map_err(Error::internal)?);
+    hasher.update(serde_json::to_vec(choices).map_err(Error::internal)?);
+    hasher.update(serde_json::to_vec(&installed_version).map_err(Error::internal)?);
     Ok(Plan {
         name: bundle.name.clone(),
         version: bundle.version.clone(),
         company_id: company,
+        installed_version,
         adds: count(Action::Add),
         changes: count(Action::Change),
         same: count(Action::Same),
+        conflicts: count(Action::Conflict),
         items,
         digest: format!("{:x}", hasher.finalize()),
     })
@@ -1534,6 +2005,10 @@ struct PreviewInput {
     /// The user its wires and schedules run as: you when omitted.
     #[schemars(extend("x-field-type" = { "kind": "link", "entity": "user", "key": "id" }))]
     run_as: Option<Uuid>,
+    /// For each conflict, by `<kind>:<key>` (`record_type:x_quality.complaint`):
+    /// keep_mine (the default) or take_theirs.
+    #[serde(default)]
+    choices: BTreeMap<String, Choice>,
 }
 
 struct Preview;
@@ -1547,8 +2022,10 @@ impl Command for Preview {
         CommandSpec::query(
             "bundle.preview",
             "Say what applying a bundle would do, item by item: add, change (with what \
-             differs) or leave as it is. Changes nothing. Its digest is what bundle.apply takes \
-             to apply exactly this plan. Takes bundle:manage.",
+             differs), leave as it is, or, for an item changed here since the bundle installed \
+             it, a conflict kept as it is here unless `choices` takes the bundle's. Changes \
+             nothing. Its digest, which covers the choices, is what bundle.apply takes to apply \
+             exactly this plan. Takes bundle:manage.",
         )
         .permission(MANAGE)
         .label("Preview bundle")
@@ -1561,8 +2038,15 @@ impl Command for Preview {
             ctx.actor.require(MANAGE, company)?;
         }
         let run_as = input.run_as.unwrap_or(ctx.actor.user_id);
-        let planned = plan(ctx, &input.bundle, input.company_id, run_as).await?;
-        summarize(&input.bundle, input.company_id, &planned)
+        let planned = plan(ctx, &input.bundle, input.company_id, run_as, &input.choices).await?;
+        let version = installed_version(ctx, &input.bundle.name, input.company_id).await?;
+        summarize(
+            &input.bundle,
+            input.company_id,
+            &planned,
+            &input.choices,
+            version,
+        )
     }
 }
 
@@ -1578,6 +2062,9 @@ struct ApplyInput {
     /// omitted.
     #[schemars(extend("x-field-type" = { "kind": "link", "entity": "user", "key": "id" }))]
     run_as: Option<Uuid>,
+    /// The choices for the conflicts, as previewed.
+    #[serde(default)]
+    choices: BTreeMap<String, Choice>,
     /// The digest bundle.preview gave: the plan applied must be the one
     /// that was looked at.
     digest: String,
@@ -1594,6 +2081,17 @@ pub struct Applied {
 
 struct Apply;
 
+/// The id of what a step wrote, from its command's output.
+fn written_id(output: &Value) -> Option<Uuid> {
+    [
+        &output["id"],
+        &output["record"]["id"],
+        &output["data"]["id"],
+    ]
+    .into_iter()
+    .find_map(|v| v.as_str().and_then(|id| Uuid::parse_str(id).ok()))
+}
+
 #[async_trait]
 impl Command for Apply {
     type Input = ApplyInput;
@@ -1602,12 +2100,14 @@ impl Command for Apply {
     fn spec(&self) -> CommandSpec {
         CommandSpec::action(
             "bundle.apply",
-            "Apply a bundle exactly as bundle.preview showed it (give its digest): add what is \
-             missing, change what differs, leave what matches; nothing is removed. Every item \
-             goes through its own command's checks, as you, all in one transaction. Applying \
-             the same bundle again changes nothing. Asks the policy point bundle.apply, which \
-             can require approval. Takes bundle:manage and the right to manage each kind of \
-             item.",
+            "Apply a bundle exactly as bundle.preview showed it (give its digest and the same \
+             choices): add what is missing, change what differs and was not changed here, keep \
+             what was changed here since the bundle installed it unless the choice for it is \
+             take_theirs, leave what matches; nothing is removed. Records what was installed, \
+             so that the next version keeps the company's changes. Every item goes through its \
+             own command's checks, as you, all in one transaction. Applying the same bundle \
+             again changes nothing. Asks the policy point bundle.apply, which can require \
+             approval. Takes bundle:manage and the right to manage each kind of item.",
         )
         .permission(MANAGE)
         .label("Apply bundle")
@@ -1621,8 +2121,9 @@ impl Command for Apply {
         }
         let run_as = input.run_as.unwrap_or(ctx.actor.user_id);
         let company = input.company_id;
-        let planned = plan(ctx, &input.bundle, company, run_as).await?;
-        let summary = summarize(&input.bundle, company, &planned)?;
+        let planned = plan(ctx, &input.bundle, company, run_as, &input.choices).await?;
+        let version = installed_version(ctx, &input.bundle.name, company).await?;
+        let summary = summarize(&input.bundle, company, &planned, &input.choices, version)?;
         if summary.digest != input.digest.trim() {
             return Err(Error::stale(
                 "the bundle, or what it would change here, is not what was previewed; preview \
@@ -1630,35 +2131,57 @@ impl Command for Apply {
             )
             .with_field("digest"));
         }
-        if summary.adds + summary.changes == 0 {
+        let writes = planned
+            .iter()
+            .filter(|p| !matches!(p.step, Step::None))
+            .count();
+        // What is recorded changes too: a new version, an item not yet
+        // recorded.
+        let installed = installed_items(ctx, &summary.name, company).await?;
+        let recorded = planned.iter().all(|p| match &p.track {
+            None => true,
+            Some(track) => find_base(&installed, &p.item.kind, &p.item.key, track.company)
+                .is_some_and(|r| {
+                    r.version == summary.version
+                        && r.installed_hash == hash(&track.record)
+                        && r.target_id == track.target
+                }),
+        });
+        if writes == 0
+            && recorded
+            && summary.installed_version.as_deref() == Some(summary.version.as_str())
+        {
             ctx.no_change();
             return Ok(Applied {
                 plan: summary,
                 applied_id: None,
             });
         }
-        let decided = ctx
-            .decide(
-                APPLY,
-                company.unwrap_or(Uuid::nil()),
-                json!({
-                    "name": summary.name,
-                    "version": summary.version,
-                    "adds": summary.adds,
-                    "changes": summary.changes,
-                }),
-            )
-            .await;
-        // An approval is asked in a company; without one there is nobody
-        // to ask it of.
-        if company.is_none() && ctx.approval.lock().needed.iter().any(|n| n.point == APPLY) {
-            return Err(Error::field(
-                "company_id",
-                "is required: a policy rule asks for approval to apply this bundle, and \
-                 approvals are asked in a company",
-            ));
+        if writes > 0 {
+            let decided = ctx
+                .decide(
+                    APPLY,
+                    company.unwrap_or(Uuid::nil()),
+                    json!({
+                        "name": summary.name,
+                        "version": summary.version,
+                        "adds": summary.adds,
+                        "changes": summary.changes,
+                        "conflicts": summary.conflicts,
+                    }),
+                )
+                .await;
+            // An approval is asked in a company; without one there is
+            // nobody to ask it of.
+            if company.is_none() && ctx.approval.lock().needed.iter().any(|n| n.point == APPLY) {
+                return Err(Error::field(
+                    "company_id",
+                    "is required: a policy rule asks for approval to apply this bundle, and \
+                     approvals are asked in a company",
+                ));
+            }
+            decided?;
         }
-        decided?;
         // Record types first, bare, so that their fields can link to one
         // another whatever their order; then each in full.
         let new_types: Vec<&Definition> = planned
@@ -1669,9 +2192,9 @@ impl Command for Apply {
                 _ => None,
             })
             .collect();
-        if !planned
+        if planned
             .iter()
-            .all(|p| !matches!(p.step, Step::RecordType(_)))
+            .any(|p| matches!(p.step, Step::RecordType(_)))
         {
             ctx.actor.require_global(record_type::MANAGE)?;
         }
@@ -1685,6 +2208,7 @@ impl Command for Apply {
             };
             record_type::upsert(ctx, &bare, &[], Some(true)).await?;
         }
+        let mut targets: Vec<Option<Uuid>> = Vec::with_capacity(planned.len());
         for item in &planned {
             let at = |error: Error| match error {
                 Error::Validation(message) => Error::validation(format!(
@@ -1693,15 +2217,20 @@ impl Command for Apply {
                 )),
                 other => other,
             };
+            let target = item.track.as_ref().and_then(|t| t.target);
             match &item.step {
-                Step::None => {}
+                Step::None => targets.push(target),
                 Step::RecordType(definition) => {
-                    record_type::upsert(ctx, definition, &[], None)
+                    let ty = record_type::upsert(ctx, definition, &[], None)
                         .await
                         .map_err(at)?;
+                    // A type the bundle took away comes back.
+                    record_type::set_archived(ctx, &ty.name, false).await?;
+                    targets.push(Some(ty.id));
                 }
                 Step::Command(name, input) => {
-                    run(ctx, name, input.clone()).await.map_err(at)?;
+                    let output = run(ctx, name, input.clone()).await.map_err(at)?;
+                    targets.push(written_id(&output).or(target));
                 }
                 Step::Series(company, series) => {
                     sqlx::query(
@@ -1712,9 +2241,67 @@ impl Command for Apply {
                     .bind(series)
                     .execute(&mut *ctx.conn)
                     .await?;
+                    targets.push(None);
                 }
             }
         }
+        // What the bundle installed, as this version has it: an item
+        // written, read back as it now is.
+        let defs = custom_field::defs(ctx.kernel, &mut *ctx.conn).await?;
+        for (item, target) in planned.iter().zip(targets) {
+            let Some(track) = &item.track else {
+                continue;
+            };
+            let mut installed = track.record.clone();
+            if !matches!(item.step, Step::None) {
+                let written = ItemRow {
+                    kind: item.item.kind.clone(),
+                    key: item.item.key.clone(),
+                    company_id: track.company,
+                    target_id: target,
+                    version: String::new(),
+                    installed: Value::Null,
+                    installed_hash: String::new(),
+                };
+                if let Some((now, ..)) = current_of(ctx, &defs, &written).await? {
+                    installed = project(&item.item.kind, now, &[&track.installed]);
+                }
+            }
+            sqlx::query(
+                "INSERT INTO bundle_item (bundle, kind, key, company_id, target_id, version,
+                     installed, installed_hash, installed_by)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 ON CONFLICT (bundle, kind, key, company_id) DO UPDATE SET
+                     target_id = EXCLUDED.target_id, version = EXCLUDED.version,
+                     installed = EXCLUDED.installed, installed_hash = EXCLUDED.installed_hash,
+                     installed_by = EXCLUDED.installed_by, installed_at = now()",
+            )
+            .bind(&summary.name)
+            .bind(&item.item.kind)
+            .bind(&item.item.key)
+            .bind(track.company)
+            .bind(target)
+            .bind(&summary.version)
+            .bind(&installed)
+            .bind(hash(&installed))
+            .bind(ctx.actor.user_id)
+            .execute(&mut *ctx.conn)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO bundle_install (name, company_id, version, digest, installed_by)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (name, company_id) DO UPDATE SET
+                 version = EXCLUDED.version, digest = EXCLUDED.digest,
+                 installed_by = EXCLUDED.installed_by, installed_at = now()",
+        )
+        .bind(&summary.name)
+        .bind(company)
+        .bind(&summary.version)
+        .bind(&summary.digest)
+        .bind(ctx.actor.user_id)
+        .execute(&mut *ctx.conn)
+        .await?;
         // A command run inside may have said it changed nothing.
         ctx.changed = true;
         let id = new_id();
@@ -1728,13 +2315,523 @@ impl Command for Apply {
         .bind(&summary.version)
         .bind(company)
         .bind(&summary.digest)
-        .bind(json!({ "adds": summary.adds, "changes": summary.changes, "same": summary.same }))
+        .bind(json!({
+            "adds": summary.adds, "changes": summary.changes, "same": summary.same,
+            "conflicts": summary.conflicts,
+        }))
         .bind(ctx.actor.user_id)
         .execute(&mut *ctx.conn)
         .await?;
         Ok(Applied {
             plan: summary,
             applied_id: Some(id),
+        })
+    }
+}
+
+// ------------------------------------------------------------------ remove
+
+/// What removing a bundle does to one item it installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoveAction {
+    /// It is as the bundle installed it: it is taken away, without its
+    /// data. A record type is archived (its records stay and are read), a
+    /// custom field hidden (its values stay), a wire, a schedule or a
+    /// policy rule turned off (its log stays), a saved view deleted.
+    Remove,
+    /// It is kept: it was changed here since, or it is still installed for
+    /// another company, or it is another person's view.
+    Keep,
+    /// It is no longer here: nothing to do.
+    Gone,
+}
+
+/// One item of a removal.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct RemoveItem {
+    pub kind: String,
+    pub key: String,
+    pub action: RemoveAction,
+    /// For a removal: how (archive, hide, turn_off, delete). For an item
+    /// kept: why.
+    pub detail: String,
+    /// What was changed here since the bundle installed it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed_here: Vec<String>,
+}
+
+/// What removing a bundle would do.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct RemovePlan {
+    pub name: String,
+    /// The version installed.
+    pub version: String,
+    pub company_id: Option<Uuid>,
+    pub items: Vec<RemoveItem>,
+    pub removes: usize,
+    pub kept: usize,
+    /// What `bundle.remove` takes to carry out exactly this plan.
+    pub digest: String,
+}
+
+/// What a removal does to one item.
+enum Undo {
+    None,
+    Archive(String),
+    Command(&'static str, Value),
+}
+
+struct Removal {
+    item: RemoveItem,
+    undo: Undo,
+    /// The bundle forgets the item: it was taken away, kept as the
+    /// company's own, or gone. An item still installed for another
+    /// company stays recorded.
+    forget: bool,
+    company: Option<Uuid>,
+}
+
+/// The item a bundle installed, as it is here now, and how it would be
+/// taken away.
+async fn current_of(
+    ctx: &mut Ctx<'_>,
+    defs: &custom_field::Defs,
+    row: &ItemRow,
+) -> Result<Option<(Value, Undo, &'static str, Option<Uuid>)>> {
+    let id = row.target_id;
+    Ok(match row.kind.as_str() {
+        "record_type" => match record_type::load(&mut *ctx.conn, &row.key).await? {
+            Some(ty) => Some((
+                type_value(&ty, defs)?,
+                Undo::Archive(ty.name.clone()),
+                "archive",
+                None,
+            )),
+            None => None,
+        },
+        "custom_field" => match defs.all().iter().find(|d| Some(d.id) == id) {
+            Some(def) => Some((
+                field_value(&FieldSpec::of(def), def.hidden)?,
+                Undo::Command("custom_field.hide", json!({ "id": def.id })),
+                "hide",
+                None,
+            )),
+            None => None,
+        },
+        "saved_view" => {
+            let found: Option<(Uuid, Uuid, String, Value, Vec<Uuid>)> = sqlx::query_as(
+                "SELECT id, owner_id, view_type, definition, shared_with FROM saved_view
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *ctx.conn)
+            .await?;
+            match found {
+                Some((id, owner, view_type, stored, roles)) => {
+                    let stored: crate::saved_view::Definition =
+                        serde_json::from_value(stored).unwrap_or_default();
+                    Some((
+                        view_value(json!(view_type), &stored, &roles)?,
+                        Undo::Command("view.delete", json!({ "id": id })),
+                        "delete",
+                        Some(owner),
+                    ))
+                }
+                None => None,
+            }
+        }
+        "wire" => {
+            let found: Option<(Uuid, WireRow)> = sqlx::query_as::<_, WireIdRow>(
+                "SELECT id, code, description, company_id, topic, condition, command, input,
+                     mapping, active
+                 FROM wire WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *ctx.conn)
+            .await?
+            .map(WireIdRow::split);
+            found.map(|(id, row)| {
+                (
+                    wire_value(&row),
+                    Undo::Command("wire.update", json!({ "id": id, "active": false })),
+                    "turn_off",
+                    None,
+                )
+            })
+        }
+        "schedule" => {
+            let found: Option<(Uuid, ScheduleRow)> = sqlx::query_as::<_, ScheduleIdRow>(
+                "SELECT id, code, description, company_id, command, input, cron, time_zone,
+                     active
+                 FROM scheduled_command WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *ctx.conn)
+            .await?
+            .map(ScheduleIdRow::split);
+            found.map(|(id, row)| {
+                (
+                    schedule_value(&row),
+                    Undo::Command("schedule.update", json!({ "id": id, "active": false })),
+                    "turn_off",
+                    None,
+                )
+            })
+        }
+        "policy_rule" => {
+            let found: Option<RuleRow> = sqlx::query_as(&format!(
+                "SELECT {RULE_COLUMNS} FROM policy_rule WHERE id = $1"
+            ))
+            .bind(id)
+            .fetch_optional(&mut *ctx.conn)
+            .await?;
+            found.map(|row| {
+                (
+                    rule_value(&row),
+                    Undo::Command(
+                        "entity.update",
+                        json!({ "entity": "policy_rule", "id": row.id,
+                                "data": { "active": false } }),
+                    ),
+                    "turn_off",
+                    None,
+                )
+            })
+        }
+        _ => None,
+    })
+}
+
+/// Work out what removing the bundle `name` from `company` (or from the
+/// installation) would do.
+async fn plan_removal(
+    ctx: &mut Ctx<'_>,
+    name: &str,
+    company: Option<Uuid>,
+) -> Result<(String, Vec<Removal>)> {
+    let Some(version) = installed_version(ctx, name, company).await? else {
+        return Err(Error::field(
+            "name",
+            match company {
+                Some(_) => "is not installed for this company",
+                None => {
+                    "is not installed for the whole installation; give the company it is \
+                         installed for"
+                }
+            },
+        ));
+    };
+    // The items of the installation stay while the bundle is installed
+    // anywhere else.
+    let elsewhere: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM bundle_install
+                        WHERE name = $1 AND company_id IS DISTINCT FROM $2)",
+    )
+    .bind(name)
+    .bind(company)
+    .fetch_one(&mut *ctx.conn)
+    .await?;
+    let defs = custom_field::defs(ctx.kernel, &mut *ctx.conn).await?;
+    let rows: Vec<ItemRow> = installed_items(ctx, name, company)
+        .await?
+        .into_iter()
+        .filter(|r| r.company_id == company || r.company_id.is_none())
+        .collect();
+    // Views before what they show, types last.
+    let order = |kind: &str| match kind {
+        "saved_view" => 0,
+        "wire" => 1,
+        "schedule" => 2,
+        "policy_rule" => 3,
+        "custom_field" => 4,
+        _ => 5,
+    };
+    let mut rows = rows;
+    rows.sort_by(|a, b| {
+        (order(&a.kind), &a.key, a.company_id).cmp(&(order(&b.kind), &b.key, b.company_id))
+    });
+    let mut out = vec![];
+    for row in rows {
+        let item = |action, detail: &str, changed_here: Vec<String>| RemoveItem {
+            kind: row.kind.clone(),
+            key: row.key.clone(),
+            action,
+            detail: detail.to_owned(),
+            changed_here,
+        };
+        if row.company_id.is_none() && elsewhere {
+            out.push(Removal {
+                item: item(
+                    RemoveAction::Keep,
+                    "still installed for another company",
+                    vec![],
+                ),
+                undo: Undo::None,
+                forget: false,
+                company: row.company_id,
+            });
+            continue;
+        }
+        let removal = match current_of(ctx, &defs, &row).await? {
+            None => Removal {
+                item: item(RemoveAction::Gone, "no longer here", vec![]),
+                undo: Undo::None,
+                forget: true,
+                company: row.company_id,
+            },
+            Some((have, undo, how, owner)) => {
+                let have = project(&row.kind, have, &[&row.installed]);
+                let here = differences(&row.installed, &have);
+                if !here.is_empty() {
+                    Removal {
+                        item: item(
+                            RemoveAction::Keep,
+                            "changed here since it was installed",
+                            here,
+                        ),
+                        undo: Undo::None,
+                        forget: true,
+                        company: row.company_id,
+                    }
+                } else if owner.is_some_and(|o| o != ctx.actor.user_id) {
+                    Removal {
+                        item: item(
+                            RemoveAction::Keep,
+                            "another person's view: they delete it",
+                            vec![],
+                        ),
+                        undo: Undo::None,
+                        forget: true,
+                        company: row.company_id,
+                    }
+                } else {
+                    Removal {
+                        item: item(RemoveAction::Remove, how, vec![]),
+                        undo,
+                        forget: true,
+                        company: row.company_id,
+                    }
+                }
+            }
+        };
+        out.push(removal);
+    }
+    Ok((version, out))
+}
+
+fn summarize_removal(
+    name: &str,
+    version: String,
+    company: Option<Uuid>,
+    planned: &[Removal],
+) -> Result<RemovePlan> {
+    let items: Vec<RemoveItem> = planned.iter().map(|r| r.item.clone()).collect();
+    let mut hasher = Sha256::new();
+    hasher.update(name.as_bytes());
+    hasher.update(version.as_bytes());
+    hasher.update(serde_json::to_vec(&company).map_err(Error::internal)?);
+    hasher.update(serde_json::to_vec(&items).map_err(Error::internal)?);
+    Ok(RemovePlan {
+        name: name.to_owned(),
+        version,
+        company_id: company,
+        removes: items
+            .iter()
+            .filter(|i| i.action == RemoveAction::Remove)
+            .count(),
+        kept: items
+            .iter()
+            .filter(|i| i.action == RemoveAction::Keep)
+            .count(),
+        items,
+        digest: format!("{:x}", hasher.finalize()),
+    })
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PreviewRemoveInput {
+    /// The bundle's name.
+    name: String,
+    /// The company it is installed for; omit for one installed for the
+    /// whole installation.
+    #[schemars(extend("x-field-type" = { "kind": "link", "entity": "company", "key": "id" }))]
+    company_id: Option<Uuid>,
+}
+
+struct PreviewRemove;
+
+#[async_trait]
+impl Command for PreviewRemove {
+    type Input = PreviewRemoveInput;
+    type Output = RemovePlan;
+
+    fn spec(&self) -> CommandSpec {
+        CommandSpec::query(
+            "bundle.preview_remove",
+            "Say what removing an installed bundle would do, item by item: take away what is \
+             as the bundle installed it, keep what was changed here since (or is still \
+             installed for another company). Removing never deletes data: a record type is \
+             archived with its records readable, a custom field hidden with its values kept, \
+             wires, schedules and policy rules turned off. Changes nothing; its digest is what \
+             bundle.remove takes. Takes bundle:manage.",
+        )
+        .permission(MANAGE)
+        .label("Preview bundle removal")
+        .resource("bundle")
+    }
+
+    async fn run(&self, ctx: &mut Ctx<'_>, input: PreviewRemoveInput) -> Result<RemovePlan> {
+        ctx.actor.require_global(MANAGE)?;
+        if let Some(company) = input.company_id {
+            ctx.actor.require(MANAGE, company)?;
+        }
+        let name = input.name.trim();
+        let (version, planned) = plan_removal(ctx, name, input.company_id).await?;
+        summarize_removal(name, version, input.company_id, &planned)
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RemoveInput {
+    /// The bundle's name.
+    name: String,
+    /// The company it is installed for, as previewed.
+    #[schemars(extend("x-field-type" = { "kind": "link", "entity": "company", "key": "id" }))]
+    company_id: Option<Uuid>,
+    /// The digest bundle.preview_remove gave.
+    digest: String,
+}
+
+/// What removing did.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Removed {
+    #[serde(flatten)]
+    pub plan: RemovePlan,
+    /// The record of this removal.
+    pub applied_id: Uuid,
+}
+
+struct Remove;
+
+#[async_trait]
+impl Command for Remove {
+    type Input = RemoveInput;
+    type Output = Removed;
+
+    fn spec(&self) -> CommandSpec {
+        CommandSpec::action(
+            "bundle.remove",
+            "Remove an installed bundle exactly as bundle.preview_remove showed it (give its \
+             digest): take away the definitions it added that are as it installed them, keep \
+             those changed here as the company's own. No data is deleted: a record type is \
+             archived and its records stay readable, a custom field is hidden and its values \
+             stay, wires, schedules and policy rules are turned off with their logs kept, saved \
+             views are deleted. Every item goes through its own command's checks, as you, in \
+             one transaction. Asks the policy point bundle.remove. Takes bundle:manage and the \
+             right to manage each kind of item.",
+        )
+        .permission(MANAGE)
+        .label("Remove bundle")
+        .resource("bundle")
+        .destructive()
+    }
+
+    async fn run(&self, ctx: &mut Ctx<'_>, input: RemoveInput) -> Result<Removed> {
+        ctx.actor.require_global(MANAGE)?;
+        if let Some(company) = input.company_id {
+            ctx.actor.require(MANAGE, company)?;
+        }
+        let name = input.name.trim().to_owned();
+        let company = input.company_id;
+        let (version, planned) = plan_removal(ctx, &name, company).await?;
+        let summary = summarize_removal(&name, version, company, &planned)?;
+        if summary.digest != input.digest.trim() {
+            return Err(Error::stale(
+                "what removing the bundle would do is not what was previewed; preview it again",
+            )
+            .with_field("digest"));
+        }
+        let decided = ctx
+            .decide(
+                REMOVE,
+                company.unwrap_or(Uuid::nil()),
+                json!({
+                    "name": summary.name,
+                    "version": summary.version,
+                    "removes": summary.removes,
+                    "kept": summary.kept,
+                }),
+            )
+            .await;
+        if company.is_none() && ctx.approval.lock().needed.iter().any(|n| n.point == REMOVE) {
+            return Err(Error::field(
+                "company_id",
+                "is required: a policy rule asks for approval to remove this bundle, and \
+                 approvals are asked in a company",
+            ));
+        }
+        decided?;
+        for removal in &planned {
+            let at = |error: Error| match error {
+                Error::Validation(message) => Error::validation(format!(
+                    "{} {}: {}",
+                    removal.item.kind, removal.item.key, message.text
+                )),
+                other => other,
+            };
+            match &removal.undo {
+                Undo::None => {}
+                Undo::Archive(type_name) => {
+                    ctx.actor.require_global(record_type::MANAGE)?;
+                    record_type::set_archived(ctx, type_name, true).await?;
+                }
+                Undo::Command(command, input) => {
+                    run(ctx, command, input.clone()).await.map_err(at)?;
+                }
+            }
+            if removal.forget {
+                sqlx::query(
+                    "DELETE FROM bundle_item
+                     WHERE bundle = $1 AND kind = $2 AND key = $3
+                       AND company_id IS NOT DISTINCT FROM $4",
+                )
+                .bind(&name)
+                .bind(&removal.item.kind)
+                .bind(&removal.item.key)
+                .bind(removal.company)
+                .execute(&mut *ctx.conn)
+                .await?;
+            }
+        }
+        sqlx::query(
+            "DELETE FROM bundle_install WHERE name = $1 AND company_id IS NOT DISTINCT FROM $2",
+        )
+        .bind(&name)
+        .bind(company)
+        .execute(&mut *ctx.conn)
+        .await?;
+        ctx.changed = true;
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO bundle_applied (id, name, version, company_id, digest, summary,
+                 applied_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(id)
+        .bind(&name)
+        .bind(&summary.version)
+        .bind(company)
+        .bind(&summary.digest)
+        .bind(json!({ "removed": summary.removes, "kept": summary.kept }))
+        .bind(ctx.actor.user_id)
+        .execute(&mut *ctx.conn)
+        .await?;
+        Ok(Removed {
+            plan: summary,
+            applied_id: id,
         })
     }
 }

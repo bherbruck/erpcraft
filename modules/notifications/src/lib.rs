@@ -30,6 +30,7 @@ use std::sync::Arc;
 use chrono::{DateTime, NaiveTime, Utc};
 use erpcraft_kernel::command::{Options, execute_with};
 use erpcraft_kernel::entity::{DEFAULT_LIMIT, MAX_LIMIT};
+use erpcraft_kernel::secret::{Secret, SecretColumn, SecretContext};
 use erpcraft_kernel::zone::Zone;
 use erpcraft_kernel::{
     Command, CommandSpec, Ctx, DynCommand, Error, Event, JsonSchema, Kernel, Migration, Module,
@@ -84,6 +85,11 @@ fn migrations() -> Vec<Migration> {
             version: 2,
             name: "release",
             sql: include_str!("../migrations/0002_release.sql"),
+        },
+        Migration {
+            version: 3,
+            name: "sealed_address",
+            sql: include_str!("../migrations/0003_sealed_address.sql"),
         },
     ]
 }
@@ -157,6 +163,16 @@ pub async fn run_due_now(kernel: &Kernel) -> Result<()> {
 }
 
 impl Module for NotificationsModule {
+    fn secret_columns(&self) -> Vec<SecretColumn> {
+        vec![SecretColumn {
+            table: "notification_channel_binding",
+            legacy: "address_legacy",
+            sealed: "address_sealed",
+            row: "user_id::text || '/' || channel",
+            company: "NULL",
+        }]
+    }
+
     fn catalogues(&self) -> Vec<(&'static str, &'static str)> {
         erpcraft_kernel::catalogues!()
     }
@@ -1433,6 +1449,18 @@ struct BindingView {
 }
 
 /// What may be shown of an address.
+/// Where a person's address for a channel is sealed: an address may be a
+/// credential (a chat webhook URL). The installation's data key, as a
+/// person is of no one company.
+pub(crate) fn address_context(user: Uuid, channel: &str) -> SecretContext {
+    SecretContext::new(
+        None,
+        "notification_channel_binding",
+        "address_sealed",
+        format!("{user}/{channel}"),
+    )
+}
+
 fn hint(channel: &str, address: &str) -> String {
     if channel == "sms" {
         let digits: String = address.chars().filter(char::is_ascii_digit).collect();
@@ -1520,20 +1548,29 @@ impl Command for SetBinding {
             let policy = self.sender.channels.http.policy(ctx.kernel).await?;
             channels::check_target(&address, &policy).await?.to_string()
         };
+        let sealed = ctx
+            .kernel
+            .secrets()
+            .seal(
+                &address_context(me, channel.as_str()),
+                &Secret::new(address.clone()),
+            )
+            .await?;
         Ok(Some(
-            sqlx::query_as::<_, (String, String, DateTime<Utc>, Option<DateTime<Utc>>)>(
-                "INSERT INTO notification_channel_binding (user_id, channel, address)
+            sqlx::query_as::<_, (String, DateTime<Utc>, Option<DateTime<Utc>>)>(
+                "INSERT INTO notification_channel_binding (user_id, channel, address_sealed)
                  VALUES ($1, $2, $3)
-                 ON CONFLICT (user_id, channel) DO UPDATE SET address = EXCLUDED.address,
-                     updated_at = now(), failures = 0, suspended_at = NULL
-                 RETURNING channel, address, updated_at, suspended_at",
+                 ON CONFLICT (user_id, channel) DO UPDATE
+                     SET address_sealed = EXCLUDED.address_sealed, address_legacy = NULL,
+                         updated_at = now(), failures = 0, suspended_at = NULL
+                 RETURNING channel, updated_at, suspended_at",
             )
             .bind(me)
             .bind(channel.as_str())
-            .bind(&address)
+            .bind(&sealed)
             .fetch_one(&mut *ctx.conn)
             .await
-            .map(|(channel, address, updated_at, suspended_at)| BindingView {
+            .map(|(channel, updated_at, suspended_at)| BindingView {
                 hint: hint(&channel, &address),
                 channel,
                 updated_at,
@@ -1573,23 +1610,28 @@ impl Command for Bindings {
     async fn run(&self, ctx: &mut Ctx<'_>, _input: BindingsInput) -> Result<BindingList> {
         let me = ctx.actor.acting_user_id().unwrap_or(ctx.actor.user_id);
         let rows: Vec<(String, String, DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
-            "SELECT channel, address, updated_at, suspended_at FROM notification_channel_binding
-             WHERE user_id = $1 ORDER BY channel",
+            "SELECT channel, address_sealed, updated_at, suspended_at
+             FROM notification_channel_binding WHERE user_id = $1 ORDER BY channel",
         )
         .bind(me)
         .fetch_all(&mut *ctx.conn)
         .await?;
-        Ok(BindingList {
-            items: rows
-                .into_iter()
-                .map(|(channel, address, updated_at, suspended_at)| BindingView {
-                    hint: hint(&channel, &address),
-                    channel,
-                    updated_at,
-                    suspended_at,
-                })
-                .collect(),
-        })
+        let mut items = Vec::with_capacity(rows.len());
+        for (channel, sealed, updated_at, suspended_at) in rows {
+            // Opened only to show its hint.
+            let address = ctx
+                .kernel
+                .secrets()
+                .open(&address_context(me, &channel), &sealed)
+                .await?;
+            items.push(BindingView {
+                hint: hint(&channel, address.expose()),
+                channel,
+                updated_at,
+                suspended_at,
+            });
+        }
+        Ok(BindingList { items })
     }
 }
 

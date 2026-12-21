@@ -7,10 +7,15 @@
 //! erpcraft verify [--company CODE] [--json]
 //!                              check that the books agree (after a restore)
 //! erpcraft healthcheck         ask the running server's /healthz (for Docker)
+//! erpcraft rotate-master-key   rewrap every data key with ERPCRAFT_MASTER_KEY
 //! ```
 //!
 //! Every mode reads `DATABASE_URL`; serving and the health check read
 //! `ERPCRAFT_BIND`. A database migrated by a newer binary is refused.
+//! Every mode but the health check reads the master key of the secret
+//! store (`ERPCRAFT_MASTER_KEY`, `ERPCRAFT_MASTER_KEY_PREVIOUS`,
+//! `ERPCRAFT_MODE`; see `erpcraft_kernel::secret`): production refuses to
+//! start without one.
 
 use std::env;
 use std::error::Error;
@@ -20,6 +25,7 @@ use std::process::ExitCode;
 const USAGE: &str = "usage: erpcraft [--migrate-only | --check-migrations]
        erpcraft verify [--company CODE] [--json]
        erpcraft healthcheck
+       erpcraft rotate-master-key
        erpcraft --version";
 
 /// Exit codes of `--check-migrations`.
@@ -37,6 +43,7 @@ async fn main() -> ExitCode {
         Some("--check-migrations") => check_migrations().await,
         Some("verify") => verify(&args[1..]).await,
         Some("healthcheck") => healthcheck().await,
+        Some("rotate-master-key") => rotate_master_key().await,
         Some("--version" | "-V") => {
             println!("erpcraft {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
@@ -151,6 +158,47 @@ async fn verify(args: &[String]) -> Result<ExitCode, Box<dyn Error>> {
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Rewrap every data key of the secret store with the current master key
+/// (`ERPCRAFT_MASTER_KEY`), opening them with it or one of
+/// `ERPCRAFT_MASTER_KEY_PREVIOUS`. Values are untouched and running servers
+/// keep working. Every server must already run with the new key as
+/// current; the previous keys can be removed only once this reports no data
+/// key left under them.
+async fn rotate_master_key() -> Result<ExitCode, Box<dyn Error>> {
+    let kernel = kernel().await?;
+    let status = kernel.migration_status().await?;
+    if !status.is_current() {
+        return Err(
+            "the database is not up to date: migrate first (erpcraft --migrate-only)".into(),
+        );
+    }
+    let rotation = kernel.secrets().rotate_master().await?;
+    let current = kernel.secrets().master_keys().current_id();
+    println!(
+        "{} data key(s) rewrapped, {} already under master key {current}",
+        rotation.rewrapped, rotation.unchanged,
+    );
+    if rotation.stragglers > 0 {
+        println!(
+            "{} data key(s) were made under another master key while this ran, and were \
+             rewrapped in a second pass: a server is still running with an earlier key as \
+             ERPCRAFT_MASTER_KEY",
+            rotation.stragglers
+        );
+    }
+    if rotation.remaining > 0 {
+        eprintln!(
+            "{} data key(s) are still not under master key {current}: restart every server \
+             with the new key as ERPCRAFT_MASTER_KEY, then run this again. Keep \
+             ERPCRAFT_MASTER_KEY_PREVIOUS until it reports none left",
+            rotation.remaining
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+    println!("ERPCRAFT_MASTER_KEY_PREVIOUS can now be removed");
+    Ok(ExitCode::SUCCESS)
 }
 
 /// GET /healthz on the address the server binds, without curl: for a

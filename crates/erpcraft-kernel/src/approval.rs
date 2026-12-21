@@ -395,8 +395,8 @@ pub(crate) async fn request(
     let audit_id = new_id();
     sqlx::query(
         "INSERT INTO audit_log (id, user_id, command, input, outcome, error_code, error_message,
-             origin, acting_user_id)
-         VALUES ($1, $2, $3, $4, 'error', 'pending_approval', $5, $6, $7)",
+             origin, acting_user_id, token_id, token_name, acting_token_id, acting_token_name)
+         VALUES ($1, $2, $3, $4, 'error', 'pending_approval', $5, $6, $7, $8, $9, $10, $11)",
     )
     .bind(audit_id)
     .bind(actor.user_id)
@@ -408,6 +408,10 @@ pub(crate) async fn request(
     .bind(format!("sent for approval ({})", draft.point))
     .bind(origin.to_string())
     .bind(actor.acting_user_id())
+    .bind(crate::command::audit_tokens(actor).0)
+    .bind(crate::command::audit_tokens(actor).1)
+    .bind(crate::command::audit_tokens(actor).2)
+    .bind(crate::command::audit_tokens(actor).3)
     .execute(&mut *tx)
     .await?;
     sqlx::query(

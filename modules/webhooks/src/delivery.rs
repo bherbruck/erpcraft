@@ -4,6 +4,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use erpcraft_kernel::egress::{Entry, Policy};
+use erpcraft_kernel::secret::Secret;
 use erpcraft_kernel::{Error, Event, Kernel, Result, Subscriber, async_trait, new_id};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
@@ -63,7 +64,10 @@ struct Target {
     url: String,
     topics: Vec<String>,
     company_id: Option<Uuid>,
-    secret: String,
+    /// Sealed; opened into `secret` just before sending.
+    secret_sealed: String,
+    #[sqlx(skip)]
+    secret: Option<Secret>,
 }
 
 /// Why a request did not count as delivered.
@@ -141,7 +145,17 @@ impl Webhooks {
             .header("content-type", "application/json")
             .header("x-erpcraft-event", &event.topic)
             .header("x-erpcraft-delivery", event.id.to_string())
-            .header("x-erpcraft-signature", signature(&target.secret, body))
+            .header(
+                "x-erpcraft-signature",
+                signature(
+                    target
+                        .secret
+                        .as_ref()
+                        .map(Secret::expose)
+                        .unwrap_or_default(),
+                    body,
+                ),
+            )
             .body(body.to_vec())
             .send()
             .await
@@ -194,7 +208,7 @@ impl Subscriber for Webhooks {
     /// later, and then goes only to those that failed.
     async fn handle(&self, kernel: &Kernel, event: &Event) -> Result<()> {
         let targets: Vec<Target> = sqlx::query_as(
-            "SELECT w.id, w.name, w.url, w.topics, w.company_id, s.secret
+            "SELECT w.id, w.name, w.url, w.topics, w.company_id, s.secret_sealed
              FROM webhook w JOIN webhook_secret s ON s.webhook_id = w.id
              WHERE w.active AND NOT EXISTS (
                 SELECT 1 FROM webhook_delivery d
@@ -205,13 +219,21 @@ impl Subscriber for Webhooks {
         .fetch_all(kernel.pool())
         .await?;
         let company = company_of(&event.payload);
-        let targets: Vec<Target> = targets
+        let mut targets: Vec<Target> = targets
             .into_iter()
             .filter(|t| wants(&t.topics, &event.topic))
             .filter(|t| t.company_id.is_none() || t.company_id == company)
             .collect();
         if targets.is_empty() {
             return Ok(());
+        }
+        for target in &mut targets {
+            target.secret = Some(
+                kernel
+                    .secrets()
+                    .open(&crate::secret_context(target.id), &target.secret_sealed)
+                    .await?,
+            );
         }
         let policy = self.refresh(kernel).await?;
 

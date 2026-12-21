@@ -580,13 +580,21 @@ async fn the_secret_is_shown_once_and_recorded_nowhere() {
         assert!(!recorded.contains(secret), "{secret} was recorded");
     }
     assert!(!shown.contains("\"secret\""), "no such field: {shown}");
-    assert_eq!(
-        t.count(&format!(
-            "SELECT count(*) FROM webhook_secret WHERE secret = '{generated}'"
-        ))
-        .await,
-        1
+    // Kept sealed, and opens to the generated one.
+    let (webhook_id, sealed): (uuid::Uuid, String) =
+        sqlx::query_as("SELECT webhook_id, secret_sealed FROM webhook_secret")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert!(!sealed.contains(generated.as_str()));
+    let context = erpcraft_kernel::secret::SecretContext::new(
+        None,
+        "webhook_secret",
+        "secret_sealed",
+        webhook_id,
     );
+    let opened = t.kernel.secrets().open(&context, &sealed).await.unwrap();
+    assert_eq!(opened.expose(), generated);
     // The same idempotency key does not replay a command that handles
     // secrets: nothing of it was stored to replay.
     assert_eq!(
@@ -701,8 +709,23 @@ async fn a_webhook_cannot_point_into_the_private_network() {
         .execute(&t.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO webhook_secret VALUES ($1, 'a-secret-put-there-by-hand')")
+    let sealed = t
+        .kernel
+        .secrets()
+        .seal(
+            &erpcraft_kernel::secret::SecretContext::new(
+                None,
+                "webhook_secret",
+                "secret_sealed",
+                webhook_id,
+            ),
+            &erpcraft_kernel::secret::Secret::new("a-secret-put-there-by-hand"),
+        )
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO webhook_secret (webhook_id, secret_sealed) VALUES ($1, $2)")
         .bind(webhook_id)
+        .bind(sealed)
         .execute(&t.pool)
         .await
         .unwrap();

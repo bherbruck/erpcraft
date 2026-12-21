@@ -1,0 +1,20 @@
+[package]
+name = "erpcraft-connectors"
+description = "erpcraft connectors module: calls to systems outside, defined as data, with their health"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+erpcraft-kernel.workspace = true
+erpcraft-core.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true

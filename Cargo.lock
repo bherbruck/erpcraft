@@ -1355,6 +1355,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "erpcraft-connectors"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "erpcraft-core",
+ "erpcraft-kernel",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "erpcraft-core"
 version = "0.1.0"
 dependencies = [
@@ -1510,6 +1527,7 @@ name = "erpcraft-kernel"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "calamine",
  "chrono",
@@ -1797,6 +1815,7 @@ dependencies = [
  "erpcraft-collections",
  "erpcraft-comments",
  "erpcraft-commissions",
+ "erpcraft-connectors",
  "erpcraft-costing",
  "erpcraft-db",
  "erpcraft-edi",
@@ -1826,6 +1845,7 @@ dependencies = [
  "erpcraft-tasks",
  "erpcraft-tax",
  "erpcraft-webhooks",
+ "erpcraft-workforce",
  "flate2",
  "http-body-util",
  "jsonschema",
@@ -1915,6 +1935,18 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "erpcraft-workforce"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "erpcraft-kernel",
+ "serde",
+ "serde_json",
+ "sqlx",
  "uuid",
 ]
 

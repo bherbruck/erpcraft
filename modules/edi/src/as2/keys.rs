@@ -2,6 +2,8 @@
 //! loaded, rolled over. A private key is returned by nothing.
 
 use chrono::{DateTime, Utc};
+use erpcraft_kernel::Kernel;
+use erpcraft_kernel::secret::{Secret, SecretContext};
 use erpcraft_kernel::{
     Command, CommandSpec, Ctx, Error, JsonSchema, Result, async_trait, new_id, schemars,
 };
@@ -27,17 +29,35 @@ async fn make(as2_id: &str) -> Result<cert::Made> {
         .map_err(|e| Error::internal(e.to_string()))
 }
 
-async fn insert(conn: &mut PgConnection, transport_id: Uuid, made: &cert::Made) -> Result<Uuid> {
+/// Where one of our private keys is sealed.
+fn key_context(company: Uuid, key: Uuid) -> SecretContext {
+    SecretContext::new(Some(company), "edi_as2_key", "private_key_sealed", key)
+}
+
+async fn insert(
+    kernel: &Kernel,
+    conn: &mut PgConnection,
+    transport_id: Uuid,
+    company: Uuid,
+    made: &cert::Made,
+) -> Result<Uuid> {
     let id = new_id();
+    let sealed = kernel
+        .secrets()
+        .seal(
+            &key_context(company, id),
+            &Secret::new(made.key_pem.clone()),
+        )
+        .await?;
     sqlx::query(
-        "INSERT INTO edi_as2_key (id, transport_id, certificate, private_key, fingerprint,
-             not_after)
+        "INSERT INTO edi_as2_key (id, transport_id, certificate, private_key_sealed,
+             fingerprint, not_after)
          VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(id)
     .bind(transport_id)
     .bind(&made.certificate_pem)
-    .bind(&made.key_pem)
+    .bind(&sealed)
     .bind(cert::fingerprint(&made.certificate))
     .bind(cert::not_after(&made.certificate))
     .execute(&mut *conn)
@@ -47,8 +67,10 @@ async fn insert(conn: &mut PgConnection, transport_id: Uuid, made: &cert::Made) 
 
 /// Give a transport a key of ours if it has none in use.
 pub async fn ensure(
+    kernel: &Kernel,
     conn: &mut PgConnection,
     transport_id: Uuid,
+    company: Uuid,
     as2_id: Option<&str>,
 ) -> Result<()> {
     let has: bool = sqlx::query_scalar(
@@ -59,24 +81,37 @@ pub async fn ensure(
     .await?;
     if !has {
         let made = make(as2_id.unwrap_or("erpcraft")).await?;
-        insert(conn, transport_id, &made).await?;
+        insert(kernel, conn, transport_id, company, &made).await?;
     }
     Ok(())
 }
 
 /// Our keys in use, the newest first: it signs, every one decrypts.
-pub async fn ours(conn: &mut PgConnection, transport_id: Uuid) -> Result<Vec<OwnKey>> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT certificate, private_key FROM edi_as2_key
+pub async fn ours(
+    kernel: &Kernel,
+    conn: &mut PgConnection,
+    transport: &transport::Transport,
+) -> Result<Vec<OwnKey>> {
+    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT id, certificate, private_key_sealed FROM edi_as2_key
          WHERE transport_id = $1 AND retired_at IS NULL
          ORDER BY created_at DESC, id DESC",
     )
-    .bind(transport_id)
+    .bind(transport.id)
     .fetch_all(&mut *conn)
     .await?;
-    rows.iter()
-        .map(|(c, k)| OwnKey::from_pem(c, k).map_err(|e| Error::internal(e.to_string())))
-        .collect()
+    let mut keys = Vec::with_capacity(rows.len());
+    for (id, certificate, sealed) in rows {
+        let key = kernel
+            .secrets()
+            .open(&key_context(transport.company_id, id), &sealed)
+            .await?;
+        keys.push(
+            OwnKey::from_pem(&certificate, key.expose())
+                .map_err(|e| Error::internal(e.to_string()))?,
+        );
+    }
+    Ok(keys)
 }
 
 /// The partner's certificates from their PEM.
@@ -258,7 +293,7 @@ impl Command for Rotate {
         if cert::not_after(&made.certificate) <= Utc::now() {
             return Err(Error::field("certificate", "has expired"));
         }
-        let new = insert(&mut *ctx.conn, t.id, &made).await?;
+        let new = insert(ctx.kernel, &mut *ctx.conn, t.id, t.company_id, &made).await?;
         if input.retire_older {
             sqlx::query(
                 "UPDATE edi_as2_key SET retired_at = now()
@@ -274,9 +309,13 @@ impl Command for Rotate {
 }
 
 /// What `edi_transport.test` checks of an AS2 transport.
-pub async fn check(conn: &mut PgConnection, t: &transport::Transport) -> Result<()> {
+pub async fn check(
+    kernel: &Kernel,
+    conn: &mut PgConnection,
+    t: &transport::Transport,
+) -> Result<()> {
     super::client::check_target(t.as2_url.as_deref().unwrap_or("")).await?;
-    let ours = ours(conn, t.id).await?;
+    let ours = ours(kernel, conn, t).await?;
     let current = ours.first().ok_or_else(|| {
         Error::validation("we have no key for this transport: as2.rotate makes one")
     })?;

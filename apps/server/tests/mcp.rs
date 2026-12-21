@@ -625,10 +625,13 @@ async fn tools_describe_themselves_from_their_commands() {
             // A command that cannot be previewed (an export whose file
             // leaves the system, a retry that would run another command
             // for real) takes no preview.
-            let previewable = registry
-                .commands()
-                .find(|c| c.meta.tool_name() == name)
-                .is_none_or(|c| c.meta.previewable);
+            // `form.submit` is the one exception: its own `preview` input is
+            // passed on to the command the form runs.
+            let previewable = name == "form_submit"
+                || registry
+                    .commands()
+                    .find(|c| c.meta.tool_name() == name)
+                    .is_none_or(|c| c.meta.previewable);
             if previewable {
                 assert_eq!(properties["preview"]["type"], "boolean", "{name}");
             } else {

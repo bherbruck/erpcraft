@@ -53,6 +53,10 @@ const MIN_PASSWORD_LEN: usize = 10;
 pub struct AuthModule;
 
 impl Module for AuthModule {
+    fn secret_columns(&self) -> Vec<erpcraft_kernel::secret::SecretColumn> {
+        sso::secret_columns()
+    }
+
     fn catalogues(&self) -> Vec<(&'static str, &'static str)> {
         erpcraft_kernel::catalogues!()
     }
@@ -82,6 +86,11 @@ impl Module for AuthModule {
                 version: 4,
                 name: "service_tokens",
                 sql: include_str!("../migrations/0004_service_tokens.sql"),
+            },
+            Migration {
+                version: 5,
+                name: "sealed_secrets",
+                sql: include_str!("../migrations/0005_sealed_secrets.sql"),
             },
         ]
     }
@@ -353,9 +362,10 @@ impl Authenticator for TokenAuthenticator {
         // With the token, whether the provider it came through, if any, is
         // trusted for administrators now. A provider renamed or deleted
         // since is not.
-        let row: Option<(Uuid, Uuid, Option<Vec<String>>, Option<String>, bool)> = sqlx::query_as(
+        type TokenRow = (Uuid, Uuid, Option<Vec<String>>, Option<String>, bool, String);
+        let row: Option<TokenRow> = sqlx::query_as(
             "SELECT t.id, t.user_id, t.scopes, t.signed_in_with,
-                    COALESCE(p.trusted_for_admins, false)
+                    COALESCE(p.trusted_for_admins, false), t.name
              FROM api_token t
              LEFT JOIN sso_provider p ON t.signed_in_with = 'sso:' || p.slug
              WHERE t.token_hash = $1 AND t.expires_at > now()",
@@ -363,10 +373,16 @@ impl Authenticator for TokenAuthenticator {
         .bind(hash_token(token))
         .fetch_optional(kernel.pool())
         .await?;
-        let Some((token_id, user_id, scopes, signed_in_with, trusted)) = row else {
+        let Some((token_id, user_id, scopes, signed_in_with, trusted, token_name)) = row else {
             return Err(Error::Unauthorized);
         };
         let mut actor = authz::load_actor(kernel.pool(), user_id, scopes).await?;
+        // Which token, for the audit log: an app or a device acting for its
+        // user is told apart from the user's own sign-in by it.
+        actor.token = Some(authz::TokenRef {
+            id: token_id,
+            name: token_name,
+        });
         // When the token was last used, to within the hour: a write at most
         // once an hour per token, not on every request.
         sqlx::query(

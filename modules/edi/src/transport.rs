@@ -34,6 +34,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::segment::MAX_BYTES;
+use erpcraft_kernel::secret::{Secret as KernelSecret, SecretContext};
 use sftp::{Endpoint, Mailbox, Secret};
 
 /// One permission for everything about transports, held for all
@@ -96,24 +97,35 @@ pub(crate) fn allow_private() -> bool {
 }
 
 /// Where and as whom to connect, with the secret on record.
-async fn endpoint(conn: &mut PgConnection, transport: &Transport) -> Result<Endpoint> {
+async fn endpoint(
+    kernel: &Kernel,
+    conn: &mut PgConnection,
+    transport: &Transport,
+) -> Result<Endpoint> {
     if transport.kind != "sftp" {
         return Err(Error::validation(format!(
             "transport {} is {}: only an sftp transport connects",
             transport.code, transport.kind
         )));
     }
-    let secret: Option<(String, String)> =
-        sqlx::query_as("SELECT kind, secret FROM edi_transport_secret WHERE transport_id = $1")
-            .bind(transport.id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let Some((kind, secret)) = secret else {
+    let secret: Option<(String, String)> = sqlx::query_as(
+        "SELECT kind, secret_sealed FROM edi_transport_secret WHERE transport_id = $1",
+    )
+    .bind(transport.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((kind, sealed)) = secret else {
         return Err(Error::validation(format!(
             "transport {} has no password or key: set one with edi_transport.set_secret",
             transport.code
         )));
     };
+    let secret = kernel
+        .secrets()
+        .open(&secret_context(transport.company_id, transport.id), &sealed)
+        .await?
+        .expose()
+        .to_owned();
     Ok(Endpoint {
         host: transport.host.clone().unwrap_or_default(),
         port: u16::try_from(transport.port).unwrap_or(22),
@@ -247,7 +259,7 @@ impl Command for Poll {
                 transport.code
             )));
         }
-        let endpoint = endpoint(&mut *ctx.conn, &transport).await?;
+        let endpoint = endpoint(ctx.kernel, &mut *ctx.conn, &transport).await?;
         let outcome = fetch(ctx, &transport, &endpoint).await;
         let (polled, error) = match outcome {
             Ok(polled) => (polled, None),
@@ -486,7 +498,7 @@ impl Command for SendPending {
         let mailbox = if transport.kind == "as2" {
             None
         } else {
-            let endpoint = endpoint(&mut *ctx.conn, &transport).await?;
+            let endpoint = endpoint(ctx.kernel, &mut *ctx.conn, &transport).await?;
             let mailbox = Mailbox::connect(&endpoint).await;
             if let Err(error) = &mailbox {
                 sent.error = Some(error.to_string());
@@ -505,7 +517,7 @@ impl Command for SendPending {
                 Some(Err(error)) => Err(Error::validation(error.to_string())),
                 None => {
                     match crate::as2::client::send(
-                        ctx.kernel.pool(),
+                        ctx.kernel,
                         &mut *ctx.conn,
                         &transport,
                         id,
@@ -701,14 +713,14 @@ impl Command for Test {
             error: None,
         };
         if transport.kind == "as2" {
-            match crate::as2::keys::check(&mut *ctx.conn, &transport).await {
+            match crate::as2::keys::check(ctx.kernel, &mut *ctx.conn, &transport).await {
                 Ok(()) => tested.ok = true,
                 Err(error) => tested.error = Some(error.to_string()),
             }
             return Ok(tested);
         }
         let tried = async {
-            let endpoint = endpoint(&mut *ctx.conn, &transport).await?;
+            let endpoint = endpoint(ctx.kernel, &mut *ctx.conn, &transport).await?;
             let mailbox = Mailbox::connect(&endpoint).await?;
             let inbound = mailbox.list(&transport.inbound_dir).await?;
             let outbound = mailbox.list(&transport.outbound_dir).await?;
@@ -994,7 +1006,14 @@ impl Command for Save {
         ctx.touch("edi_transport", id);
         if kind == "as2" {
             // A transport of ours needs a key of ours: made with it.
-            crate::as2::keys::ensure(&mut *ctx.conn, id, as2.our_as2_id.as_deref()).await?;
+            crate::as2::keys::ensure(
+                ctx.kernel,
+                &mut *ctx.conn,
+                id,
+                company_id,
+                as2.our_as2_id.as_deref(),
+            )
+            .await?;
         }
         match input.secret {
             Some(secret) => {
@@ -1003,7 +1022,7 @@ impl Command for Save {
                     Some("key") => "private_key",
                     Some(_) => return Err(Error::field("auth_method", "is password or key")),
                 };
-                store_secret(&mut *ctx.conn, id, Some(kind), &secret).await?
+                store_secret(ctx, id, company_id, Some(kind), &secret).await?
             }
             None if moved => {
                 sqlx::query("DELETE FROM edi_transport_secret WHERE transport_id = $1")
@@ -1107,9 +1126,20 @@ async fn check_host(host: &str, port: i32) -> Result<()> {
     Ok(())
 }
 
+/// Where a transport's password or key is sealed.
+fn secret_context(company: Uuid, transport: Uuid) -> SecretContext {
+    SecretContext::new(
+        Some(company),
+        "edi_transport_secret",
+        "secret_sealed",
+        transport,
+    )
+}
+
 async fn store_secret(
-    conn: &mut PgConnection,
+    ctx: &mut Ctx<'_>,
     id: Uuid,
+    company: Uuid,
     kind: Option<&str>,
     secret: &str,
 ) -> Result<()> {
@@ -1126,15 +1156,20 @@ async fn store_secret(
             "is not an unencrypted private key in OpenSSH format",
         ));
     }
+    let sealed = ctx
+        .kernel
+        .secrets()
+        .seal(&secret_context(company, id), &KernelSecret::new(secret))
+        .await?;
     sqlx::query(
-        "INSERT INTO edi_transport_secret (transport_id, kind, secret) VALUES ($1, $2, $3)
+        "INSERT INTO edi_transport_secret (transport_id, kind, secret_sealed) VALUES ($1, $2, $3)
          ON CONFLICT (transport_id) DO UPDATE SET kind = EXCLUDED.kind,
-             secret = EXCLUDED.secret, updated_at = now()",
+             secret_sealed = EXCLUDED.secret_sealed, secret_legacy = NULL, updated_at = now()",
     )
     .bind(id)
     .bind(kind)
-    .bind(secret)
-    .execute(&mut *conn)
+    .bind(sealed)
+    .execute(&mut *ctx.conn)
     .await?;
     Ok(())
 }
@@ -1173,8 +1208,15 @@ impl Command for SetSecret {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: SecretInput) -> Result<Value> {
         ctx.actor.require_global(MANAGE)?;
-        load(&mut *ctx.conn, input.id).await?;
-        store_secret(&mut *ctx.conn, input.id, Some(&input.kind), &input.secret).await?;
+        let transport = load(&mut *ctx.conn, input.id).await?;
+        store_secret(
+            ctx,
+            input.id,
+            transport.company_id,
+            Some(&input.kind),
+            &input.secret,
+        )
+        .await?;
         ctx.touch("edi_transport", input.id);
         view(&mut *ctx.conn, input.id).await
     }

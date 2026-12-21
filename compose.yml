@@ -4,6 +4,8 @@ services:
     image: postgres:17-alpine
     # Each integration test uses its own database and pool.
     command: postgres -c max_connections=300
+    # Parallel tests need more than Docker's 64 MB of shared memory.
+    shm_size: 1g
     environment:
       POSTGRES_USER: erpcraft
       POSTGRES_PASSWORD: erpcraft

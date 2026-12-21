@@ -55,6 +55,12 @@ pub mod bundle;
 pub mod report_view;
 pub mod tabular;
 pub mod import;
+pub mod secret;
+pub mod screen;
+pub mod form;
+pub mod home;
+pub mod block;
+pub mod link_name;
 
 use std::sync::Arc;
 
@@ -87,6 +93,8 @@ pub struct Kernel {
     custom_fields: Arc<custom_field::Cache>,
     /// The rate, concurrency and address limits of client policies.
     gate: Arc<authz::Gate>,
+    /// The secret store: master keys and opened data keys.
+    secrets: Arc<secret::Secrets>,
 }
 
 impl Kernel {
@@ -96,6 +104,7 @@ impl Kernel {
             pool,
             modules: vec![Box::new(builtin::KernelModule)],
             trusted_proxies: None,
+            master_keys: None,
         }
     }
 
@@ -105,6 +114,11 @@ impl Kernel {
 
     pub fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    /// The secret store. See [`secret`].
+    pub fn secrets(&self) -> &secret::Secrets {
+        &self.secrets
     }
 
     /// Resolve a credential to the actor it belongs to, using the
@@ -127,6 +141,10 @@ impl Kernel {
         custom_field::add_columns(self).await?;
         self.tables.clear();
         custom_field::load(self).await?;
+        // Every data key must open with the master keys given; then what
+        // modules stored as plain text before is sealed.
+        self.secrets.check().await?;
+        self.secrets.seal_legacy().await?;
         Ok(applied)
     }
 
@@ -190,6 +208,8 @@ pub struct KernelBuilder {
     modules: Vec<Box<dyn Module>>,
     /// `None`: as `ERPCRAFT_TRUSTED_PROXIES` says.
     trusted_proxies: Option<Vec<ipnet::IpNet>>,
+    /// `None`: as `ERPCRAFT_MASTER_KEY` and the variables beside it say.
+    master_keys: Option<secret::MasterKeys>,
 }
 
 impl KernelBuilder {
@@ -206,6 +226,13 @@ impl KernelBuilder {
         self
     }
 
+    /// The master keys that wrap the data keys of secrets, in place of
+    /// what the environment says (see [`secret`]).
+    pub fn master_keys(mut self, keys: secret::MasterKeys) -> Self {
+        self.master_keys = Some(keys);
+        self
+    }
+
     pub fn build(self) -> Result<Kernel> {
         let trusted = match self.trusted_proxies {
             Some(networks) => networks,
@@ -214,8 +241,23 @@ impl KernelBuilder {
                 Err(_) => Vec::new(),
             },
         };
+        let master_keys = match self.master_keys {
+            Some(keys) => keys,
+            None => secret::MasterKeys::from_env()?,
+        };
+        let secret_columns = self
+            .modules
+            .iter()
+            .flat_map(|m| m.secret_columns())
+            .collect();
+        let secrets = Arc::new(secret::Secrets::new(
+            self.pool.clone(),
+            master_keys,
+            secret_columns,
+        ));
         Ok(Kernel {
             pool: self.pool,
+            secrets,
             registry: Arc::new(Registry::build(self.modules)?),
             tables: Arc::default(),
             custom_fields: Arc::default(),

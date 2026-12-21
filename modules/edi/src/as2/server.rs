@@ -280,7 +280,7 @@ async fn message(
     }
 
     let mut conn = kernel.pool().acquire().await?;
-    let ours = keys::ours(&mut conn, t.id).await?;
+    let ours = keys::ours(kernel, &mut conn, t).await?;
     let theirs = keys::theirs(t.their_certificate.as_deref().unwrap_or(""))?;
     drop(conn);
     let opened = unpack(

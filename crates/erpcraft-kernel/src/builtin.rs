@@ -215,6 +215,26 @@ impl Module for KernelModule {
                 name: "import_hardening",
                 sql: include_str!("../migrations/0037_import_hardening.sql"),
             },
+            Migration {
+                version: 39,
+                name: "golive",
+                sql: include_str!("../migrations/0039_golive.sql"),
+            },
+            Migration {
+                version: 40,
+                name: "bundle_update_remove",
+                sql: include_str!("../migrations/0040_bundle_update_remove.sql"),
+            },
+            Migration {
+                version: 41,
+                name: "surfaces",
+                sql: include_str!("../migrations/0041_surfaces.sql"),
+            },
+            Migration {
+                version: 38,
+                name: "secret_store",
+                sql: include_str!("../migrations/0038_secret_store.sql"),
+            },
         ]
     }
 
@@ -250,6 +270,15 @@ impl Module for KernelModule {
                     )
                     .required()
                     .immutable(),
+                )
+                // A company to rehearse a cutover in: see import.practice_wipe.
+                .field(
+                    FieldMeta::new("practice", "Practice company", FieldType::Bool)
+                        .immutable()
+                        .help(
+                            "Set when the company is created to rehearse a cutover in: \
+                             import.practice_wipe empties it, and only it.",
+                        ),
                 )
                 .field(created())
                 .order_by(&["code"])
@@ -411,6 +440,10 @@ impl Module for KernelModule {
         commands.extend(crate::record_type::commands());
         commands.extend(crate::bundle::commands());
         commands.extend(crate::import::commands());
+        commands.extend(crate::screen::commands());
+        commands.extend(crate::form::commands());
+        commands.extend(crate::home::commands());
+        commands.extend(crate::link_name::commands());
         commands
     }
 
@@ -435,6 +468,10 @@ impl Module for KernelModule {
 
     fn report_views(&self) -> Vec<crate::report_view::ReportView> {
         crate::report_view::kernel_views()
+    }
+
+    fn secret_columns(&self) -> Vec<crate::secret::SecretColumn> {
+        vec![crate::route::SECRET_COLUMN]
     }
 }
 
@@ -582,6 +619,8 @@ impl Command for Describe {
                     .as_deref()
                     .is_none_or(|m| module_of(resource).as_deref() == Some(m))
             });
+        description.screens =
+            crate::screen::describe(registry, ctx.actor, input.module.as_deref());
         let access = Access::of(ctx.kernel.registry(), ctx.actor, &description);
         let mut out = serde_json::to_value(Described {
             description,

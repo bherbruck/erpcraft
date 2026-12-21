@@ -160,6 +160,21 @@ pub trait Module: Send + Sync + 'static {
     fn report_views(&self) -> Vec<crate::report_view::ReportView> {
         vec![]
     }
+
+    /// The module's columns that held secrets as plain text before they
+    /// were sealed: what they still hold is sealed at startup. See
+    /// [`crate::secret::SecretColumn`].
+    fn secret_columns(&self) -> Vec<crate::secret::SecretColumn> {
+        vec![]
+    }
+
+    /// Touch screens the module ships outside the admin layout (a kiosk, a
+    /// station, a wall board), as declarative specs: listed in
+    /// `meta.describe` to those who may open them, opened with
+    /// `screen.open`. See [`crate::screen`].
+    fn screens(&self) -> Vec<crate::screen::ScreenSpec> {
+        vec![]
+    }
 }
 
 /// See [`Module::owned_resources`]: a table of the module's own, and the
@@ -1156,6 +1171,9 @@ pub struct Description {
     /// tools read with the database role `erpcraft_report`, with their
     /// columns. See [`crate::report_view`].
     pub report_views: Vec<crate::report_view::ReportView>,
+    /// The modules' touch screens the caller may open, each at its route
+    /// `/screens/<module>/<id>`. See [`crate::screen`].
+    pub screens: Vec<crate::screen::ScreenMeta>,
 }
 
 /// A ledger as an interface sees it.
@@ -1198,6 +1216,8 @@ pub struct Registry {
     owned_resources: BTreeMap<&'static str, (&'static str, OwnedResource)>,
     /// The views of the reporting contract, by qualified name.
     report_views: BTreeMap<String, crate::report_view::ReportView>,
+    /// The modules' touch screens, with the module of each.
+    screens: Vec<(&'static str, crate::screen::ScreenSpec)>,
 }
 
 pub(crate) fn is_ident(s: &str) -> bool {
@@ -1235,6 +1255,7 @@ impl Registry {
             routes: vec![],
             owned_resources: BTreeMap::new(),
             report_views: BTreeMap::new(),
+            screens: vec![],
         };
         let mut seen = BTreeSet::new();
 
@@ -1422,6 +1443,22 @@ impl Registry {
                     )));
                 }
                 reg.routes.push((name, route));
+            }
+            for screen in module.screens() {
+                screen
+                    .check()
+                    .map_err(|why| bad(format!("module '{name}': {why}")))?;
+                if reg
+                    .screens
+                    .iter()
+                    .any(|(m, s)| *m == name && s.id == screen.id)
+                {
+                    return Err(bad(format!(
+                        "module '{name}' declares the screen '{}' twice",
+                        screen.id
+                    )));
+                }
+                reg.screens.push((name, screen));
             }
             for owned in module.owned_resources() {
                 for ident in [owned.name, owned.table, owned.company_column] {
@@ -1962,12 +1999,19 @@ impl Registry {
                 .filter(|v| keep(&v.module))
                 .cloned()
                 .collect(),
+            // Only those the caller may open; `meta.describe` fills them in.
+            screens: Vec::new(),
         }
     }
 
     /// The views of the reporting contract, by qualified name.
     pub fn report_views(&self) -> impl Iterator<Item = &crate::report_view::ReportView> {
         self.report_views.values()
+    }
+
+    /// The modules' touch screens, with the module of each.
+    pub fn screens(&self) -> impl Iterator<Item = (&'static str, &crate::screen::ScreenSpec)> {
+        self.screens.iter().map(|(m, s)| (*m, s))
     }
 
     /// The modules' HTTP routes, with the module of each.

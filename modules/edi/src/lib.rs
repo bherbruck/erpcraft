@@ -81,6 +81,26 @@ pub fn syntax_of(bytes: &[u8]) -> Option<Syntax> {
 pub struct EdiModule;
 
 impl Module for EdiModule {
+    fn secret_columns(&self) -> Vec<erpcraft_kernel::secret::SecretColumn> {
+        let company = "(SELECT t.company_id FROM edi_transport t WHERE t.id = transport_id)";
+        vec![
+            erpcraft_kernel::secret::SecretColumn {
+                table: "edi_transport_secret",
+                legacy: "secret_legacy",
+                sealed: "secret_sealed",
+                row: "transport_id",
+                company,
+            },
+            erpcraft_kernel::secret::SecretColumn {
+                table: "edi_as2_key",
+                legacy: "private_key_legacy",
+                sealed: "private_key_sealed",
+                row: "id",
+                company,
+            },
+        ]
+    }
+
     fn catalogues(&self) -> Vec<(&'static str, &'static str)> {
         erpcraft_kernel::catalogues!()
     }
@@ -143,6 +163,11 @@ impl Module for EdiModule {
                 version: 10,
                 name: "as2",
                 sql: include_str!("../migrations/0010_as2.sql"),
+            },
+            Migration {
+                version: 11,
+                name: "sealed_secrets",
+                sql: include_str!("../migrations/0011_sealed_secrets.sql"),
             },
         ]
     }

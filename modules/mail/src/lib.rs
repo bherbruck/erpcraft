@@ -9,12 +9,14 @@
 //! up to [`MAX_ATTEMPTS`]. Who may send what is the company's policy
 //! [`SEND`]; by default a draft is not sent.
 //!
-//! The server's password is set with `smtp_settings.set`, kept in a table
+//! The server's password is set with `smtp_settings.set`, sealed (see
+//! `erpcraft_kernel::secret`) in a table
 //! of its own and never returned.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use erpcraft_kernel::secret::{Secret, SecretColumn, SecretContext};
 use erpcraft_kernel::{
     Command, CommandSpec, Ctx, DynCommand, Error, Event, JsonSchema, Kernel, Migration, Module,
     PolicyPoint, Result, Subscriber, async_trait, command, document, new_id, schemars,
@@ -119,6 +121,16 @@ async fn check_server(
 }
 
 impl Module for MailModule {
+    fn secret_columns(&self) -> Vec<SecretColumn> {
+        vec![SecretColumn {
+            table: "smtp_secret",
+            legacy: "password_legacy",
+            sealed: "password_sealed",
+            row: "company_id",
+            company: "company_id",
+        }]
+    }
+
     fn catalogues(&self) -> Vec<(&'static str, &'static str)> {
         erpcraft_kernel::catalogues!()
     }
@@ -152,6 +164,11 @@ impl Module for MailModule {
                 version: 4,
                 name: "notice_sender",
                 sql: include_str!("../migrations/0004_notice_sender.sql"),
+            },
+            Migration {
+                version: 5,
+                name: "sealed_password",
+                sql: include_str!("../migrations/0005_sealed_password.sql"),
             },
         ]
     }
@@ -227,7 +244,7 @@ struct SettingsInput {
     security: Option<String>,
     /// The user name to sign in with.
     username: Option<String>,
-    /// The password. Kept as given, never returned. Left out: the one on
+    /// The password. Kept sealed, never returned. Left out: the one on
     /// record stays, unless the host, port, user or security changes,
     /// which clears it; empty: none.
     #[schemars(extend("writeOnly" = true))]
@@ -400,12 +417,18 @@ impl Command for SetSettings {
                     .await?;
             }
             Some(p) => {
+                let sealed = ctx
+                    .kernel
+                    .secrets()
+                    .seal(&password_context(input.company_id), &Secret::new(p))
+                    .await?;
                 sqlx::query(
-                    "INSERT INTO smtp_secret (company_id, password) VALUES ($1, $2)
-                     ON CONFLICT (company_id) DO UPDATE SET password = EXCLUDED.password",
+                    "INSERT INTO smtp_secret (company_id, password_sealed) VALUES ($1, $2)
+                     ON CONFLICT (company_id) DO UPDATE
+                         SET password_sealed = EXCLUDED.password_sealed, password_legacy = NULL",
                 )
                 .bind(input.company_id)
-                .bind(p)
+                .bind(sealed)
                 .execute(&mut *ctx.conn)
                 .await?;
             }
@@ -909,12 +932,51 @@ struct Server {
     port: i32,
     security: String,
     username: Option<String>,
-    password: Option<String>,
+    /// Sealed; opened into `password` by [`load_server`].
+    password_sealed: Option<String>,
+    #[sqlx(skip)]
+    password: Option<Secret>,
     from_address: String,
     from_name: Option<String>,
     reply_to: Option<String>,
     bcc: Option<String>,
     company: String,
+}
+
+/// Where a company's SMTP password is sealed.
+fn password_context(company: Uuid) -> SecretContext {
+    SecretContext::new(Some(company), "smtp_secret", "password_sealed", company)
+}
+
+/// A company's SMTP server, with its password opened. The reason as text
+/// when it cannot be read.
+async fn load_server(
+    kernel: &Kernel,
+    company: Uuid,
+) -> std::result::Result<Option<Server>, String> {
+    let server: Option<Server> = sqlx::query_as(
+        "SELECT s.host, s.port, s.security, s.username, x.password_sealed, s.from_address,
+                s.from_name, s.reply_to, s.bcc, c.name AS company
+         FROM smtp_settings s JOIN company c ON c.id = s.company_id
+         LEFT JOIN smtp_secret x ON x.company_id = s.company_id
+         WHERE s.company_id = $1",
+    )
+    .bind(company)
+    .fetch_optional(kernel.pool())
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(mut server) = server else {
+        return Ok(None);
+    };
+    server.password = kernel
+        .secrets()
+        .open_optional(
+            &password_context(company),
+            server.password_sealed.as_deref(),
+        )
+        .await
+        .map_err(|_| "the stored password could not be opened".to_owned())?;
+    Ok(Some(server))
 }
 
 /// Hands the messages `document.send` recorded to their company's server.
@@ -1002,17 +1064,7 @@ async fn send(
     outgoing: &Outgoing,
     allow_private: bool,
 ) -> std::result::Result<(), String> {
-    let server: Option<Server> = sqlx::query_as(
-        "SELECT s.host, s.port, s.security, s.username, x.password, s.from_address,
-                s.from_name, s.reply_to, s.bcc, c.name AS company
-         FROM smtp_settings s JOIN company c ON c.id = s.company_id
-         LEFT JOIN smtp_secret x ON x.company_id = s.company_id
-         WHERE s.company_id = $1",
-    )
-    .bind(outgoing.company_id)
-    .fetch_optional(kernel.pool())
-    .await
-    .map_err(|e| e.to_string())?;
+    let server = load_server(kernel, outgoing.company_id).await?;
     let server = server.ok_or("the company has no email settings")?;
     let mailbox = |text: &str| -> std::result::Result<Mailbox, String> {
         text.parse::<lettre::Address>()
@@ -1077,7 +1129,7 @@ async fn transmit(
     .timeout(Some(TIMEOUT));
     let transport = match (&server.username, &server.password) {
         (Some(user), Some(password)) if server.security != "none" => {
-            transport.credentials(Credentials::new(user.clone(), password.clone()))
+            transport.credentials(Credentials::new(user.clone(), password.expose().to_owned()))
         }
         _ => transport,
     }

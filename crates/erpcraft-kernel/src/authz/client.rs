@@ -634,6 +634,7 @@ mod tests {
             principal: Principal::default(),
             client: None,
             acting: None,
+            token: None,
         }
     }
 

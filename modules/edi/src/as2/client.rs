@@ -152,10 +152,10 @@ pub enum Outcome {
 pub struct Retry(pub String);
 
 /// Send one interchange's bytes to the transport's partner. The record of
-/// the message is committed on its own (`pool`) before the POST, so that
+/// the message is committed on its own (on a pooled connection) before the POST, so that
 /// an asynchronous receipt that comes back at once finds it.
 pub async fn send(
-    pool: &sqlx::PgPool,
+    kernel: &erpcraft_kernel::Kernel,
     conn: &mut PgConnection,
     t: &Transport,
     interchange_id: Uuid,
@@ -168,7 +168,7 @@ pub async fn send(
         Some(Err(e)) => return Ok(Err(Retry(e.to_string()))),
         None => return Err(Error::validation("the AS2 transport has no URL")),
     };
-    let ours = keys::ours(conn, t.id).await?;
+    let ours = keys::ours(kernel, conn, t).await?;
     let theirs = keys::theirs(t.their_certificate.as_deref().unwrap_or(""))?;
     let digest = t
         .sign_algorithm
@@ -262,7 +262,7 @@ pub async fn send(
     } else {
         "not_requested"
     })
-    .execute(pool)
+    .execute(kernel.pool())
     .await?;
     let response = match request.body(packed.outer.body).send().await {
         Ok(r) => r,

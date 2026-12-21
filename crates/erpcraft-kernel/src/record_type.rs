@@ -438,11 +438,12 @@ struct TypeRow {
     number_prefix: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    archived_at: Option<DateTime<Utc>>,
 }
 
 const TYPE_COLUMNS: &str = "id, name, namespace, label, plural, description, scope,
     display_fields, search_fields, states, transitions, initial_state, unique_rules,
-    number_prefix, created_at, updated_at";
+    number_prefix, created_at, updated_at, archived_at";
 
 /// A record type as the server holds it.
 #[derive(Debug, Clone)]
@@ -463,6 +464,9 @@ pub struct RecordType {
     pub number_prefix: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Set when a bundle that added it was removed: its records are read
+    /// as before, and none is made, changed or deleted.
+    pub archived_at: Option<DateTime<Utc>>,
 }
 
 impl RecordType {
@@ -488,6 +492,18 @@ impl RecordType {
             number_prefix: row.number_prefix,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            archived_at: row.archived_at,
+        }
+    }
+
+    /// Refuse a change to a record of an archived type.
+    fn writable(&self) -> Result<()> {
+        match self.archived_at {
+            Some(_) => Err(Error::state(format!(
+                "the record type '{}' is archived: its records are kept and can be read, and                  none is made, changed or deleted",
+                self.name
+            ))),
+            None => Ok(()),
         }
     }
 
@@ -922,6 +938,13 @@ async fn convert(ctx: &mut Ctx<'_>, name: &str, def: &FieldDef, to: &FieldSpec) 
     .bind(&def.name)
     .fetch_all(&mut *ctx.conn)
     .await?;
+    if !values.is_empty() && (def.kind == Kind::File) != (to.kind == Kind::File) {
+        return Err(Error::validation(format!(
+            "{} records hold values for it, and a file field holds attachments only; add a \
+             new field instead",
+            values.len()
+        )));
+    }
     if !values.is_empty() && (def.kind == Kind::Computed || to.kind == Kind::Computed) {
         return Err(Error::validation(format!(
             "{} records hold values for it, and a computed field stores none; add a new field \
@@ -1223,7 +1246,10 @@ fn present(actor: &Actor, ty: &RecordType, fields: &[Arc<FieldDef>], raw: Raw) -
 /// Blank the links of stored rows that name records the reader may not
 /// read, before they are presented.
 async fn hide_links(ctx: &mut Ctx<'_>, fields: &[Arc<FieldDef>], rows: &mut [Raw]) -> Result<()> {
-    if !fields.iter().any(|f| f.kind == Kind::Link) {
+    if !fields
+        .iter()
+        .any(|f| matches!(f.kind, Kind::Link | Kind::File))
+    {
         return Ok(());
     }
     let mut maps: Vec<&mut Map<String, Value>> = rows
@@ -1489,6 +1515,7 @@ impl Command for RecordCreate {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: CreateInput) -> Result<Value> {
         let ty = named(ctx, &input.ty).await?;
+        ty.writable()?;
         let company = match (ty.scope, input.company_id) {
             (Scope::Company, Some(company)) => Some(company),
             (Scope::Company, None) => return Err(Error::field("company_id", "is required")),
@@ -1840,6 +1867,7 @@ impl Command for RecordUpdate {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: UpdateRecordInput) -> Result<Value> {
         let ty = named(ctx, &input.ty).await?;
+        ty.writable()?;
         let current = for_change(ctx, &ty, input.id, "update", input.version).await?;
         if let Some(state) = current.state.as_deref().and_then(|s| ty.state(s))
             && !state.editable
@@ -1946,6 +1974,7 @@ impl Command for RecordDelete {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: DeleteInput) -> Result<Value> {
         let ty = named(ctx, &input.ty).await?;
+        ty.writable()?;
         let current = for_change(ctx, &ty, input.id, "delete", input.version).await?;
         ctx.touch(&ty.name, current.id);
         ask_policy(
@@ -2000,6 +2029,7 @@ impl Command for RecordTransition {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: TransitionInput) -> Result<Value> {
         let ty = named(ctx, &input.ty).await?;
+        ty.writable()?;
         let current = for_change(ctx, &ty, input.id, "transition", input.version).await?;
         let from = current.state.clone().unwrap_or_default();
         if from == input.to {
@@ -2086,6 +2116,9 @@ pub struct RecordTypeView {
     pub events: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Set when it was archived (a bundle that added it was removed): its
+    /// records are read as before, and none is made, changed or deleted.
+    pub archived_at: Option<DateTime<Utc>>,
 }
 
 async fn view(ctx: &mut Ctx<'_>, ty: RecordType) -> Result<RecordTypeView> {
@@ -2114,7 +2147,28 @@ async fn view(ctx: &mut Ctx<'_>, ty: RecordType) -> Result<RecordTypeView> {
         number_prefix: ty.number_prefix,
         created_at: ty.created_at,
         updated_at: ty.updated_at,
+        archived_at: ty.archived_at,
     })
+}
+
+/// Archive a type, or bring an archived one back (`archived` false): what
+/// removing a bundle that added it does, and applying one again undoes.
+/// Its records and fields stay as they are. The caller's right to was
+/// checked.
+pub(crate) async fn set_archived(ctx: &mut Ctx<'_>, name: &str, archived: bool) -> Result<()> {
+    sqlx::query(
+        "UPDATE record_type
+         SET archived_at = CASE WHEN $2 THEN coalesce(archived_at, now()) END,
+             archived_by = CASE WHEN $2 THEN coalesce(archived_by, $3) END,
+             updated_at = now()
+         WHERE name = $1 AND (archived_at IS NOT NULL) <> $2",
+    )
+    .bind(name)
+    .bind(archived)
+    .bind(ctx.actor.user_id)
+    .execute(&mut *ctx.conn)
+    .await?;
+    Ok(())
 }
 
 /// Whether the actor may see a type's definition: they manage types, or

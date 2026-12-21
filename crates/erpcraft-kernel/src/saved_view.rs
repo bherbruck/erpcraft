@@ -59,6 +59,8 @@ pub enum ViewType {
     Board,
     /// Records on the days of a date field.
     Calendar,
+    /// A card per record with its picture: the file of `image_field`.
+    Gallery,
 }
 
 impl ViewType {
@@ -67,6 +69,7 @@ impl ViewType {
             ViewType::Table => "table",
             ViewType::Board => "board",
             ViewType::Calendar => "calendar",
+            ViewType::Gallery => "gallery",
         }
     }
 
@@ -74,6 +77,7 @@ impl ViewType {
         match text {
             "board" => ViewType::Board,
             "calendar" => ViewType::Calendar,
+            "gallery" => ViewType::Gallery,
             _ => ViewType::Table,
         }
     }
@@ -102,6 +106,10 @@ pub struct Definition {
     /// For a calendar: the date field records are placed by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date_field: Option<String>,
+    /// For a gallery: the file field (`custom.<name>`) whose picture each
+    /// card shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_field: Option<String>,
 }
 
 /// A saved view as callers see it.
@@ -164,6 +172,8 @@ impl Row {
 enum Shape {
     Date,
     State,
+    /// A file field: what a gallery shows.
+    File,
     Other,
 }
 
@@ -227,18 +237,19 @@ async fn fields_of(ctx: &mut Ctx<'_>, resource: &str) -> Result<BTreeMap<String,
         ));
     }
     for def in defs.shown(resource, None) {
-        let shape = if def.kind == Kind::Date {
-            Shape::Date
-        } else {
-            Shape::Other
+        let shape = match def.kind {
+            Kind::Date => Shape::Date,
+            Kind::File => Shape::File,
+            _ => Shape::Other,
         };
         fields.insert(def.path(), shape);
     }
     Ok(fields)
 }
 
-/// Check what a view names against its list.
-async fn check(
+/// Check what a view names against its list, and complete it as it is
+/// kept (a board's `group_by` is its state field).
+pub(crate) async fn check(
     ctx: &mut Ctx<'_>,
     resource: &str,
     view_type: ViewType,
@@ -328,10 +339,47 @@ async fn check(
                 ));
             }
         },
+        ViewType::Gallery => match &definition.image_field {
+            Some(field) if fields.get(field) == Some(&Shape::File) => {}
+            Some(field) => {
+                return Err(Error::field(
+                    "image_field",
+                    format_args!("'{field}' is not a file field of {resource}"),
+                ));
+            }
+            None => {
+                let files: Vec<&String> = fields
+                    .iter()
+                    .filter(|(_, shape)| **shape == Shape::File)
+                    .map(|(name, _)| name)
+                    .collect();
+                return Err(Error::field(
+                    "image_field",
+                    if files.is_empty() {
+                        format!(
+                            "a gallery shows the picture of a file field, and {resource} has \
+                             none; add a custom field of kind file first"
+                        )
+                    } else {
+                        format!(
+                            "a gallery names the file field whose picture it shows: one of {}",
+                            files
+                                .iter()
+                                .map(|f| f.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    },
+                ));
+            }
+        },
         ViewType::Table => {}
     }
     if view_type != ViewType::Calendar && definition.date_field.is_some() {
         return Err(Error::field("date_field", "is for a calendar"));
+    }
+    if view_type != ViewType::Gallery && definition.image_field.is_some() {
+        return Err(Error::field("image_field", "is for a gallery"));
     }
     Ok(())
 }
@@ -406,7 +454,8 @@ struct SaveInput {
     /// What the view is called, such as "Open orders this month". Unique
     /// among your views of the list.
     name: String,
-    /// table (the default), board (by state) or calendar (by a date).
+    /// table (the default), board (by state), calendar (by a date) or
+    /// gallery (by the picture of a file field).
     view_type: Option<ViewType>,
     /// The fields shown, in order; a custom field is `custom.<name>`, a
     /// summary field `summary.<name>`.
@@ -427,6 +476,9 @@ struct SaveInput {
     group_by: Option<String>,
     /// For a calendar: the date field records are placed by.
     date_field: Option<String>,
+    /// For a gallery: the file field (`custom.<name>`) whose picture each
+    /// card shows.
+    image_field: Option<String>,
     /// Roles whose holders see the view too. Sharing takes view:share for
     /// all companies; empty keeps the view private.
     #[serde(default)]
@@ -444,7 +496,8 @@ impl Command for Save {
         CommandSpec::action(
             "view.save",
             "Save a view of a list on the server: its columns, filters, condition, sort and \
-             grouping, as a table, a board by state or a calendar by a date. Private to you \
+             grouping, as a table, a board by state, a calendar by a date or a gallery by the \
+             picture of a file field. Private to you \
              unless shared with roles (view:share). With `id`, changes a view you made. The \
              list is still read with entity.list or document.list, under the reader's rights.",
         )
@@ -483,6 +536,7 @@ impl Command for Save {
             sort: input.sort,
             group_by: input.group_by.filter(|g| !g.trim().is_empty()),
             date_field: input.date_field.filter(|d| !d.trim().is_empty()),
+            image_field: input.image_field.filter(|d| !d.trim().is_empty()),
         };
         check(ctx, &resource, view_type, &mut definition).await?;
         let shared: Vec<Uuid> = input

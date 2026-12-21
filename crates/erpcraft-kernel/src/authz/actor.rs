@@ -280,6 +280,21 @@ pub struct Actor {
     /// may each do. The audit log names both. `None`: the actor acts on
     /// its own account.
     pub acting: Option<Box<Actor>>,
+    /// The credential the actor came in with, when it was a stored token:
+    /// its id and the name it was given (the app or device it was made
+    /// for). The audit log keeps both. `None` for work the server does on
+    /// its own and for actors loaded without a credential.
+    #[serde(skip)]
+    pub token: Option<TokenRef>,
+}
+
+/// A stored token an actor came in with: see [`Actor::token`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenRef {
+    pub id: Uuid,
+    /// What the token is for, as named when it was made: an app, a device,
+    /// a sign-in.
+    pub name: String,
 }
 
 /// `pattern` is `resource:action` where either side may be `*`, or a bare `*`.
@@ -814,6 +829,7 @@ mod tests {
             principal: Default::default(),
             client: None,
             acting: None,
+            token: None,
             grants: grants
                 .into_iter()
                 .map(|(company_id, items)| Grant {

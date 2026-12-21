@@ -180,6 +180,34 @@ async fn load(ctx: &mut Ctx<'_>, id: Uuid, action: &str) -> Result<AttachmentInf
     }
 }
 
+/// Of `ids`, the attachments the caller sees, with the media type of each:
+/// those not removed, on a record the caller may read. What a `file`
+/// custom field shows and may be set to. Any other is left out, whether
+/// it exists or not.
+pub(crate) async fn shown_to(
+    ctx: &mut Ctx<'_>,
+    ids: &[Uuid],
+) -> Result<std::collections::BTreeMap<Uuid, Option<String>>> {
+    let rows: Vec<(Uuid, String, Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT id, resource, record_id, media_type FROM attachment
+         WHERE id = ANY($1) AND removed_at IS NULL AND payload_id IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(&mut *ctx.conn)
+    .await?;
+    let mut shown = std::collections::BTreeMap::new();
+    for (id, resource, record_id, media_type) in rows {
+        match owner(ctx, &resource, record_id, "read").await {
+            Ok(_) => {
+                shown.insert(id, media_type);
+            }
+            Err(Error::NotFound(_) | Error::Forbidden(_) | Error::Validation(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(shown)
+}
+
 /// Up to 255 characters of text, without control characters; nothing for
 /// empty text.
 fn label_text(text: Option<String>) -> Option<String> {

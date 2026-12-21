@@ -309,7 +309,10 @@ async fn hide_links(
     fields: &[std::sync::Arc<FieldDef>],
     rows: &mut [Value],
 ) -> Result<()> {
-    if !fields.iter().any(|f| f.kind == custom_field::Kind::Link) {
+    if !fields
+        .iter()
+        .any(|f| matches!(f.kind, custom_field::Kind::Link | custom_field::Kind::File))
+    {
         return Ok(());
     }
     let mut maps: Vec<&mut Map<String, Value>> = rows

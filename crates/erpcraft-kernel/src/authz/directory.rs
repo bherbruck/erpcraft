@@ -161,6 +161,7 @@ pub async fn load_actor(
         },
         client: user.policy.map(|policy| Arc::new(policy.0)),
         acting: None,
+        token: None,
     })
 }
 

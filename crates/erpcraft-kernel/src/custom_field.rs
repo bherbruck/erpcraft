@@ -111,6 +111,11 @@ pub enum Kind {
     /// expression over `record` (and `document`, for a line). Never set
     /// and never stored; a list cannot filter or sort by it.
     Computed,
+    /// A file: the id of an attachment (`attachment.add`), which keeps the
+    /// bytes, their hash and size limit, and whose record's permissions
+    /// decide who sees it. `settings.accept` can limit the media types,
+    /// such as `image/` for pictures.
+    File,
 }
 
 impl Kind {
@@ -124,6 +129,7 @@ impl Kind {
             Kind::YesNo => "yes_no",
             Kind::Link => "link",
             Kind::Computed => "computed",
+            Kind::File => "file",
         }
     }
 
@@ -137,6 +143,7 @@ impl Kind {
             "yes_no" => Kind::YesNo,
             "link" => Kind::Link,
             "computed" => Kind::Computed,
+            "file" => Kind::File,
             _ => return None,
         })
     }
@@ -180,6 +187,10 @@ pub struct Settings {
     /// `record.custom.length * record.custom.width`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expression: Option<String>,
+    /// For a file: the media types it takes, whole (`application/pdf`) or
+    /// as a prefix ending in `/` (`image/`). Any when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accept: Vec<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -293,7 +304,7 @@ impl FieldDef {
             Kind::Number | Kind::Money => ColumnType::Decimal,
             Kind::Date => ColumnType::Date,
             Kind::YesNo => ColumnType::Bool,
-            Kind::Link => ColumnType::Uuid,
+            Kind::Link | Kind::File => ColumnType::Uuid,
             Kind::Computed => return None,
         })
     }
@@ -328,6 +339,7 @@ impl FieldDef {
                 }
             }
             Kind::Computed => FieldType::Json,
+            Kind::File => FieldType::Uuid,
         }
     }
 
@@ -369,7 +381,7 @@ impl FieldDef {
         match self.kind {
             Kind::Number | Kind::Money => format!("({value})::numeric"),
             Kind::YesNo => format!("({value})::boolean"),
-            Kind::Link => format!("({value})::uuid"),
+            Kind::Link | Kind::File => format!("({value})::uuid"),
             // A day is kept as ISO text, which sorts as the days do.
             _ => format!("({value})"),
         }
@@ -381,7 +393,7 @@ impl FieldDef {
         match self.kind {
             Kind::Number | Kind::Money => format!("(({value})::numeric)"),
             Kind::YesNo => format!("(({value})::boolean)"),
-            Kind::Link => format!("(({value})::uuid)"),
+            Kind::Link | Kind::File => format!("(({value})::uuid)"),
             _ => format!("(({value}))"),
         }
     }
@@ -972,7 +984,10 @@ pub(crate) fn rules_view(fields: &[Arc<FieldDef>], custom: &Map<String, Value>) 
 }
 
 /// Blank every link among `values` that names a record the reader may not
-/// read, so that a link never shows what its reader cannot see.
+/// read, and every file on a record they may not read, so that neither
+/// shows what its reader cannot see. A link to a resource of a module this
+/// installation does not have holds its id: there is nothing to read it
+/// by, and the id is all the record ever held.
 pub(crate) async fn hide_unreadable_links(
     ctx: &mut Ctx<'_>,
     fields: &[Arc<FieldDef>],
@@ -981,7 +996,33 @@ pub(crate) async fn hide_unreadable_links(
     if ctx.actor.is_full_admin() {
         return Ok(());
     }
+    for def in fields.iter().filter(|d| d.kind == Kind::File) {
+        let ids: Vec<Uuid> = values
+            .iter()
+            .filter_map(|v| v.get(&def.name).and_then(Value::as_str))
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            continue;
+        }
+        let shown = crate::attachment::shown_to(ctx, &ids).await?;
+        for value in values.iter_mut() {
+            let visible = value
+                .get(&def.name)
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .is_none_or(|id| shown.contains_key(&id));
+            if !visible {
+                value.insert(def.name.clone(), Value::Null);
+            }
+        }
+    }
     for def in fields.iter().filter(|d| d.kind == Kind::Link) {
+        if !known_target(ctx.kernel.registry(), def.settings.target.as_deref()) {
+            continue;
+        }
         let ids: Vec<Uuid> = values
             .iter()
             .filter_map(|v| v.get(&def.name).and_then(Value::as_str))
@@ -1006,6 +1047,15 @@ pub(crate) async fn hide_unreadable_links(
         }
     }
     Ok(())
+}
+
+/// Whether a link's target is something this installation has: an entity
+/// or a document type of an installed module, or a record type.
+pub(crate) fn known_target(registry: &Registry, target: Option<&str>) -> bool {
+    let target = target.unwrap_or_default();
+    registry.entity(target).is_ok()
+        || registry.doc_type(target).is_ok()
+        || crate::record_type::is_type_name(target)
 }
 
 /// Of `ids`, the records of `target` (an entity or a document type) the
@@ -1186,6 +1236,31 @@ pub(crate) async fn prepare(
             return Err(writing.error(&def.name, format_args!("names no {target} you may read")));
         }
     }
+    // A file is an attachment the writer may read, not removed, of a media
+    // type the field takes; one that is not is refused in the same words.
+    for def in written.iter().filter(|d| d.kind == Kind::File) {
+        let Some(id) = merged
+            .get(&def.name)
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            continue;
+        };
+        let shown = crate::attachment::shown_to(ctx, &[id]).await?;
+        let Some(media_type) = shown.get(&id) else {
+            return Err(writing.error(&def.name, "names no attachment you may read"));
+        };
+        if !accepts(&def.settings.accept, media_type.as_deref()) {
+            return Err(writing.error(
+                &def.name,
+                format_args!(
+                    "takes files of the media types {}; this one is {}",
+                    def.settings.accept.join(", "),
+                    media_type.as_deref().unwrap_or("not given")
+                ),
+            ));
+        }
+    }
     // The rules of the fields written, over the record as it will be, as
     // the writer may read it: the custom fields they may read and those
     // they write, never one withheld from them (or a hidden one's value, or
@@ -1260,6 +1335,26 @@ pub(crate) fn normalize_kind(
     normalize_as(kind, settings, value)
 }
 
+/// Whether a file of `media_type` fits a field that takes `accept`: any
+/// when it names none; else a media type named whole or by a prefix
+/// ending in `/`.
+pub(crate) fn accepts(accept: &[String], media_type: Option<&str>) -> bool {
+    if accept.is_empty() {
+        return true;
+    }
+    let Some(media_type) = media_type.map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    accept.iter().any(|a| {
+        let a = a.trim();
+        if a.ends_with('/') {
+            media_type.starts_with(a)
+        } else {
+            media_type == a
+        }
+    })
+}
+
 /// A value as it is stored, or why it cannot be.
 fn normalize(def: &FieldDef, value: &Value) -> std::result::Result<Value, String> {
     if value.is_null() {
@@ -1327,6 +1422,11 @@ fn normalize_as(
             .and_then(|text| Uuid::parse_str(text.trim()).ok())
             .map(|id| json!(id))
             .ok_or_else(|| "must be the id of a record".into()),
+        Kind::File => value
+            .as_str()
+            .and_then(|text| Uuid::parse_str(text.trim()).ok())
+            .map(|id| json!(id))
+            .ok_or_else(|| "must be the id of an attachment (attachment.add)".into()),
         Kind::Computed => Err("is worked out and cannot be set".into()),
     }
 }
@@ -1356,7 +1456,7 @@ pub(crate) fn filter_value(def: &FieldDef, value: &str) -> Result<(String, &'sta
     let cast = match def.kind {
         Kind::Number | Kind::Money => "numeric",
         Kind::YesNo => "boolean",
-        Kind::Link => "uuid",
+        Kind::Link | Kind::File => "uuid",
         _ => "text",
     };
     Ok((text, cast))
@@ -1379,6 +1479,17 @@ pub(crate) async fn filter_sql(
         let target = def.settings.target.as_deref().unwrap_or_default();
         let followed = match Uuid::parse_str(&text) {
             Ok(id) => readable(ctx, target, &[id]).await?.contains(&id),
+            Err(_) => false,
+        };
+        if !followed {
+            return Ok("false".to_owned());
+        }
+    }
+    if def.kind == Kind::File && !ctx.actor.is_full_admin() {
+        let followed = match Uuid::parse_str(&text) {
+            Ok(id) => crate::attachment::shown_to(ctx, &[id])
+                .await?
+                .contains_key(&id),
             Err(_) => false,
         };
         if !followed {
@@ -1463,6 +1574,8 @@ pub(crate) fn condition_columns(
         .iter()
         .filter(|d| may_query(actor, d, permission))
         .filter(|d| d.kind != Kind::Link || follows_every_link(registry, actor, d))
+        // A file may be on a record the reader cannot read.
+        .filter(|d| d.kind != Kind::File || actor.is_full_admin())
         .filter_map(|d| Some((d.path(), d.column_type()?)))
         .collect()
 }
@@ -1831,6 +1944,7 @@ async fn check_settings(ctx: &mut Ctx<'_>, p: &Proposed<'_>) -> Result<()> {
             ("currency", s.currency.is_some()),
             ("target", s.target.is_some()),
             ("expression", s.expression.is_some()),
+            ("accept", !s.accept.is_empty()),
         ];
         match given
             .iter()
@@ -1940,6 +2054,27 @@ async fn check_settings(ctx: &mut Ctx<'_>, p: &Proposed<'_>) -> Result<()> {
                     "settings",
                     "a link names its target: an entity or a document type",
                 )),
+            }
+        }
+        Kind::File => {
+            only(&["accept"])?;
+            let bad = s.accept.iter().find(|m| {
+                let m = m.trim();
+                m.is_empty()
+                    || m.len() > 100
+                    || !m.contains('/')
+                    || m.starts_with('/')
+                    || m.chars()
+                        .any(|c| c.is_whitespace() || c.is_ascii_uppercase())
+            });
+            match bad {
+                Some(m) => Err(Error::field(
+                    "settings",
+                    format_args!(
+                        "'{m}' is not a media type such as image/png, or a prefix such as image/"
+                    ),
+                )),
+                None => Ok(()),
             }
         }
         Kind::Computed => {

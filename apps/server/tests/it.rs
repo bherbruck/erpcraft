@@ -278,6 +278,23 @@ mod production_operations;
 mod record_types;
 #[path = "bundles.rs"]
 mod bundles;
+#[path = "secrets.rs"]
+mod secrets;
+#[path = "surfaces.rs"]
+mod surfaces;
+
+#[path = "workforce.rs"]
+mod workforce;
+#[path = "bundle_updates.rs"]
+mod bundle_updates;
+#[path = "file_fields.rs"]
+mod file_fields;
+#[path = "link_names.rs"]
+mod link_names;
+#[path = "connectors.rs"]
+mod connectors;
+#[path = "golive.rs"]
+mod golive;
 
 /// Every file in tests/ is either a module here or a `[[test]]` of its own,
 /// so a new test file cannot be left out without anyone noticing.

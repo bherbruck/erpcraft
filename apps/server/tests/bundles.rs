@@ -264,8 +264,9 @@ async fn a_bundle_travels_to_a_fresh_company_and_applies_once() {
         audit_before
     );
 
-    // A change made here shows in the preview, and applying puts the
-    // bundle's back; what the bundle does not name stays.
+    // A change made here since the bundle installed it shows in the
+    // preview as a conflict, kept unless the apply takes the bundle's;
+    // what the bundle does not name stays either way.
     ok(
         &t,
         &t.admin,
@@ -276,27 +277,31 @@ async fn a_bundle_travels_to_a_fresh_company_and_applies_once() {
         }),
     )
     .await;
+    let choices = json!({ "record_type:x_quality.complaint": "take_theirs" });
     let plan = ok(
         &t,
         &t.admin,
         "bundle.preview",
-        json!({ "bundle": bundle, "company_id": b.id }),
+        json!({ "bundle": bundle, "company_id": b.id, "choices": choices }),
     )
     .await;
-    assert_eq!(plan["changes"], 1, "{plan}");
+    assert_eq!(plan["conflicts"], 1, "{plan}");
     let item = plan["items"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|i| i["action"] == "change")
+        .find(|i| i["action"] == "conflict")
         .unwrap();
     assert_eq!(item["key"], COMPLAINT);
     assert_eq!(item["changes"], json!(["label"]));
+    assert_eq!(item["changed_here"], json!(["label"]));
+    assert_eq!(item["choice"], "take_theirs");
     ok(
         &t,
         &t.admin,
         "bundle.apply",
-        json!({ "bundle": bundle, "company_id": b.id, "digest": plan["digest"] }),
+        json!({ "bundle": bundle, "company_id": b.id, "choices": choices,
+                "digest": plan["digest"] }),
     )
     .await;
     let ty = ok(

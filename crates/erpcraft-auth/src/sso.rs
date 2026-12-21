@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use url::{Host, Url};
 use uuid::Uuid;
 
+use erpcraft_kernel::secret::{Secret, SecretColumn, SecretContext};
+
 use crate::events;
 
 /// The address users reach this server at, such as `https://erp.example.com`.
@@ -612,11 +614,14 @@ impl Command for Create {
         .fetch_one(&mut *ctx.conn)
         .await
         .map_err(slug_taken)?;
-        sqlx::query("INSERT INTO sso_provider_secret (provider_id, client_secret) VALUES ($1, $2)")
-            .bind(id)
-            .bind(&input.client_secret)
-            .execute(&mut *ctx.conn)
-            .await?;
+        let sealed = seal_client_secret(ctx, id, &input.client_secret).await?;
+        sqlx::query(
+            "INSERT INTO sso_provider_secret (provider_id, client_secret_sealed) VALUES ($1, $2)",
+        )
+        .bind(id)
+        .bind(&sealed)
+        .execute(&mut *ctx.conn)
+        .await?;
         events::record_change(
             ctx,
             "sso_provider",
@@ -953,12 +958,15 @@ impl Command for SetSecret {
                 "only an administrator can change a provider that administrators sign in through",
             ));
         }
+        let sealed = seal_client_secret(ctx, input.id, &input.client_secret).await?;
         sqlx::query(
-            "INSERT INTO sso_provider_secret (provider_id, client_secret) VALUES ($1, $2)
-             ON CONFLICT (provider_id) DO UPDATE SET client_secret = EXCLUDED.client_secret",
+            "INSERT INTO sso_provider_secret (provider_id, client_secret_sealed) VALUES ($1, $2)
+             ON CONFLICT (provider_id) DO UPDATE
+                 SET client_secret_sealed = EXCLUDED.client_secret_sealed,
+                     client_secret_legacy = NULL",
         )
         .bind(input.id)
-        .bind(&input.client_secret)
+        .bind(&sealed)
         .execute(&mut *ctx.conn)
         .await?;
         events::record_change(
@@ -1075,6 +1083,54 @@ impl Command for List {
                 .collect(),
         })
     }
+}
+
+/// Where a provider's client secret is sealed: under the installation's
+/// data key, as providers belong to no company.
+pub(crate) fn client_secret_context(provider: Uuid) -> SecretContext {
+    SecretContext::new(
+        None,
+        "sso_provider_secret",
+        "client_secret_sealed",
+        provider,
+    )
+}
+
+/// Where a sign-in attempt's PKCE verifier is sealed.
+pub(crate) fn verifier_context(state_hash: &str) -> SecretContext {
+    SecretContext::new(
+        None,
+        "sso_login_attempt",
+        "pkce_verifier_sealed",
+        state_hash,
+    )
+}
+
+async fn seal_client_secret(ctx: &Ctx<'_>, provider: Uuid, secret: &str) -> Result<String> {
+    ctx.kernel
+        .secrets()
+        .seal(&client_secret_context(provider), &Secret::new(secret))
+        .await
+}
+
+/// The plain columns sealed at startup (see `erpcraft_kernel::secret`).
+pub(crate) fn secret_columns() -> Vec<SecretColumn> {
+    vec![
+        SecretColumn {
+            table: "sso_provider_secret",
+            legacy: "client_secret_legacy",
+            sealed: "client_secret_sealed",
+            row: "provider_id",
+            company: "NULL",
+        },
+        SecretColumn {
+            table: "sso_login_attempt",
+            legacy: "pkce_verifier_legacy",
+            sealed: "pkce_verifier_sealed",
+            row: "state_hash",
+            company: "NULL",
+        },
+    ]
 }
 
 #[cfg(test)]

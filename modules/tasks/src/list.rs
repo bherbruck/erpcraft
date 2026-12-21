@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::{LIVE, MANAGE, READ, Task, person, readable, sees, standing};
+use crate::{LIVE, MANAGE, READ, Task, people, person, readable, sees, standing};
 
 /// The most rows a list reads at once before it checks who may see them.
 const SCAN: i64 = 500;
@@ -107,8 +107,8 @@ pub struct ListInput {
     record_id: Option<Uuid>,
     /// Only tasks in this state; open, claimed and blocked when omitted.
     state: Option<String>,
-    /// Only the caller's own: assigned to them or their role, or claimed
-    /// by them.
+    /// Only the caller's own: assigned to them, their role, a crew they
+    /// are in or a shift they are on now, or claimed by them.
     #[serde(default)]
     mine: bool,
     /// At most 500; 50 when omitted.
@@ -171,6 +171,8 @@ impl Command for List {
         let me = person(ctx.actor);
         let limit = ctx.actor.page_limit(input.limit, 50, MAX_LIMIT);
         let reach = reach(ctx, input.company_id).await?;
+        // The crews the caller is in and the shifts they are on now.
+        let (crews, shifts) = people::mine(ctx, input.company_id, me).await?;
         // Pages of rows the actor may see by company and by whose they
         // are, read until the page is full: a row whose record they may
         // not read is left out, and the next ones are read instead.
@@ -183,6 +185,7 @@ impl Command for List {
                  AND ($2::uuid IS NULL OR company_id = $2)
                  AND ($3::text IS NULL OR (resource = $3 AND record_id = $4))
                  AND (NOT $5 OR assignee_id = $6 OR claimed_by = $6
+                      OR assignee_crew_id = ANY($13) OR assignee_shift_id = ANY($14)
                       OR EXISTS (SELECT 1 FROM role_assignment ra
                                  WHERE ra.user_id = $6 AND ra.role_id = task.assignee_role_id
                                    AND (ra.company_id IS NULL
@@ -192,6 +195,7 @@ impl Command for List {
                           AND (created_by = ANY($10) OR assignee_id = ANY($10)
                                OR claimed_by = ANY($10) OR lead_id = ANY($10)
                                OR done_by = ANY($10)
+                               OR assignee_crew_id = ANY($13) OR assignee_shift_id = ANY($14)
                                OR EXISTS (SELECT 1 FROM role_assignment ra
                                           WHERE ra.user_id = $6
                                             AND ra.role_id IN (task.assignee_role_id,
@@ -213,6 +217,8 @@ impl Command for List {
             .bind(&reach.parties)
             .bind(after.map(|(at, _)| at))
             .bind(after.map(|(_, id)| id))
+            .bind(&crews)
+            .bind(&shifts)
             .fetch_all(&mut *ctx.conn)
             .await?;
             let read = rows.len();
@@ -290,7 +296,8 @@ impl Command for MyList {
         CommandSpec::query(
             "task.my_list",
             "Everything waiting for the caller, in one list: their tasks (assigned to them or \
-             their role, or claimed by them; not snoozed), the approval requests they may \
+             their role, a crew they are in or a shift they are on now, or claimed by them; \
+             not snoozed), the approval requests they may \
              decide, and the open items of the queues they may read (failed imports, \
              unmatched messages and the like). Each source is read through its own command \
              as the caller, so each shows only what the caller may see.",
@@ -304,6 +311,7 @@ impl Command for MyList {
         let limit = input.limit.unwrap_or(50).clamp(1, 200);
         let me = person(ctx.actor);
         let reach = reach(ctx, input.company_id).await?;
+        let (crews, shifts) = people::mine(ctx, input.company_id, me).await?;
         let rows: Vec<Task> = sqlx::query_as(&format!(
             "SELECT * FROM task WHERE state = ANY($1)
              AND ($2::uuid IS NULL OR company_id = $2)
@@ -312,6 +320,7 @@ impl Command for MyList {
              AND (claimed_by = $3
                   OR (claimed_by IS NULL
                       AND (assignee_id = $3
+                           OR assignee_crew_id = ANY($6) OR assignee_shift_id = ANY($7)
                            OR EXISTS (SELECT 1 FROM role_assignment ra
                                       WHERE ra.user_id = $3 AND ra.role_id = task.assignee_role_id
                                         AND (ra.company_id IS NULL
@@ -323,6 +332,8 @@ impl Command for MyList {
         .bind(me)
         .bind(reach.all)
         .bind(&reach.standing)
+        .bind(&crews)
+        .bind(&shifts)
         .fetch_all(&mut *ctx.conn)
         .await?;
         let tasks = visible_tasks(ctx, rows, limit).await?;

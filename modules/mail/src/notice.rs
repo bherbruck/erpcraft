@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{MAX_ATTEMPTS, Server, transmit};
+use crate::{MAX_ATTEMPTS, transmit};
 
 /// The command, and the topic of its event.
 pub const COMMAND: &str = "mail.send_notice";
@@ -400,17 +400,7 @@ async fn send(
     allow_private: bool,
 ) -> std::result::Result<(), String> {
     let body = queued.body.clone().ok_or("the notice's text was removed")?;
-    let server: Option<Server> = sqlx::query_as(
-        "SELECT s.host, s.port, s.security, s.username, x.password, s.from_address,
-                s.from_name, s.reply_to, s.bcc, c.name AS company
-         FROM smtp_settings s JOIN company c ON c.id = s.company_id
-         LEFT JOIN smtp_secret x ON x.company_id = s.company_id
-         WHERE s.company_id = $1",
-    )
-    .bind(queued.company_id)
-    .fetch_optional(kernel.pool())
-    .await
-    .map_err(|e| e.to_string())?;
+    let server = crate::load_server(kernel, queued.company_id).await?;
     let server = server.ok_or("the company has no email settings")?;
     let from = Mailbox::new(
         Some(server.from_name.clone().unwrap_or(server.company.clone())),

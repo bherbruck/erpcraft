@@ -26,8 +26,13 @@
 //! stops lets it lapse, and another takes the import up from the unit it
 //! had reached.
 
+mod duplicates;
+mod guess;
 pub mod mapping;
+mod opening;
+mod practice;
 mod read;
+mod undo;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -43,6 +48,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub use mapping::{Mapping, RowError};
+pub use practice::{MAINTENANCE_URL, set_maintenance_url};
 use read::{Format, Sheet};
 
 use crate::command::{Command, CommandSpec, Ctx, DynCommand, Options, Origin, View, command};
@@ -81,6 +87,11 @@ pub(crate) fn commands() -> Vec<Arc<dyn DynCommand>> {
         command(Get),
         command(List),
         command(ErrorFile),
+        command(undo::UndoCheck),
+        command(undo::Undo),
+        command(guess::GuessMapping),
+        command(opening::OpeningCheck),
+        command(practice::PracticeWipe),
     ]
 }
 
@@ -204,6 +215,13 @@ pub struct ImportView {
     /// The errors of the last run, else of the last check, first units
     /// first.
     pub errors: Vec<UnitErrors>,
+    /// What undoing the units came to: `undone`, `failed`. Empty until
+    /// the import is undone (import.undo).
+    pub undone: Counts,
+    /// Units the last check found may duplicate a record that exists or
+    /// another unit of the file, first units first: suggestions for a
+    /// person to look at, never merged. See import.check.
+    pub duplicates: Vec<duplicates::DuplicateRow>,
     /// The file's columns: when the import is created.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub columns: Option<Vec<String>>,
@@ -347,7 +365,9 @@ async fn startable(ctx: &mut Ctx<'_>, id: Uuid, digest: Option<&str>) -> Result<
     Ok(job)
 }
 
-async fn view(conn: &mut crate::PgConnection, job: JobRow, errors: i64) -> Result<ImportView> {
+async fn view(ctx: &mut Ctx<'_>, job: JobRow, errors: i64) -> Result<ImportView> {
+    let duplicates = duplicates::listed(ctx, &job, errors.clamp(0, MAX_ERRORS)).await?;
+    let conn = &mut *ctx.conn;
     let digest = digest_of(&job);
     let then = then_of(&job.mapping);
     let counts = |column: &'static str| {
@@ -388,6 +408,10 @@ async fn view(conn: &mut crate::PgConnection, job: JobRow, errors: i64) -> Resul
                 .unwrap_or_default(),
         })
         .collect();
+    let undone: Vec<(String, i64)> = sqlx::query_as(&counts("undo"))
+        .bind(job.id)
+        .fetch_all(&mut *conn)
+        .await?;
     Ok(ImportView {
         id: job.id,
         company_id: job.company_id,
@@ -413,6 +437,8 @@ async fn view(conn: &mut crate::PgConnection, job: JobRow, errors: i64) -> Resul
         started_at: job.started_at,
         finished_at: job.finished_at,
         errors,
+        undone: undone.into_iter().collect(),
+        duplicates,
         columns: None,
         sample: None,
     })
@@ -420,7 +446,7 @@ async fn view(conn: &mut crate::PgConnection, job: JobRow, errors: i64) -> Resul
 
 async fn reload(ctx: &mut Ctx<'_>, id: Uuid) -> Result<ImportView> {
     let job = load(ctx, id, false).await?;
-    view(ctx.conn, job, 50).await
+    view(ctx, job, 50).await
 }
 
 fn parse_format(job: &JobRow) -> Result<Format> {
@@ -786,6 +812,15 @@ fn busy(job: &JobRow, what: &str) -> Result<()> {
         "cancelled" => Err(Error::state(format!(
             "the import was cancelled: nothing more is done with it; create a new one to {what} the file"
         ))),
+        "undoing" => Err(Error::state(format!(
+            "the import is being undone; wait until it is before you {what} it"
+        ))),
+        "undone" => Err(Error::state(format!(
+            "the import was undone: create a new one to {what} the file again"
+        ))),
+        _ if job.phase.as_deref() == Some("undo") => Err(Error::state(format!(
+            "the import is part undone: finish undoing it (import.undo) before you {what} it"
+        ))),
         _ => Ok(()),
     }
 }
@@ -939,7 +974,14 @@ impl Command for Stop {
     async fn run(&self, ctx: &mut Ctx<'_>, input: StopInput) -> Result<ImportView> {
         let job = controlled(ctx, input.id).await?;
         let state = match (job.state.as_str(), input.cancel) {
-            ("checking" | "running", false) => "paused",
+            ("checking" | "running" | "undoing", false) => "paused",
+            // Undoing is finished, not cancelled: what it took back stays
+            // taken back, and import.undo goes on with the rest.
+            (_, true) if job.phase.as_deref() == Some("undo") && job.state != "undone" => {
+                return Err(Error::state(
+                    "the import is being undone: pause it, or let import.undo finish",
+                ));
+            }
             ("cancelled", _) => {
                 ctx.no_change();
                 return reload(ctx, job.id).await;
@@ -947,7 +989,7 @@ impl Command for Stop {
             (_, true) => "cancelled",
             (other, false) => {
                 return Err(Error::state(format!(
-                    "the import is {other}: only one that is checking or running pauses"
+                    "the import is {other}: only one that is checking, running or being undone pauses"
                 )));
             }
         };
@@ -993,7 +1035,7 @@ impl Command for Get {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: GetInput) -> Result<ImportView> {
         let job = load(ctx, input.id, false).await?;
-        view(ctx.conn, job, input.errors.unwrap_or(50)).await
+        view(ctx, job, input.errors.unwrap_or(50)).await
     }
 }
 
@@ -1067,7 +1109,7 @@ impl Command for List {
                 if !may_see_all(ctx.kernel.registry(), actor, &job) {
                     continue;
                 }
-                items.push(view(ctx.conn, job, 0).await?);
+                items.push(view(ctx, job, 0).await?);
                 if items.len() as i64 >= limit {
                     break 'pages;
                 }
@@ -1220,7 +1262,7 @@ impl crate::jobs::Job for WorkJob {
         while WORKERS.load(Ordering::SeqCst) < MAX_WORKERS {
             let waiting: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM import_job
-                 WHERE state IN ('checking', 'running')
+                 WHERE state IN ('checking', 'running', 'undoing')
                    AND (lease_until IS NULL OR lease_until < now())
                  LIMIT 1",
             )
@@ -1270,7 +1312,7 @@ async fn work_one(kernel: &Kernel, budget: Option<usize>) -> Result<Option<usize
         "UPDATE import_job SET lease_token = $1,
              lease_until = now() + make_interval(secs => $2)
          WHERE id = (SELECT id FROM import_job
-                     WHERE state IN ('checking', 'running')
+                     WHERE state IN ('checking', 'running', 'undoing')
                        AND (lease_until IS NULL OR lease_until < now())
                      ORDER BY created_at LIMIT 1
                      FOR NO KEY UPDATE SKIP LOCKED)
@@ -1394,6 +1436,9 @@ async fn process(
     token: Uuid,
     budget: Option<usize>,
 ) -> Result<usize> {
+    if job.phase.as_deref() == Some("undo") {
+        return undo::process(kernel, job, token, budget).await;
+    }
     let phase = match job.phase.as_deref() {
         Some("check") => Phase::Check,
         _ => Phase::Run,
@@ -1409,6 +1454,7 @@ async fn process(
         sheet_of(&mut conn, job).await?
     };
     let units = mapping.units(&sheet);
+    let resource = mapping.created_resource(kernel.registry());
     let mut actor = match runner(kernel, job).await? {
         Ok(actor) => actor,
         Err(reason) => {
@@ -1485,7 +1531,18 @@ async fn process(
                 prior.get(&(index as i32)),
             )
             .await;
-            record(kernel, &actor, job, index, &lines, phase, &result).await?;
+            record(
+                kernel,
+                &actor,
+                job,
+                token,
+                index,
+                &lines,
+                phase,
+                &result,
+                resource.as_deref(),
+            )
+            .await?;
             done += 1;
         }
         // Progress, and a sign of life; nothing if the import was stopped
@@ -1515,6 +1572,11 @@ async fn process(
             return Ok(done);
         }
     }
+    // A check ends with the rows that may duplicate a record or each
+    // other: suggestions, kept with the rows.
+    if phase == Phase::Check {
+        duplicates::find(kernel, &actor, job, &mapping, &sheet, &units).await?;
+    }
     sqlx::query(
         "UPDATE import_job SET state = $3, finished_at = now(), next_unit = unit_count,
              lease_token = NULL, lease_until = NULL
@@ -1543,6 +1605,16 @@ struct UnitResult {
     /// When a `then` command failed after the unit's command committed:
     /// that command's place, and what the unit's command did.
     then_from: Option<(usize, &'static str)>,
+    /// For a record the run changed: what it was before, the input of the
+    /// change, and the version the change left it at. Kept to undo it.
+    change: Option<Change>,
+}
+
+/// See [`UnitResult::change`].
+struct Change {
+    before: Value,
+    sent: Value,
+    after_version: Option<String>,
 }
 
 impl UnitResult {
@@ -1552,6 +1624,7 @@ impl UnitResult {
             record_id: None,
             errors,
             then_from: None,
+            change: None,
         }
     }
 
@@ -1561,6 +1634,7 @@ impl UnitResult {
             record_id,
             errors: vec![],
             then_from: None,
+            change: None,
         }
     }
 }
@@ -1699,14 +1773,24 @@ async fn run_unit(
         };
         if let Some(record) = &existing {
             let update = mapping.update_command.clone().unwrap_or_default();
-            let input =
-                match update_input(kernel, actor, job, &update, &input, record, &resource).await {
-                    Ok(input) => input,
-                    Err(error) => return errors(&error),
-                };
-            let outcome =
-                crate::command::execute_with(kernel, actor, &update, input, options(":update"))
-                    .await;
+            // The record as it is, before the change: what undoing the run
+            // puts back.
+            let before = match current(kernel, actor, job, record, &resource).await {
+                Ok(before) => before,
+                Err(error) => return errors(&error),
+            };
+            let input = match update_input(kernel, &update, &input, record, &before) {
+                Ok(input) => input,
+                Err(error) => return errors(&error),
+            };
+            let outcome = crate::command::execute_with(
+                kernel,
+                actor,
+                &update,
+                input.clone(),
+                options(":update"),
+            )
+            .await;
             return match outcome {
                 Err(error) => errors(&error),
                 Ok(outcome) if outcome.pending_approval => {
@@ -1716,10 +1800,17 @@ async fn run_unit(
                 Ok(outcome) => match id_of(&outcome.output).or(Uuid::parse_str(record).ok()) {
                     Some(id) => {
                         let state = outcome.output["status"].as_str().map(str::to_owned);
-                        then(
+                        let change = Change {
+                            after_version: version_of(&outcome.output),
+                            before,
+                            sent: input,
+                        };
+                        let mut result = then(
                             kernel, actor, mapping, sheet, unit, id, state, 0, "updated", &options,
                         )
-                        .await
+                        .await;
+                        result.change = Some(change);
+                        result
                     }
                     None => UnitResult::ok("updated", None),
                 },
@@ -1814,6 +1905,7 @@ async fn then(
                     record_id: Some(id),
                     errors,
                     then_from: Some((n, status)),
+                    change: None,
                 };
             }
         }
@@ -1821,18 +1913,61 @@ async fn then(
     UnitResult::ok(status, Some(id))
 }
 
-/// The input of the update command for a record a key names: the fields
-/// of the mapped input that it takes, the record's id, and its version
-/// when it asks for one.
-#[allow(clippy::too_many_arguments)]
-async fn update_input(
+/// A record as it is now, read as the person the import runs as.
+async fn current(
     kernel: &Kernel,
     actor: &Actor,
     job: &JobRow,
+    record: &str,
+    resource: &str,
+) -> Result<Value> {
+    let document = kernel.registry().doc_type(resource).is_ok();
+    let (command, input) = if document {
+        (
+            "document.get",
+            json!({ "doc_type": resource, "id": record }),
+        )
+    } else {
+        ("entity.get", json!({ "entity": resource, "id": record }))
+    };
+    crate::command::execute(
+        kernel,
+        actor,
+        command,
+        input,
+        Options {
+            origin: Origin::Import { id: job.id },
+            ..Options::default()
+        },
+    )
+    .await
+}
+
+/// The version a record is at, as its reads and writes give it: a
+/// document's `version`, an entity record's `_version`.
+fn version_of(record: &Value) -> Option<String> {
+    let version = if record["version"].is_null() {
+        &record[crate::entity::VERSION_KEY]
+    } else {
+        &record["version"]
+    };
+    match version {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// The input of the update command for a record a key names: the fields
+/// of the mapped input that it takes, the record's id, and its version
+/// (as `current` read it) whenever it takes one, so that a change made
+/// since it was read is refused rather than overwritten.
+fn update_input(
+    kernel: &Kernel,
     update: &str,
     input: &Value,
     record: &str,
-    resource: &str,
+    current: &Value,
 ) -> Result<Value> {
     let entry = kernel.registry().command(update)?;
     let schema = &entry.meta.input_schema;
@@ -1846,50 +1981,33 @@ async fn update_input(
         }
     }
     out.insert("id".into(), json!(record));
-    let needs_version = schema["required"]
-        .as_array()
-        .is_some_and(|r| r.iter().any(|v| v == "version"));
-    if needs_version {
-        let document = kernel.registry().doc_type(resource).is_ok();
-        let (command, input) = if document {
-            (
-                "document.get",
-                json!({ "doc_type": resource, "id": record }),
-            )
-        } else {
-            ("entity.get", json!({ "entity": resource, "id": record }))
-        };
-        let current = crate::command::execute(
-            kernel,
-            actor,
-            command,
-            input,
-            Options {
-                view: View::Header,
-                origin: Origin::Import { id: job.id },
-                ..Options::default()
-            },
-        )
-        .await?;
+    if properties.is_some_and(|p| p.contains_key("version")) {
         let version = if current["version"].is_null() {
-            current["_version"].clone()
+            current[crate::entity::VERSION_KEY].clone()
         } else {
             current["version"].clone()
         };
-        out.insert("version".into(), version);
+        if version.is_null() {
+            out.remove("version");
+        } else {
+            out.insert("version".into(), version);
+        }
     }
     Ok(Value::Object(out))
 }
 
 /// Keep what became of a unit, and open or close its queue item.
+#[allow(clippy::too_many_arguments)]
 async fn record(
     kernel: &Kernel,
     actor: &Actor,
     job: &JobRow,
+    token: Uuid,
     unit: usize,
     lines: &[i32],
     phase: Phase,
     result: &UnitResult,
+    resource: Option<&str>,
 ) -> Result<()> {
     let errors = (!result.errors.is_empty()).then(|| json!(result.errors));
     let mut tx = kernel.pool().begin().await?;
@@ -1911,15 +2029,38 @@ async fn record(
             .await?;
         }
         Phase::Run => {
+            // Whether this worker still holds the import: one stopped (and
+            // perhaps undone since) while the unit ran keeps what the unit
+            // did all the same. Locked, so that an undo reading the units
+            // sees this one, or finds it after.
+            let (state, lease): (String, Option<Uuid>) =
+                sqlx::query_as("SELECT state, lease_token FROM import_job WHERE id = $1 FOR SHARE")
+                    .bind(job.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            // Made: the unit's command created the record, in this run or
+            // one before. Changed: the first change's before-image stays,
+            // the last change's version replaces the one before.
+            let made = result.status == "created"
+                || result
+                    .then_from
+                    .is_some_and(|(_, status)| status == "created");
+            let change = result.change.as_ref();
             sqlx::query(
                 "INSERT INTO import_row (job_id, unit, lines, outcome, errors, record_id,
-                                         then_from, then_status)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                                         then_from, then_status, made, resource, before,
+                                         changed, after_version)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
                  ON CONFLICT (job_id, unit) DO UPDATE SET
                      lines = EXCLUDED.lines, outcome = EXCLUDED.outcome,
                      errors = EXCLUDED.errors,
                      record_id = COALESCE(EXCLUDED.record_id, import_row.record_id),
-                     then_from = EXCLUDED.then_from, then_status = EXCLUDED.then_status",
+                     then_from = EXCLUDED.then_from, then_status = EXCLUDED.then_status,
+                     made = import_row.made OR EXCLUDED.made,
+                     resource = COALESCE(EXCLUDED.resource, import_row.resource),
+                     before = COALESCE(import_row.before, EXCLUDED.before),
+                     changed = COALESCE(EXCLUDED.changed, import_row.changed),
+                     after_version = COALESCE(EXCLUDED.after_version, import_row.after_version)",
             )
             .bind(job.id)
             .bind(unit as i32)
@@ -1929,8 +2070,25 @@ async fn record(
             .bind(result.record_id)
             .bind(result.then_from.map(|(n, _)| n as i32))
             .bind(result.then_from.map(|(_, status)| status))
+            .bind(made)
+            .bind(resource)
+            .bind(change.map(|c| &c.before))
+            .bind(change.map(|c| &c.sent))
+            .bind(change.and_then(|c| c.after_version.as_deref()))
             .execute(&mut *tx)
             .await?;
+            // Undone already without it: the import is not undone after
+            // all, and import.undo takes this unit back when run again.
+            if lease != Some(token) && state == "undone" && (made || change.is_some()) {
+                sqlx::query(
+                    "UPDATE import_job SET state = 'done',
+                         error = 'a unit finished after the import was undone: run import.undo again'
+                     WHERE id = $1 AND state = 'undone'",
+                )
+                .bind(job.id)
+                .execute(&mut *tx)
+                .await?;
+            }
             let key = format!("import:{}:{unit}", job.id);
             let mut ctx = Ctx::internal(&mut tx, actor, kernel, "import.run");
             if result.status == "failed" {

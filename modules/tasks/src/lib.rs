@@ -34,6 +34,7 @@ use uuid::Uuid;
 mod close;
 mod escalate;
 mod list;
+mod people;
 mod require;
 mod task;
 mod template;
@@ -83,7 +84,23 @@ impl Module for TasksModule {
                 name: "task_fixes",
                 sql: include_str!("../migrations/0002_task_fixes.sql"),
             },
+            Migration {
+                version: 3,
+                name: "task_crews_signatures",
+                sql: include_str!("../migrations/0003_task_crews_signatures.sql"),
+            },
+            Migration {
+                version: 4,
+                name: "task_retry_signature_once",
+                sql: include_str!("../migrations/0004_task_retry_signature_once.sql"),
+            },
         ]
+    }
+
+    /// Crews and shifts come from a module that keeps them, asked by
+    /// command name when installed (see `people`).
+    fn optional_dependencies(&self) -> Vec<&'static str> {
+        vec!["workforce"]
     }
 
     fn commands(&self) -> Vec<Arc<dyn DynCommand>> {
@@ -156,10 +173,10 @@ impl Module for TasksModule {
 
 // ------------------------------------------------------------------ model
 
-/// Who a task goes to. Shifts and crews (#14) are the next kinds: each is
-/// a variant here resolved in [`holders`] and [`holds`], through a query
-/// command of the module that keeps them (asked with `has_command`), so
-/// that this module never reads its tables.
+/// Who a task goes to. Crews and shifts are kept by another module, asked
+/// through its query commands by name (see `people`), so that this
+/// module never reads its tables; without that module, a task for one is
+/// refused.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Assignee {
@@ -176,6 +193,20 @@ pub enum Assignee {
         role_id: Uuid,
         /// The task's company, when given: no other is accepted.
         company_id: Option<Uuid>,
+    },
+    /// Whoever is a member of the crew (of the task's company) when they
+    /// act on it. Needs a module that keeps crews (`workforce.members`).
+    Crew {
+        /// The crew.
+        crew_id: Uuid,
+    },
+    /// Whoever is on the shift (of the task's company) when they act on
+    /// it: assigned to it themselves or through their crew, the shift
+    /// running at that moment. Needs a module that keeps shifts
+    /// (`workforce.on_shift`).
+    Shift {
+        /// The shift.
+        shift_id: Uuid,
     },
 }
 
@@ -217,6 +248,10 @@ pub struct Task {
     pub assignee_id: Option<Uuid>,
     /// Whoever holds this role in the task's company.
     pub assignee_role_id: Option<Uuid>,
+    /// Whoever is a member of this crew.
+    pub assignee_crew_id: Option<Uuid>,
+    /// Whoever is on this shift when they act.
+    pub assignee_shift_id: Option<Uuid>,
     pub claimed_by: Option<Uuid>,
     pub claimed_at: Option<chrono::DateTime<Utc>>,
     /// open, claimed, done, blocked, declined or cancelled.
@@ -400,6 +435,12 @@ pub(crate) async fn eligible(ctx: &mut Ctx<'_>, task: &Task) -> Result<bool> {
     if task.claimed_by == Some(me) || task.assignee_id == Some(me) {
         return Ok(true);
     }
+    if let Some(crew) = task.assignee_crew_id {
+        return people::in_crew(ctx, task.company_id, crew, me).await;
+    }
+    if let Some(shift) = task.assignee_shift_id {
+        return people::on_shift(ctx, task.company_id, shift, me).await;
+    }
     match task.assignee_role_id {
         Some(role) => holds(ctx.conn, me, role, task.company_id).await,
         None => Ok(false),
@@ -437,8 +478,12 @@ pub(crate) async fn sees(ctx: &mut Ctx<'_>, task: &Task) -> Result<bool> {
     if mine {
         return Ok(true);
     }
-    if eligible(ctx, task).await? {
-        return Ok(true);
+    // A crew or shift task whose crews and shifts cannot be asked about
+    // is nobody's to work on; `visible` says why to whoever acts on it.
+    match eligible(ctx, task).await {
+        Ok(true) => return Ok(true),
+        Ok(false) | Err(Error::Conflict(..)) => {}
+        Err(e) => return Err(e),
     }
     match task.lead_role_id {
         Some(role) => holds(ctx.conn, me, role, task.company_id).await,
@@ -452,6 +497,24 @@ pub(crate) async fn visible(ctx: &mut Ctx<'_>, id: Uuid, lock: bool) -> Result<T
         .await?
         .ok_or_else(|| Error::not_found("task"))?;
     if !sees(ctx, &task).await? {
+        // A crew or shift task, while the module that keeps them is gone
+        // or off for its company: whoever could otherwise see it (standing
+        // in its company, and its record readable) hears why.
+        if (task.assignee_crew_id.is_some() || task.assignee_shift_id.is_some())
+            && standing(ctx.actor, task.company_id)
+        {
+            let record_read = match (&task.resource, task.record_id) {
+                (Some(resource), Some(record)) => {
+                    !readable(ctx.kernel, ctx.actor, &[(resource.clone(), record)])
+                        .await?
+                        .is_empty()
+                }
+                _ => true,
+            };
+            if record_read {
+                people::require(ctx, task.company_id, None).await?;
+            }
+        }
         return Err(Error::not_found("task"));
     }
     Ok(task)

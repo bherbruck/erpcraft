@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::require::{self, Evidence, Requirement};
 use crate::{
     Assignee, CREATE, LIVE, MANAGE, Priority, Task, about, clean, eligible, json_of, load, note,
-    person, role_exists, user_reads, visible,
+    people, person, role_exists, user_reads, visible,
 };
 
 /// The most items a task's checklist has.
@@ -70,30 +70,14 @@ pub(crate) async fn make(ctx: &mut Ctx<'_>, new: NewTask) -> Result<Task> {
     }
     let record = new.about.as_ref().map(|(r, id)| (r.as_str(), *id));
     let kernel = ctx.kernel;
-    let (assignee_id, role_id) = match &new.assign_to {
-        None => {
-            return Err(Error::field(
-                "assign_to",
-                "a task goes to a person or to a role",
-            ));
-        }
-        Some(Assignee::User { user_id }) => {
-            if !user_reads(kernel, *user_id, record, new.company_id).await? {
-                return Err(Error::field(
-                    "assign_to",
-                    "must be an active user who may read the record the task is about",
-                ));
-            }
-            (Some(*user_id), None)
-        }
-        Some(Assignee::Role {
-            role_id,
-            company_id,
-        }) => {
-            role_in(ctx, *role_id, *company_id, new.company_id).await?;
-            (None, Some(*role_id))
-        }
+    let Some(assign_to) = &new.assign_to else {
+        return Err(Error::field(
+            "assign_to",
+            "a task goes to a person, a role, a crew or a shift",
+        ));
     };
+    let (assignee_id, role_id, crew_id, shift_id) =
+        assignee_columns(ctx, assign_to, record, new.company_id).await?;
     if let Some(lead) = new.lead_id
         && !user_reads(kernel, lead, record, new.company_id).await?
     {
@@ -107,7 +91,14 @@ pub(crate) async fn make(ctx: &mut Ctx<'_>, new: NewTask) -> Result<Task> {
     {
         return Err(Error::field("lead_role_id", "must be a role"));
     }
-    if new.escalate_after_minutes.is_some() && new.lead_id.is_none() && new.lead_role_id.is_none() {
+    // Without a lead named, the assignee's lead is asked for when it
+    // escalates (`workforce.lead_of`), for any assignee but a role.
+    let lead_asked = people::leads_known(ctx) && role_id.is_none();
+    if new.escalate_after_minutes.is_some()
+        && new.lead_id.is_none()
+        && new.lead_role_id.is_none()
+        && !lead_asked
+    {
         return Err(Error::field(
             "escalate_after_minutes",
             "an escalation tells a lead: give lead_id or lead_role_id",
@@ -148,9 +139,9 @@ pub(crate) async fn make(ctx: &mut Ctx<'_>, new: NewTask) -> Result<Task> {
             assignee_id, assignee_role_id, state, priority, due_at, close_command,
             close_state, requires, requires_person, remind_after_minutes,
             escalate_after_minutes, lead_id, lead_role_id, template_id, run_id, position,
-            waiting_on, created_by)
+            waiting_on, created_by, assignee_crew_id, assignee_shift_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                 $18, $19, $20, $21, $22, $23, $24)",
+                 $18, $19, $20, $21, $22, $23, $24, $25, $26)",
     )
     .bind(id)
     .bind(new.company_id)
@@ -176,6 +167,8 @@ pub(crate) async fn make(ctx: &mut Ctx<'_>, new: NewTask) -> Result<Task> {
     .bind(new.position)
     .bind(new.waiting_on)
     .bind(ctx.actor.user_id)
+    .bind(crew_id)
+    .bind(shift_id)
     .execute(&mut *ctx.conn)
     .await?;
     for (position, title) in checklist.iter().enumerate() {
@@ -190,6 +183,48 @@ pub(crate) async fn make(ctx: &mut Ctx<'_>, new: NewTask) -> Result<Task> {
     note(ctx, id, "created", json!({ "state": state })).await?;
     ctx.touch("task", id);
     reloaded(ctx, id).await
+}
+
+/// Who a task goes to, as its columns keep it: a user, a role, a crew or
+/// a shift.
+type Assigned = (Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<Uuid>);
+
+/// Check who a task of `company` about `record` goes to. A user must be
+/// able to read the record; a role is held in the task's company; a crew
+/// or a shift is one of the task's company, asked of the module that
+/// keeps them, which must be installed and on for the company.
+async fn assignee_columns(
+    ctx: &mut Ctx<'_>,
+    assign_to: &Assignee,
+    record: Option<(&str, Uuid)>,
+    company: Uuid,
+) -> Result<Assigned> {
+    match *assign_to {
+        Assignee::User { user_id } => {
+            if !user_reads(ctx.kernel, user_id, record, company).await? {
+                return Err(Error::field(
+                    "assign_to",
+                    "must be an active user who may read the record the task is about",
+                ));
+            }
+            Ok((Some(user_id), None, None, None))
+        }
+        Assignee::Role {
+            role_id,
+            company_id,
+        } => {
+            role_in(ctx, role_id, company_id, company).await?;
+            Ok((None, Some(role_id), None, None))
+        }
+        Assignee::Crew { crew_id } => {
+            people::check_crew(ctx, company, crew_id).await?;
+            Ok((None, None, Some(crew_id), None))
+        }
+        Assignee::Shift { shift_id } => {
+            people::check_shift(ctx, company, shift_id).await?;
+            Ok((None, None, None, Some(shift_id)))
+        }
+    }
 }
 
 /// A role a task goes to: one that exists, held in the task's company.
@@ -284,9 +319,12 @@ pub struct CreateInput {
     resource: Option<String>,
     /// The record the task is about.
     record_id: Option<Uuid>,
-    /// Who the task goes to: `{"kind": "user", "user_id"}`, or
+    /// Who the task goes to: `{"kind": "user", "user_id"}`,
     /// `{"kind": "role", "role_id", "company_id"}` for whoever holds the
-    /// role. A user must be able to read the record.
+    /// role, `{"kind": "crew", "crew_id"}` for a crew's members or
+    /// `{"kind": "shift", "shift_id"}` for whoever is on the shift when
+    /// they act (crews and shifts need a module that keeps them). A user
+    /// must be able to read the record.
     assign_to: Assignee,
     /// low, normal (the default), high or urgent.
     #[serde(default)]
@@ -299,7 +337,8 @@ pub struct CreateInput {
     /// The task closes itself when its record reaches this state.
     close_state: Option<String>,
     /// What completing it takes: `{"kind": "photo"}`, `{"kind":
-    /// "reading", "unit", "min", "max"}` or `{"kind": "form", "schema"}`.
+    /// "reading", "unit", "min", "max"}`, `{"kind": "form", "schema"}` or
+    /// `{"kind": "signature", "meaning"}`.
     requires: Option<Requirement>,
     /// Only a person completes it: a program (a service principal on its
     /// own) cannot. For an agent asking a person.
@@ -310,7 +349,9 @@ pub struct CreateInput {
     remind_after_minutes: Option<i32>,
     /// Tell the lead when nobody has claimed it after so many minutes.
     escalate_after_minutes: Option<i32>,
-    /// The lead to tell: a user.
+    /// The lead to tell: a user. Without lead_id and lead_role_id, the
+    /// assignee's lead is asked of the module that keeps crews
+    /// (`workforce.lead_of`) when it escalates.
     lead_id: Option<Uuid>,
     /// The lead to tell: whoever holds this role in the task's company.
     lead_role_id: Option<Uuid>,
@@ -329,10 +370,10 @@ impl Command for Create {
     fn spec(&self) -> CommandSpec {
         CommandSpec::action(
             "task.create",
-            "Give someone a task: to a person, or to whoever holds a role in a company, about \
-             a record or about nothing. One person claims it. It can close itself when a \
-             command runs on its record or the record reaches a state, require a photo, a \
-             reading or a form to complete, remind its assignee and tell a lead while nobody \
+            "Give someone a task: to a person, to whoever holds a role in a company, to a \
+             crew or to whoever is on a shift, about a record or about nothing. One person \
+             claims it. It can close itself when a command runs on its record or the record \
+             reaches a state, require a photo, a reading, a form or a signature to complete, remind its assignee and tell a lead while nobody \
              claims it, and require a person to complete it. Takes task:create for the \
              company and the right to read the record.",
         )
@@ -625,6 +666,9 @@ pub struct CompleteInput {
     reading: Option<erpcraft_kernel::Decimal>,
     /// For a task that takes a form: the filled-in form.
     form: Option<Value>,
+    /// For a task that takes a signature: the name the person typed and
+    /// the image they drew, attached to the task's record.
+    signature: Option<require::SignatureInput>,
     /// A word on how it went.
     note: Option<String>,
 }
@@ -640,7 +684,9 @@ impl Command for Complete {
         CommandSpec::action(
             "task.complete",
             "Mark a task done, with what it requires: a photo (an attachment on its record), \
-             a reading or a form. Its assignee or the holder of its role completes an open \
+             a reading, a form or a signature (a typed name and a drawn image attached to its \
+             record, by the person themselves: never a program, and a device only with the \
+             person at it; kept unchanged). Its assignee or the holder of its role completes an open \
              task (claiming it), its claimer a claimed one; every item of its checklist must \
              be ticked. A task that requires a person is not completed by a program alone. \
              The next task of an ordered checklist opens.",
@@ -667,6 +713,7 @@ impl Command for Complete {
             attachment_id: input.attachment_id,
             reading: input.reading,
             form: input.form,
+            signature: input.signature,
         };
         let mut result = require::met(ctx, &task, &evidence).await?;
         if let Some(text) = clean(input.note, 2000) {
@@ -682,8 +729,18 @@ impl Command for Complete {
                 .execute(&mut *ctx.conn)
                 .await?;
         }
-        finish(ctx, &task, me, result, None).await?;
-        note(ctx, task.id, "completed", json!({})).await?;
+        finish(ctx, &task, me, result.clone(), None).await?;
+        let signature = require::keep_signature(ctx, &task, result.as_ref()).await?;
+        note(
+            ctx,
+            task.id,
+            "completed",
+            match signature {
+                Some(id) => json!({ "signature_id": id }),
+                None => json!({}),
+            },
+        )
+        .await?;
         reloaded(ctx, task.id).await
     }
 }
@@ -819,7 +876,8 @@ impl Command for Unblock {
 pub struct ReassignInput {
     /// The task.
     id: Uuid,
-    /// Who it goes to now: a user who may read its record, or a role.
+    /// Who it goes to now: a user who may read its record, a role, a crew
+    /// or a shift.
     assign_to: Assignee,
 }
 
@@ -833,7 +891,7 @@ impl Command for Reassign {
     fn spec(&self) -> CommandSpec {
         CommandSpec::action(
             "task.reassign",
-            "Give a task to someone else, or to a role in its company: open and unclaimed, \
+            "Give a task to someone else, or to a role, a crew or a shift of its company: open and unclaimed, \
              its escalation starting over, or waiting again while the step before it in an \
              ordered checklist is still to be done. Whoever made it, or holds task:manage \
              for its company. A user must be able to read the record it is about.",
@@ -852,30 +910,20 @@ impl Command for Reassign {
         .await?;
         owner(ctx, &task)?;
         let record = task.resource.as_deref().zip(task.record_id);
-        let (user, role) = match input.assign_to {
-            Assignee::User { user_id } => {
-                if !user_reads(ctx.kernel, user_id, record, task.company_id).await? {
-                    return Err(Error::field(
-                        "assign_to",
-                        "must be an active user who may read the record the task is about",
-                    ));
-                }
-                (Some(user_id), None)
-            }
-            Assignee::Role {
-                role_id,
-                company_id,
-            } => {
-                role_in(ctx, role_id, company_id, task.company_id).await?;
-                (None, Some(role_id))
-            }
-        };
-        sqlx::query("UPDATE task SET assignee_id = $2, assignee_role_id = $3 WHERE id = $1")
-            .bind(task.id)
-            .bind(user)
-            .bind(role)
-            .execute(&mut *ctx.conn)
-            .await?;
+        let (user, role, crew, shift) =
+            assignee_columns(ctx, &input.assign_to, record, task.company_id).await?;
+        sqlx::query(
+            "UPDATE task SET assignee_id = $2, assignee_role_id = $3, assignee_crew_id = $4,
+                assignee_shift_id = $5
+             WHERE id = $1",
+        )
+        .bind(task.id)
+        .bind(user)
+        .bind(role)
+        .bind(crew)
+        .bind(shift)
+        .execute(&mut *ctx.conn)
+        .await?;
         // A step of an ordered checklist whose step before is still to be
         // done goes back to waiting for it; else it opens.
         let before_live: bool = match task.waiting_on {
@@ -906,7 +954,8 @@ impl Command for Reassign {
             ctx,
             task.id,
             "reassigned",
-            json!({ "assignee_id": user, "assignee_role_id": role }),
+            json!({ "assignee_id": user, "assignee_role_id": role, "assignee_crew_id": crew,
+                     "assignee_shift_id": shift }),
         )
         .await?;
         reloaded(ctx, task.id).await

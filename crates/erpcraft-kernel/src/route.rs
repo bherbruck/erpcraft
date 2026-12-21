@@ -73,6 +73,7 @@ use uuid::Uuid;
 use crate::command::{
     self, Command, CommandSpec, Ctx, DynCommand, Options, Origin, Outcome, command,
 };
+use crate::secret::{Secret, SecretContext};
 use crate::{Actor, Kernel};
 
 /// The permission to bind signature routes to secrets and principals, and
@@ -693,13 +694,38 @@ pub struct Binding {
 struct Keyed {
     #[sqlx(flatten)]
     binding: Binding,
-    secret: String,
+    /// Sealed ([`crate::secret`]). `None` only before startup sealed it.
+    secret_sealed: Option<String>,
     scopes: Option<Value>,
 }
 
 const BINDING: &str =
     "SELECT id, module, route, company_id, run_as, active, created_by, created_at,
-        secret, scopes FROM module_route_binding";
+        secret_sealed, scopes FROM module_route_binding";
+
+/// Where a binding's secret is sealed, and the plain column it was in.
+pub(crate) const SECRET_COLUMN: crate::secret::SecretColumn = crate::secret::SecretColumn {
+    table: "module_route_binding",
+    legacy: "secret_legacy",
+    sealed: "secret_sealed",
+    row: "id",
+    company: "company_id",
+};
+
+fn secret_context(binding: Uuid, company: Option<Uuid>) -> SecretContext {
+    SecretContext::new(company, "module_route_binding", "secret_sealed", binding)
+}
+
+/// The secret of a binding as made, opened.
+async fn open_secret(kernel: &Kernel, keyed: &Keyed) -> Result<Option<Secret>> {
+    kernel
+        .secrets()
+        .open_optional(
+            &secret_context(keyed.binding.id, keyed.binding.company_id),
+            keyed.secret_sealed.as_deref(),
+        )
+        .await
+}
 
 /// The active binding of a signature route whose secret signed `request`,
 /// with the actor its commands run as. When the query names a binding
@@ -742,7 +768,10 @@ pub async fn verify(
     // one verified.
     let mut found = None;
     for keyed in bindings {
-        if verifier.verify(request, keyed.secret.as_bytes()) && found.is_none() {
+        let Some(secret) = open_secret(kernel, &keyed).await? else {
+            continue;
+        };
+        if verifier.verify(request, secret.expose().as_bytes()) && found.is_none() {
             found = Some(keyed);
         }
     }
@@ -964,16 +993,32 @@ impl Command for Bind {
             None => random_secret(),
         };
         // A secret verifies for one binding of a route only, so a request
-        // is never taken as another company's.
-        let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM module_route_binding
-                            WHERE module = $1 AND route = $2 AND secret = $3 AND active)",
-        )
+        // is never taken as another company's. The secrets are sealed, so
+        // the route's are opened and compared, under a lock on the route
+        // that a second bind of it waits for.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 7))")
+            .bind(format!(
+                "module_route_binding\n{}\n{}",
+                input.module, input.route
+            ))
+            .execute(&mut *ctx.conn)
+            .await?;
+        let others: Vec<Keyed> = sqlx::query_as(&format!(
+            "{BINDING} WHERE module = $1 AND route = $2 AND active"
+        ))
         .bind(&input.module)
         .bind(&input.route)
-        .bind(&secret)
-        .fetch_one(&mut *ctx.conn)
+        .fetch_all(&mut *ctx.conn)
         .await?;
+        let mut taken = false;
+        for other in &others {
+            if open_secret(ctx.kernel, other)
+                .await?
+                .is_some_and(|s| s.expose() == secret.as_str())
+            {
+                taken = true;
+            }
+        }
         if taken {
             return Err(Error::field(
                 "secret",
@@ -982,9 +1027,17 @@ impl Command for Bind {
             ));
         }
         let id = new_id();
+        let sealed = ctx
+            .kernel
+            .secrets()
+            .seal(
+                &secret_context(id, input.company_id),
+                &Secret::new(secret.clone()),
+            )
+            .await?;
         sqlx::query(
-            "INSERT INTO module_route_binding (id, module, route, company_id, run_as, secret,
-                 scopes, created_by)
+            "INSERT INTO module_route_binding (id, module, route, company_id, run_as,
+                 secret_sealed, scopes, created_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(id)
@@ -992,7 +1045,7 @@ impl Command for Bind {
         .bind(&input.route)
         .bind(input.company_id)
         .bind(input.run_as)
-        .bind(&secret)
+        .bind(&sealed)
         .bind(ctx.actor.scopes.as_ref().map(|scopes| json!(scopes)))
         .bind(ctx.actor.user_id)
         .execute(&mut *ctx.conn)

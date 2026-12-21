@@ -178,6 +178,7 @@ mod tests {
             principal: Default::default(),
             client: None,
             acting: None,
+            token: None,
         }
     }
 

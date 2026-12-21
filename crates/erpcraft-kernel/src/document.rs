@@ -410,6 +410,7 @@ pub async fn refresh_missing_summaries_batch(
         principal: Default::default(),
         client: None,
         acting: None,
+        token: None,
     };
     let mut tx = kernel.pool().begin().await?;
     let mut ctx = Ctx::internal(&mut tx, &actor, kernel, "document.refresh_summaries");

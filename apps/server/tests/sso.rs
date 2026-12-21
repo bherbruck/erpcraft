@@ -1563,13 +1563,20 @@ async fn the_client_secret_is_never_shown_or_recorded() {
     assert_eq!(updated["allowed_domains"], json!(["example.com"]));
 
     // The secret in use is the second one, kept where sign-in can read it.
-    assert_eq!(
-        t.count(&format!(
-            "SELECT count(*) FROM sso_provider_secret WHERE client_secret = '{SECOND}'"
-        ))
-        .await,
-        1
+    let (provider_id, sealed): (uuid::Uuid, String) =
+        sqlx::query_as("SELECT provider_id, client_secret_sealed FROM sso_provider_secret")
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert!(!sealed.contains(SECOND));
+    let context = erpcraft_kernel::secret::SecretContext::new(
+        None,
+        "sso_provider_secret",
+        "client_secret_sealed",
+        provider_id,
     );
+    let opened = t.kernel.secrets().open(&context, &sealed).await.unwrap();
+    assert_eq!(opened.expose(), SECOND);
 
     // Everything a caller can read.
     let (status, list) = t.get(&t.admin, "/api/entities/sso_provider").await;

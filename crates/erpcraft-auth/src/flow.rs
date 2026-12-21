@@ -26,6 +26,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use erpcraft_api::{ApiError, ApiResult, parse_body};
 use erpcraft_kernel::authz;
+use erpcraft_kernel::secret::Secret;
 use erpcraft_kernel::{Error, Kernel, PgPool, Result, new_id};
 use serde::Deserialize;
 use serde_json::json;
@@ -297,16 +298,25 @@ async fn start(
         .execute(pool)
         .await
         .map_err(Error::from)?;
+    let state_hash = hash_token(&state);
+    let sealed_verifier = sso
+        .kernel
+        .secrets()
+        .seal(
+            &crate::sso::verifier_context(&state_hash),
+            &Secret::new(verifier.clone()),
+        )
+        .await?;
     sqlx::query(
         "INSERT INTO sso_login_attempt
-            (state_hash, provider_id, nonce, pkce_verifier, browser_hash, cookie_id, return_to,
-             expires_at)
+            (state_hash, provider_id, nonce, pkce_verifier_sealed, browser_hash, cookie_id,
+             return_to, expires_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(mins => $8))",
     )
-    .bind(hash_token(&state))
+    .bind(&state_hash)
     .bind(provider.id)
     .bind(&nonce)
-    .bind(&verifier)
+    .bind(&sealed_verifier)
     .bind(hash_token(&browser))
     .bind(&cookie_id)
     .bind(&return_to)
@@ -358,7 +368,8 @@ struct SignedIn {
 struct Attempt {
     provider_id: Uuid,
     nonce: String,
-    pkce_verifier: String,
+    /// Sealed (see `erpcraft_kernel::secret`).
+    pkce_verifier_sealed: Option<String>,
     browser_hash: String,
     /// `None` for an attempt from before cookies had one exact name.
     cookie_id: Option<String>,
@@ -442,8 +453,8 @@ async fn finish(
     };
     let attempt: Option<Attempt> = sqlx::query_as(
         "DELETE FROM sso_login_attempt WHERE state_hash = $1
-         RETURNING provider_id, nonce, pkce_verifier, browser_hash, cookie_id, return_to,
-                   expires_at > now() AS live",
+         RETURNING provider_id, nonce, pkce_verifier_sealed, browser_hash, cookie_id,
+                   return_to, expires_at > now() AS live",
     )
     .bind(hash_token(state))
     .fetch_optional(pool)
@@ -500,13 +511,31 @@ async fn finish(
             "the HTTP client could not be set up",
         );
     };
-    let secret: Option<String> =
-        sqlx::query_scalar("SELECT client_secret FROM sso_provider_secret WHERE provider_id = $1")
-            .bind(provider.id)
-            .fetch_optional(pool)
-            .await?;
-    let Some(secret) = secret else {
+    let sealed: Option<String> = sqlx::query_scalar(
+        "SELECT client_secret_sealed FROM sso_provider_secret WHERE provider_id = $1",
+    )
+    .bind(provider.id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    let Some(sealed) = sealed else {
         return refuse("provider_unavailable", "the provider has no client secret");
+    };
+    let secrets = sso.kernel.secrets();
+    let secret = secrets
+        .open(&crate::sso::client_secret_context(provider.id), &sealed)
+        .await?;
+    let Some(verifier) = secrets
+        .open_optional(
+            &crate::sso::verifier_context(&hash_token(state)),
+            attempt.pkce_verifier_sealed.as_deref(),
+        )
+        .await?
+    else {
+        return refuse(
+            "invalid_state",
+            "the sign-in was started before an upgrade; start again",
+        );
     };
     let redirect_uri = sso.config.redirect_uri(&provider.slug).unwrap_or_default();
 
@@ -516,10 +545,10 @@ async fn finish(
             .exchange(
                 &discovery,
                 &provider.client_id,
-                &secret,
+                secret.expose(),
                 code,
                 &redirect_uri,
-                &attempt.pkce_verifier,
+                verifier.expose(),
             )
             .await?;
         oidc.identity(

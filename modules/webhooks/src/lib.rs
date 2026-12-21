@@ -19,6 +19,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use erpcraft_kernel::egress::{self, Entry, Policy};
 use erpcraft_kernel::entity::{DEFAULT_LIMIT, MAX_LIMIT, Page};
+use erpcraft_kernel::secret::{Secret, SecretColumn, SecretContext};
 use erpcraft_kernel::{
     Command, CommandSpec, Ctx, DynCommand, EntityMeta, Error, FieldMeta, FieldType, JsonSchema,
     Migration, Module, Result, Subscriber, async_trait, command, new_id, schemars,
@@ -70,6 +71,16 @@ impl WebhooksModule {
 }
 
 impl Module for WebhooksModule {
+    fn secret_columns(&self) -> Vec<SecretColumn> {
+        vec![SecretColumn {
+            table: "webhook_secret",
+            legacy: "secret_legacy",
+            sealed: "secret_sealed",
+            row: "webhook_id",
+            company: "NULL",
+        }]
+    }
+
     fn catalogues(&self) -> Vec<(&'static str, &'static str)> {
         erpcraft_kernel::catalogues!()
     }
@@ -89,6 +100,11 @@ impl Module for WebhooksModule {
                 version: 2,
                 name: "delivery_log",
                 sql: include_str!("../migrations/0002_delivery_log.sql"),
+            },
+            Migration {
+                version: 3,
+                name: "sealed_secret",
+                sql: include_str!("../migrations/0003_sealed_secret.sql"),
             },
         ]
     }
@@ -303,6 +319,23 @@ struct Create {
     egress: Egress,
 }
 
+/// Where a webhook's secret is sealed. The installation's data key, not
+/// the company's: `webhook.update` may change `company_id`, or clear it (a
+/// webhook for every company has none), and a context must never change
+/// for its row, or the stored secret would no longer open. Webhooks are
+/// administered for the whole installation, so the installation's key is
+/// also the one whose holders match who may manage them.
+pub(crate) fn secret_context(webhook: Uuid) -> SecretContext {
+    SecretContext::new(None, "webhook_secret", "secret_sealed", webhook)
+}
+
+async fn seal(ctx: &Ctx<'_>, webhook: Uuid, secret: &str) -> Result<String> {
+    ctx.kernel
+        .secrets()
+        .seal(&secret_context(webhook), &Secret::new(secret))
+        .await
+}
+
 #[async_trait]
 impl Command for Create {
     type Input = CreateInput;
@@ -350,9 +383,10 @@ impl Command for Create {
         .fetch_one(&mut *ctx.conn)
         .await
         .map_err(name_taken)?;
-        sqlx::query("INSERT INTO webhook_secret (webhook_id, secret) VALUES ($1, $2)")
+        let sealed = seal(ctx, id, &secret).await?;
+        sqlx::query("INSERT INTO webhook_secret (webhook_id, secret_sealed) VALUES ($1, $2)")
             .bind(id)
-            .bind(&secret)
+            .bind(&sealed)
             .execute(&mut *ctx.conn)
             .await?;
         Ok(Created { webhook, secret })
@@ -509,12 +543,14 @@ impl Command for SetSecret {
             }
             None => random_secret(),
         };
-        let updated = sqlx::query("UPDATE webhook_secret SET secret = $2 WHERE webhook_id = $1")
-            .bind(input.id)
-            .bind(&secret)
-            .execute(&mut *ctx.conn)
-            .await?
-            .rows_affected();
+        let sealed = seal(ctx, input.id, &secret).await?;
+        let updated =
+            sqlx::query("UPDATE webhook_secret SET secret_sealed = $2 WHERE webhook_id = $1")
+                .bind(input.id)
+                .bind(&sealed)
+                .execute(&mut *ctx.conn)
+                .await?
+                .rows_affected();
         if updated == 0 {
             return Err(Error::not_found("webhook"));
         }

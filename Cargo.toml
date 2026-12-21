@@ -51,6 +51,8 @@ erpcraft-exports = { path = "modules/exports" }
 erpcraft-notifications = { path = "modules/notifications" }
 erpcraft-tasks = { path = "modules/tasks" }
 erpcraft-comments = { path = "modules/comments" }
+erpcraft-connectors = { path = "modules/connectors" }
+erpcraft-workforce = { path = "modules/workforce" }
 
 # Used only by erpcraft-printing: every rendered page and every saved
 # template goes through it. Built on html5ever, a spec-compliant parser.

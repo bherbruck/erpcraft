@@ -51,8 +51,11 @@ pub fn modules(pool: PgPool) -> KernelBuilder {
         .module(erpcraft_commissions::CommissionsModule)
         .module(erpcraft_exports::ExportsModule)
         .module(erpcraft_notifications::NotificationsModule::from_env())
+        // Before tasks, which asks it for crews and shifts when present.
+        .module(erpcraft_workforce::WorkforceModule)
         .module(erpcraft_tasks::TasksModule)
         .module(erpcraft_comments::CommentsModule)
+        .module(erpcraft_connectors::ConnectorsModule::from_env())
 }
 
 /// The kernel with every in-tree module.

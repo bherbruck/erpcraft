@@ -1387,7 +1387,7 @@ fn packages() -> Vec<Package> {
                 .collect();
             let module = std::fs::read_to_string(dir.join("src/lib.rs"))
                 .ok()
-                .and_then(|lib| module_name(&lib));
+                .and_then(|lib| module_name(&lib, &dir));
             Package {
                 name: p["name"].as_str().unwrap().to_owned(),
                 dir,
@@ -1398,15 +1398,43 @@ fn packages() -> Vec<Package> {
         .collect()
 }
 
-/// The name in the first `impl Module for`'s `fn name`.
-fn module_name(source: &str) -> Option<String> {
+/// Whether a crate's lib.rs implements `Module`.
+fn implements_module(source: &str) -> bool {
+    source.contains("impl Module for") || source.contains("impl erpcraft_kernel::Module for")
+}
+
+/// The name the first `impl Module for`'s `fn name` returns: a literal, or
+/// a `const` of the crate (such as `MODULE`) resolved to its literal.
+/// `None` when the crate has no `impl Module`, or its name cannot be read
+/// (which `silo_zone_modules_reach_no_other_module` refuses).
+fn module_name(source: &str, dir: &std::path::Path) -> Option<String> {
     let at = source
         .find("impl Module for")
         .or_else(|| source.find("impl erpcraft_kernel::Module for"))?;
     let rest = &source[at..];
     let rest = &rest[rest.find("fn name(&self)")?..];
-    let rest = &rest[rest.find('"')? + 1..];
-    Some(rest[..rest.find('"')?].to_owned())
+    let rest = &rest[rest.find('{')? + 1..];
+    let body = rest[..rest.find('}')?].trim();
+    if let Some(literal) = body.strip_prefix('"') {
+        return Some(literal[..literal.find('"')?].to_owned());
+    }
+    // A constant: its last path segment, looked up in the crate's sources.
+    let ident = body.rsplit("::").next()?.trim();
+    let mut files = vec![];
+    sources(&dir.join("src"), &mut files);
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        for declared in [
+            format!("const {ident}: &str = \""),
+            format!("const {ident}: &'static str = \""),
+        ] {
+            if let Some(at) = text.find(&declared) {
+                let rest = &text[at + declared.len()..];
+                return Some(rest[..rest.find('"')?].to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// Every table a module's migrations create, with the module.
@@ -1509,6 +1537,27 @@ async fn silo_zone_modules_reach_no_other_module() {
     let packages = packages();
     let registry = kernel.registry();
 
+    // Every crate that implements Module resolves to a module the
+    // registry holds, so none is skipped by a name read wrong.
+    let unresolved: Vec<String> = packages
+        .iter()
+        .filter(|p| {
+            std::fs::read_to_string(p.dir.join("src/lib.rs"))
+                .is_ok_and(|lib| implements_module(&lib))
+        })
+        .filter(|p| {
+            p.module
+                .as_deref()
+                .is_none_or(|module| !registry.has_module(module))
+        })
+        .map(|p| format!("{} (read as {:?})", p.name, p.module))
+        .collect();
+    assert!(
+        unresolved.is_empty(),
+        "crates implementing Module whose name is not a registered module:\n{}",
+        unresolved.join("\n")
+    );
+
     let mut checked = 0;
     let mut found = vec![];
     for package in &packages {
@@ -1544,4 +1593,11 @@ async fn silo_zone_modules_reach_no_other_module() {
     );
     // And the kernel, the platform itself, is found as a module.
     assert!(packages.iter().any(|p| p.module.as_deref() == Some("gl")));
+    // Modules whose name is a constant are read too (they were skipped).
+    for name in ["connectors", "notifications"] {
+        assert!(
+            packages.iter().any(|p| p.module.as_deref() == Some(name)),
+            "{name}"
+        );
+    }
 }

@@ -16,6 +16,7 @@ import { PartyEditPage } from "@/pages/party-details";
 import { PrintPage } from "@/pages/print-page";
 import { ReportPage } from "@/pages/report-page";
 import { SignInPage } from "@/pages/sign-in";
+import { FormRunPage, RoleHomePage, ScreenPage } from "@/pages/surfaces";
 import { useApp } from "./context";
 import { SignedIn } from "./session";
 
@@ -37,6 +38,9 @@ export const createAppRouter = () =>
       ),
       children: [
         { index: true, element: <ToFirstCompany /> },
+        { path: "/screens/:module/:id", element: <ScreenPage /> },
+        { path: "/forms/:name", element: <FormRunPage /> },
+        { path: "/home", element: <RoleHomePage /> },
         {
           path: "/c/:company",
           element: <AppShell />,
