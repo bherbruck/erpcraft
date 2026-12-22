@@ -333,3 +333,20 @@ fn every_test_file_is_built() {
         );
     }
 }
+
+#[path = "production_batches.rs"]
+mod production_batches;
+#[path = "settle.rs"]
+mod settle;
+#[path = "formulation.rs"]
+mod formulation;
+#[path = "forecast.rs"]
+mod forecast;
+#[path = "weighing.rs"]
+mod weighing;
+#[path = "assets_construction.rs"]
+mod assets_construction;
+#[path = "commodity.rs"]
+mod commodity;
+#[path = "hedging.rs"]
+mod hedging;

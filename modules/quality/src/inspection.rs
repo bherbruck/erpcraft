@@ -964,6 +964,11 @@ impl Command for Complete {
             .map(|c| c.name.as_str())
             .collect();
         let passed = failed.is_empty();
+        // A pass records item property values once it has committed (by
+        // the subscriber); refused up front when they could not be.
+        if passed {
+            crate::properties::check(ctx, &inspection).await?;
+        }
         let note = clean(input.note, 2000);
         let mut signed_by = None;
         if plan.sign_off {

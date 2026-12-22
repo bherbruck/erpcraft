@@ -47,6 +47,7 @@ use uuid::Uuid;
 mod disposition;
 mod holds;
 mod inspection;
+mod properties;
 mod receive;
 mod scan;
 mod settings;
@@ -98,11 +99,18 @@ impl Module for QualityModule {
     }
 
     fn migrations(&self) -> Vec<Migration> {
-        vec![Migration {
-            version: 1,
-            name: "quality",
-            sql: include_str!("../migrations/0001_quality.sql"),
-        }]
+        vec![
+            Migration {
+                version: 1,
+                name: "quality",
+                sql: include_str!("../migrations/0001_quality.sql"),
+            },
+            Migration {
+                version: 2,
+                name: "property_results",
+                sql: include_str!("../migrations/0002_property_results.sql"),
+            },
+        ]
     }
 
     fn entities(&self) -> Vec<EntityMeta> {
@@ -283,6 +291,13 @@ fn entities() -> Vec<EntityMeta> {
             .field(
                 FieldMeta::new("sample_size", "Sample size", FieldType::Int)
                     .help("Samples to record; the plan's sample size when empty."),
+            )
+            .field(
+                FieldMeta::new("property_code", "Sets property", FieldType::Text).help(
+                    "The code of an item property this characteristic measures: when an \
+                     inspection by the plan passes, the mean of its results becomes the \
+                     item's value of that property (item_property.record).",
+                ),
             )
             .field(
                 FieldMeta::new("required", "Required", FieldType::Bool).help(

@@ -610,7 +610,7 @@ async fn report_views_wait_for_the_kernel_contract() {
     assert_eq!(
         u.count("SELECT count(*) FROM erpcraft_migration WHERE name = 'report_views'")
             .await,
-        7
+        8
     );
     assert!(
         u.count("SELECT count(*) FROM information_schema.views WHERE table_schema = 'report_v1'")

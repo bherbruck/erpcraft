@@ -51,7 +51,17 @@ pub(crate) fn views() -> Vec<ReportView> {
         .column("usable", Boolean, "Whether stock in it may be used.")
         .column("pickable", Boolean, "Whether stock may be picked from it.")
         .column("active", Boolean, "Whether it is still in use.")
-        .custom("warehouse"),
+        .custom("warehouse")
+        .column(
+            "held_by_party_type",
+            Text,
+            "customer or vendor: the kind of party holding it, if any.",
+        )
+        .column(
+            "held_by_party_id",
+            Uuid,
+            "The party at whose place the company's goods are kept, if not its own.",
+        ),
         item(
             ReportView::v1(
                 "stock_on_hand",
@@ -65,7 +75,17 @@ pub(crate) fn views() -> Vec<ReportView> {
         .column("warehouse_name", Text, "The warehouse's name.")
         .column("qty", Numeric, "Quantity on hand, in the item's unit.")
         .column("value", Numeric, "Its value.")
-        .column("last_cost", Numeric, "The unit cost of the last receipt."),
+        .column("last_cost", Numeric, "The unit cost of the last receipt.")
+        .column(
+            "held_by_party_type",
+            Text,
+            "customer or vendor: the kind of party holding the warehouse, if any.",
+        )
+        .column(
+            "held_by_party_id",
+            Uuid,
+            "The party at whose place the goods are kept, if not the company's own.",
+        ),
         item(
             ReportView::v1(
                 "stock_on_hand_lot",

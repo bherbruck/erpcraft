@@ -46,6 +46,7 @@ pub mod site_cost;
 pub mod hu;
 pub mod lot_status;
 pub mod holds;
+pub mod properties;
 
 pub use locations::{Locations, line_scopes, locations};
 pub use lots::{LineLot, LotQty, Tracking};
@@ -182,6 +183,16 @@ impl Module for StockModule {
                 version: 24,
                 name: "holds",
                 sql: include_str!("../migrations/0024_holds.sql"),
+            },
+            Migration {
+                version: 26,
+                name: "held_by_party",
+                sql: include_str!("../migrations/0026_held_by_party.sql"),
+            },
+            Migration {
+                version: 27,
+                name: "item_properties",
+                sql: include_str!("../migrations/0027_item_properties.sql"),
             },
         ]
     }
@@ -418,6 +429,30 @@ impl Module for StockModule {
                 ))
                 .field(FieldMeta::new("active", "Active", FieldType::Bool))
                 .field(created())
+                .field(
+                    FieldMeta::new(
+                        "held_by_party_type",
+                        "Held by (type)",
+                        FieldType::options(&["customer", "vendor"]),
+                    )
+                        .help(
+                            "customer or vendor: the kind of party that holds the warehouse. \
+                             Empty for the company's own place.",
+                        ),
+                )
+                .field(
+                    FieldMeta::new(
+                        "held_by_party_id",
+                        "Held by",
+                        FieldType::entity_named_by("held_by_party_type"),
+                    )
+                    .help(
+                        "The party at whose place the company's own goods are kept: stock on \
+                         consignment, goods at a processor or co-packer, a site run by a \
+                         third party. The stock stays the company's and is valued as before.",
+                    ),
+                )
+                .written_together(&["held_by_party_type", "held_by_party_id"])
                 .order_by(&["code"])
                 .search(&["code", "name"])
                 .company_field("company_id"),
@@ -492,6 +527,7 @@ impl Module for StockModule {
         .into_iter()
         .chain(hu::entities())
         .chain(holds::entities())
+        .chain(properties::entities())
         .collect()
     }
 
@@ -521,6 +557,8 @@ impl Module for StockModule {
             command(holds::Release),
             command(holds::SetReceiveHold),
             command(holds::ClearReceiveHold),
+            command(properties::Record),
+            command(properties::Values),
         ]
     }
 
@@ -1515,6 +1553,11 @@ struct OnHandInput {
     /// Only warehouses that hold goods in transit (true), or none of them
     /// (false).
     transit: Option<bool>,
+    /// Only the warehouses this party (a customer or vendor id) holds.
+    held_by_party_id: Option<Uuid>,
+    /// Only warehouses some party holds (true: own goods at others'
+    /// places), or only the company's own (false).
+    held_by_party: Option<bool>,
 }
 
 #[derive(Serialize, JsonSchema, sqlx::FromRow)]
@@ -1530,6 +1573,10 @@ struct OnHandRow {
     site_id: Option<Uuid>,
     /// Whether the warehouse holds goods in transit.
     transit: bool,
+    /// customer or vendor: the kind of party holding the warehouse, if any.
+    held_by_party_type: Option<String>,
+    /// The party at whose place the goods are kept, if not the company's own.
+    held_by_party_id: Option<Uuid>,
     qty: Decimal,
     /// Of the quantity, what may not be used: goods of lots or handling
     /// units on hold or rejected, or everything in a warehouse that is not
@@ -1568,7 +1615,9 @@ impl Command for OnHand {
              the value of stock entries is withheld. warehouse_id takes the locations inside \
              the warehouse with it; site_id gives one site's warehouses; transit true gives \
              the goods on their way between sites. blocked is what of the quantity may not \
-             be used: held or rejected lots and handling units, warehouses not usable.",
+             be used: held or rejected lots and handling units, warehouses not usable. \
+             held_by_party_id names the party (customer or vendor) holding the warehouse; \
+             filter by one party, or with held_by_party true for own goods at others' places.",
         )
         .report("Stock on hand")
         .permission("stock_entry:read")
@@ -1591,7 +1640,7 @@ impl Command for OnHand {
                     CASE WHEN $5 THEN i.code END AS item_code,
                     CASE WHEN $5 THEN i.name END AS item_name, i.uom,
                     l.warehouse_id, CASE WHEN $6 THEN w.code END AS warehouse_code,
-                    w.site_id, w.transit, l.qty,
+                    w.site_id, w.transit, w.held_by_party_type, w.held_by_party_id, l.qty,
                     COALESCE(stock_blocked_qty(l.item_id, l.warehouse_id), 0) AS blocked,
                     CASE WHEN $4 THEN l.value END AS value,
                     CASE WHEN $4 THEN round(l.value / l.qty, 6) END AS average_cost
@@ -1609,6 +1658,8 @@ impl Command for OnHand {
                    SELECT id FROM down))
                AND ($7::uuid IS NULL OR w.site_id = $7)
                AND ($8::bool IS NULL OR w.transit = $8)
+               AND ($9::uuid IS NULL OR w.held_by_party_id = $9)
+               AND ($10::bool IS NULL OR (w.held_by_party_id IS NOT NULL) = $10)
              ORDER BY i.code, w.code",
         )
         .bind(input.company_id)
@@ -1619,6 +1670,8 @@ impl Command for OnHand {
         .bind(warehouses)
         .bind(input.site_id)
         .bind(input.transit)
+        .bind(input.held_by_party_id)
+        .bind(input.held_by_party)
         .fetch_all(&mut *ctx.conn)
         .await?;
         Ok(OnHandOutput {

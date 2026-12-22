@@ -15,6 +15,10 @@ pub enum Method {
     /// switching to straight line over the remaining life once that is
     /// more.
     DecliningBalance,
+    /// By the units the asset gives (output, distance, hours, unit-days):
+    /// each month takes its units' share of what is left over the units
+    /// still expected. See [`units`].
+    UnitsOfProduction,
     /// Not depreciated: land.
     None,
 }
@@ -24,7 +28,17 @@ impl Method {
         match text {
             "straight_line" => Method::StraightLine,
             "declining_balance" => Method::DecliningBalance,
+            "units_of_production" => Method::UnitsOfProduction,
             _ => Method::None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Method::StraightLine => "straight_line",
+            Method::DecliningBalance => "declining_balance",
+            Method::UnitsOfProduction => "units_of_production",
+            Method::None => "none",
         }
     }
 }
@@ -49,6 +63,10 @@ pub struct Params {
     pub accumulated: Decimal,
     /// Decimal places of the accounting currency.
     pub places: u32,
+    /// For units of production: the units expected from `basis` on.
+    pub total_units: Decimal,
+    /// How many units the asset is from `basis` on (1 when not counted).
+    pub quantity: Decimal,
 }
 
 /// The first day of the month of `date`.
@@ -81,7 +99,10 @@ pub fn months_between(from: NaiveDate, to: NaiveDate) -> i32 {
 /// first day of the month and the amount. Months of nothing are left out.
 pub fn plan(p: &Params) -> Vec<(NaiveDate, Decimal)> {
     let mut out = Vec::new();
-    if p.method == Method::None || p.life <= 0 || p.elapsed >= p.life {
+    if matches!(p.method, Method::None | Method::UnitsOfProduction)
+        || p.life <= 0
+        || p.elapsed >= p.life
+    {
         return out;
     }
     let round = |d: Decimal| round_money(d, p.places);
@@ -134,7 +155,7 @@ pub fn plan(p: &Params) -> Vec<(NaiveDate, Decimal)> {
                 block_done += amount;
                 amount
             }
-            Method::None => Decimal::ZERO,
+            Method::None | Method::UnitsOfProduction => Decimal::ZERO,
         };
         if amount > Decimal::ZERO {
             out.push((month, amount));
@@ -142,6 +163,48 @@ pub fn plan(p: &Params) -> Vec<(NaiveDate, Decimal)> {
         accumulated += amount;
         elapsed += 1;
         month = next_month(month);
+    }
+    out
+}
+
+/// Units of production: each month's depreciation, given the units of
+/// every month from `basis` on (in order) and what was posted from `basis`
+/// on already (`posted`, and the months it covers in `done`).
+///
+/// What is left at `basis` (cost less salvage less accumulated) is spread
+/// over `total_units`: after U units the asset has lost U / total of it,
+/// rounded to the cent, never more than all of it. A month's amount is
+/// that, less what was depreciated before; so a month whose units were
+/// stated late is caught up by the next month depreciated, and rounding
+/// never adds up.
+pub fn units(
+    p: &Params,
+    months: &[(NaiveDate, Decimal)],
+    done: &std::collections::BTreeSet<NaiveDate>,
+    posted: Decimal,
+) -> Vec<(NaiveDate, Decimal)> {
+    let mut out = Vec::new();
+    let left = p.cost - p.salvage - p.accumulated;
+    if left <= Decimal::ZERO || p.total_units <= Decimal::ZERO {
+        return out;
+    }
+    let mut taken = posted;
+    let mut used = Decimal::ZERO;
+    for (month, qty) in months {
+        used += *qty;
+        if done.contains(month) {
+            continue;
+        }
+        let target = if used >= p.total_units {
+            left
+        } else {
+            round_money(left * used / p.total_units, p.places)
+        };
+        let amount = (target - taken).min(left - taken);
+        if amount > Decimal::ZERO {
+            out.push((*month, amount));
+            taken += amount;
+        }
     }
     out
 }
@@ -169,6 +232,8 @@ mod tests {
             elapsed: 0,
             accumulated: Decimal::ZERO,
             places: 2,
+            total_units: Decimal::ZERO,
+            quantity: Decimal::ONE,
         }
     }
 
@@ -271,6 +336,50 @@ mod tests {
     #[test]
     fn land_is_not_depreciated() {
         assert!(plan(&params(Method::None, "50000", 0, "0", "2026-01-01")).is_empty());
+    }
+
+    #[test]
+    fn units_of_production_follow_the_units_and_never_pass_the_total() {
+        let mut p = params(Method::UnitsOfProduction, "1000", 0, "0", "2026-01-01");
+        p.salvage = d("100");
+        p.total_units = d("300");
+        let months = vec![
+            (date("2026-01-01"), d("100")),
+            (date("2026-02-01"), d("0")),
+            (date("2026-03-01"), d("50")),
+            (date("2026-04-01"), d("200")),
+        ];
+        let none = std::collections::BTreeSet::new();
+        let plan = units(&p, &months, &none, Decimal::ZERO);
+        // 900 over 300 units: 3 a unit; nothing in February; the last
+        // month takes what is left, not 600.
+        assert_eq!(
+            plan,
+            vec![
+                (date("2026-01-01"), d("300")),
+                (date("2026-03-01"), d("150")),
+                (date("2026-04-01"), d("450")),
+            ]
+        );
+        // January posted already: the rest is as before.
+        let done = [date("2026-01-01")].into_iter().collect();
+        assert_eq!(
+            units(&p, &months, &done, d("300"))[0],
+            (date("2026-03-01"), d("150"))
+        );
+    }
+
+    #[test]
+    fn units_of_production_round_without_drift() {
+        let mut p = params(Method::UnitsOfProduction, "100", 0, "0", "2026-01-01");
+        p.total_units = d("3");
+        let months: Vec<_> = ["2026-01-01", "2026-02-01", "2026-03-01"]
+            .iter()
+            .map(|m| (date(m), d("1")))
+            .collect();
+        let plan = units(&p, &months, &Default::default(), Decimal::ZERO);
+        let amounts: Vec<Decimal> = plan.iter().map(|(_, a)| *a).collect();
+        assert_eq!(amounts, vec![d("33.33"), d("33.34"), d("33.33")]);
     }
 
     #[test]

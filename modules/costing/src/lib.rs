@@ -28,6 +28,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod settlement;
+
+pub use settlement::{SETTLEMENT_ACCOUNT, SETTLEMENT_VARIANCE};
+
 const COST_VERSION: &str = "cost_version";
 /// The account purpose of a revaluation to a new standard.
 pub const REVALUATION: &str = "standard_cost_revaluation";
@@ -66,19 +70,31 @@ impl Module for CostingModule {
             version: 3,
             name: "clear_site",
             sql: include_str!("../migrations/0003_clear_site.sql"),
+        },
+        Migration {
+            version: 4,
+            name: "cost_settlement",
+            sql: include_str!("../migrations/0004_cost_settlement.sql"),
         }]
     }
 
     fn doc_types(&self) -> Vec<Arc<dyn DocumentHandler>> {
-        vec![Arc::new(CostVersion)]
+        vec![Arc::new(CostVersion), Arc::new(settlement::CostSettlement)]
     }
 
     fn commands(&self) -> Vec<Arc<dyn DynCommand>> {
-        vec![command(Rollup), command(Activate)]
+        vec![
+            command(Rollup),
+            command(Activate),
+            command(settlement::Post),
+            command(settlement::Reverse),
+            command(settlement::Preview),
+            command(settlement::Run),
+        ]
     }
 
     fn reversal_hooks(&self) -> Vec<Arc<dyn document::ReversalHook>> {
-        vec![Arc::new(StandardReversal)]
+        vec![Arc::new(settlement::SettledReversal), Arc::new(StandardReversal)]
     }
 }
 

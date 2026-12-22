@@ -1,0 +1,16 @@
+[package]
+name = "erpcraft-formulation"
+description = "erpcraft formulation: least-cost recipe formulation against property specifications"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+erpcraft-kernel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+uuid.workspace = true
+microlp.workspace = true

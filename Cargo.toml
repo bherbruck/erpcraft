@@ -9,6 +9,7 @@ rust-version = "1.88"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+microlp = "0.9"
 regex = "1"
 erpcraft-core = { path = "crates/erpcraft-core" }
 erpcraft-db = { path = "crates/erpcraft-db" }
@@ -56,6 +57,10 @@ erpcraft-workforce = { path = "modules/workforce" }
 erpcraft-warehouse = { path = "modules/warehouse" }
 erpcraft-shipping = { path = "modules/shipping" }
 erpcraft-quality = { path = "modules/quality" }
+erpcraft-weighing = { path = "modules/weighing" }
+erpcraft-commodity-contracts = { path = "modules/commodity_contracts" }
+erpcraft-hedging = { path = "modules/hedging" }
+erpcraft-formulation = { path = "modules/formulation" }
 
 # Used only by erpcraft-printing: every rendered page and every saved
 # template goes through it. Built on html5ever, a spec-compliant parser.

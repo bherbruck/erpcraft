@@ -496,6 +496,29 @@ impl Command for Reverse {
                 "asset {code} has been disposed of since: reverse its disposal first"
             )));
         }
+        // A revision or a transfer took the months before it as they were
+        // posted: they are not restated.
+        let settled: Option<String> = sqlx::query_scalar(
+            "SELECT a.code FROM depreciation_run_line l JOIN asset a ON a.id = l.asset_id
+             WHERE l.document_id = $1
+               AND (EXISTS (SELECT 1 FROM asset_revision r
+                            WHERE r.asset_id = l.asset_id AND NOT r.reversed
+                              AND r.from_month > l.first_month)
+                    OR EXISTS (SELECT 1 FROM asset_transfer t
+                               JOIN document d ON d.id = t.document_id
+                               WHERE t.asset_id = l.asset_id AND d.status = 'posted'
+                                 AND d.doc_date >= l.first_month))
+             ORDER BY a.code LIMIT 1",
+        )
+        .bind(doc.id)
+        .fetch_optional(&mut *ctx.conn)
+        .await?;
+        if let Some(code) = settled {
+            return Err(Error::state(format!(
+                "asset {code} was revised, transferred or partly disposed of after this run: \
+                 the months it depreciated are not restated"
+            )));
+        }
         if let Some(original) = document::postings_for(&mut *ctx.conn, doc.id)
             .await?
             .into_iter()

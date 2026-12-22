@@ -29,6 +29,10 @@ mod report;
 mod report_views;
 mod routing;
 mod hold;
+mod batch;
+mod outputs;
+mod specs;
+pub mod versions;
 
 const PRODUCTION_ORDER: &str = "production_order";
 
@@ -118,6 +122,26 @@ impl Module for ManufacturingModule {
                 version: 13,
                 name: "operation_hold",
                 sql: include_str!("../migrations/0013_operation_hold.sql"),
+            },
+            Migration {
+                version: 14,
+                name: "secondary_outputs",
+                sql: include_str!("../migrations/0014_secondary_outputs.sql"),
+            },
+            Migration {
+                version: 15,
+                name: "production_batches",
+                sql: include_str!("../migrations/0015_production_batches.sql"),
+            },
+            Migration {
+                version: 16,
+                name: "bill_versions",
+                sql: include_str!("../migrations/0016_bill_versions.sql"),
+            },
+            Migration {
+                version: 17,
+                name: "recipe_specs",
+                sql: include_str!("../migrations/0017_recipe_specs.sql"),
             },
         ]
     }
@@ -337,6 +361,10 @@ impl Module for ManufacturingModule {
         ];
         all.extend(routing::entities());
         all.extend(operations::entities());
+        versions::extend_bom(&mut all);
+        all.extend(specs::entities());
+        outputs::extend_bom(&mut all);
+        all.extend(outputs::entities());
         all
     }
 
@@ -344,6 +372,7 @@ impl Module for ManufacturingModule {
         vec![
             Arc::new(ProductionOrder),
             Arc::new(report::ProductionReport),
+            Arc::new(batch::ProductionBatch),
         ]
     }
 
@@ -364,6 +393,17 @@ impl Module for ManufacturingModule {
         ];
         all.extend(operations::step_commands().into_iter().map(command));
         all.extend([command(hold::HoldOperation), command(hold::ReleaseOperation)]);
+        all.extend([
+            command(versions::InForce),
+            command(versions::CreateVersion),
+            command(specs::Get),
+        ]);
+        all.extend([
+            command(batch::ReportBatch),
+            command(batch::Post),
+            command(batch::Reverse),
+            command(batch::Outputs),
+        ]);
         all
     }
 
@@ -514,7 +554,10 @@ pub async fn released(
                 sum(GREATEST(c.qty - COALESCE((
                     SELECT sum(rc.qty) FROM production_report_component rc
                     JOIN document rd ON rd.id = rc.document_id AND rd.status = 'posted'
-                    WHERE rc.component_id = c.id), 0), 0))
+                    WHERE rc.component_id = c.id), 0) - COALESCE((
+                    SELECT sum(bi.qty) FROM production_batch_input bi
+                    JOIN document bd ON bd.id = bi.document_id AND bd.status = 'posted'
+                    WHERE bi.component_id = c.id), 0), 0))
          FROM production_order_component c
          JOIN production_order o ON o.document_id = c.document_id
          JOIN document d ON d.id = c.document_id
@@ -529,7 +572,11 @@ pub async fn released(
                 sum(GREATEST(o.qty - COALESCE((
                     SELECT sum(r.output_qty) FROM production_report r
                     JOIN document rd ON rd.id = r.document_id AND rd.status = 'posted'
-                    WHERE r.order_id = o.document_id), 0), 0))
+                    WHERE r.order_id = o.document_id), 0) - COALESCE((
+                    SELECT sum(bo.qty) FROM production_batch_output bo
+                    JOIN production_batch pb ON pb.document_id = bo.document_id
+                    JOIN document bd ON bd.id = bo.document_id AND bd.status = 'posted'
+                    WHERE pb.order_id = o.document_id AND bo.kind = 'main'), 0), 0))
          FROM production_order o
          JOIN bom b ON b.id = o.bom_id
          JOIN document d ON d.id = o.document_id
@@ -726,6 +773,34 @@ impl DocumentHandler for ProductionOrder {
                     ],
                 },
                 CollectionMeta {
+                    name: "outputs".into(),
+                    label: "Co-products and by-products".into(),
+                    fields: vec![
+                        FieldMeta::line_id(),
+                        FieldMeta::line_no(),
+                        FieldMeta::new("item_id", "Item", FieldType::link("item")).readonly(),
+                        FieldMeta::new(
+                            "kind",
+                            "Kind",
+                            FieldType::options(&["co_product", "by_product"]),
+                        )
+                        .readonly(),
+                        FieldMeta::new("qty", "Planned", FieldType::Decimal)
+                            .quantity()
+                            .unit_of("item_id", "uom")
+                            .readonly(),
+                        FieldMeta::new("cost_share", "Cost share (%)", FieldType::Decimal)
+                            .percent(4)
+                            .readonly(),
+                        FieldMeta::new("sales_price", "Sales price", FieldType::Decimal)
+                            .unit_price()
+                            .readonly(),
+                        FieldMeta::new("credit_value", "Credit value", FieldType::Decimal)
+                            .unit_price()
+                            .readonly(),
+                    ],
+                },
+                CollectionMeta {
                     name: "operations".into(),
                     label: "Operations".into(),
                     fields: vec![
@@ -902,6 +977,7 @@ impl DocumentHandler for ProductionOrder {
             "components": load_components(conn, doc.id).await?,
             "activities": load_activities(conn, doc.id).await?,
             "operations": routing::operations(conn, doc.id).await?,
+            "outputs": outputs::load(conn, doc.id).await?,
         }))
     }
 }
@@ -951,6 +1027,8 @@ impl Command for Release {
             )));
         }
         let order = load_order(&mut *ctx.conn, doc.id).await?;
+        // The version of its bill in force on its date at its site.
+        let order = versions::pick_at_release(ctx, &doc, order).await?;
         // The share lock holds the bill still while its lines are copied.
         let (code, output_qty, output_factor, active): (String, Decimal, Decimal, bool) =
             sqlx::query_as(
@@ -996,11 +1074,8 @@ impl Command for Release {
         .bind(order.bom_id)
         .fetch_all(&mut *ctx.conn)
         .await?;
-        if lines.is_empty() {
-            return Err(Error::validation(format!(
-                "bill of materials {code} has no components"
-            )));
-        }
+        // A bill with no components is a collect step: its output comes in
+        // at zero, at its absorbed cost or at a provisional cost.
         // Written before the transition: a released order is locked. One
         // statement for all components.
         let mut items = Vec::with_capacity(lines.len());
@@ -1033,6 +1108,8 @@ impl Command for Release {
         .bind(&quantities)
         .execute(&mut *ctx.conn)
         .await?;
+        // Its co-products and by-products, and how its cost is split.
+        outputs::release(ctx, &doc, order.bom_id, &scaled).await?;
         // Its routing, at the company's work centers and rates now: a
         // versioned routing valid on the order's date makes it tracked by
         // operation; otherwise the bill's activities and simple routing are
@@ -1131,6 +1208,11 @@ impl Command for Cancel {
                 "this production order has posted reports: reverse them, or close the order",
             ));
         }
+        if batch::has_posted_batches(&mut *ctx.conn, doc.id).await? {
+            return Err(Error::state(
+                "this production order has posted batches: reverse them, or finish the order",
+            ));
+        }
         erpcraft_stock::release(&mut *ctx.conn, doc.id).await?;
         document::transition(ctx, &mut doc, "cancelled").await?;
         document::view(ctx, doc).await
@@ -1151,9 +1233,29 @@ struct CompleteInput {
     #[serde(default)]
     lots: Vec<LineLot>,
     /// For components tracked by lot or serial number: the lots consumed,
-    /// per component line.
+    /// per component line. A line may also give the actual quantity
+    /// consumed and the handling unit it came out of.
     #[serde(default)]
     components: Vec<ComponentLots>,
+    /// The actual quantity of the product made, in its stock unit. The
+    /// order's quantity when left out.
+    #[serde(default)]
+    qty: Option<Decimal>,
+    /// The handling unit the product goes into.
+    #[serde(default)]
+    hu_id: Option<Uuid>,
+    /// Receive the product at this cost per stock unit, to be settled
+    /// later, instead of what the order cost.
+    #[serde(default)]
+    provisional_unit_cost: Option<Decimal>,
+    /// The co-products and by-products made, with actual quantities and
+    /// lots. Those of the order left out are made as planned.
+    #[serde(default)]
+    outputs: Vec<batch::OutputLine>,
+    /// Items consumed that are not components of the order (all of which
+    /// is a usage variance), with their quantities.
+    #[serde(default)]
+    inputs: Vec<batch::InputLine>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1162,7 +1264,31 @@ struct ComponentLots {
     /// The component line (its id in `components`).
     line_id: Uuid,
     /// The lots of it consumed, adding up to its quantity.
+    #[serde(default)]
     lots: Vec<LineLot>,
+    /// The actual quantity consumed, in the item's stock unit. What the
+    /// bill expects for the quantity made when left out.
+    #[serde(default)]
+    qty: Option<Decimal>,
+    /// The handling unit it came out of.
+    #[serde(default)]
+    hu_id: Option<Uuid>,
+}
+
+impl CompleteInput {
+    /// Whether the completion states actual quantities or anything else
+    /// only a batch posts.
+    fn is_actual(&self) -> bool {
+        self.qty.is_some()
+            || self.hu_id.is_some()
+            || self.provisional_unit_cost.is_some()
+            || !self.outputs.is_empty()
+            || !self.inputs.is_empty()
+            || self
+                .components
+                .iter()
+                .any(|c| c.qty.is_some() || c.hu_id.is_some())
+    }
 }
 
 struct Complete;
@@ -1184,7 +1310,16 @@ impl Command for Complete {
              component is short, nothing is posted, unless the company's policy lets stock go \
              below zero. Components and products tracked by lot or serial number name their \
              lots here (`components`, `lots`): what was consumed and what was made, which \
-             traceability links by the order. Completing an order that is already \
+             traceability links by the order. \
+             A completion may state actual quantities: the product made (`qty`), each \
+             component consumed (`components[].qty`, `hu_id`), other items consumed \
+             (`inputs`), co-products and by-products made (`outputs`; those left out are made \
+             as planned) and a provisional cost (`provisional_unit_cost`). Such a completion, \
+             and any of an order whose bill has co-products or by-products, is posted as one \
+             production_batch that finishes the order (see production_order.report_batch: \
+             usage variance, cost split, provisional cost); it also needs production_batch:create \
+             and production_batch:post. An order already reported in batches is finished by its \
+             last batch instead. Completing an order that is already \
              completed returns it unchanged.",
         )
         .from_states(&["released"])
@@ -1211,10 +1346,15 @@ impl Command for Complete {
             ));
         }
         let components = load_components(&mut *ctx.conn, doc.id).await?;
-        if components.is_empty() {
-            return Err(Error::internal(
-                "a released production order has no components",
+        if batch::has_posted_batches(&mut *ctx.conn, doc.id).await? {
+            return Err(Error::state(
+                "this production order is reported in batches: finish it with \
+                 production_order.report_batch and finish",
             ));
+        }
+        let planned_outputs = outputs::load(&mut *ctx.conn, doc.id).await?;
+        if input.is_actual() || !planned_outputs.is_empty() {
+            return complete_as_batch(ctx, doc, &order, &components, planned_outputs, input).await;
         }
         // The inventory account of each component and of the product.
         let mut accounts = vec![];
@@ -1613,6 +1753,68 @@ impl Command for Complete {
     }
 }
 
+/// Complete an order by one batch that finishes it.
+async fn complete_as_batch(
+    ctx: &mut Ctx<'_>,
+    doc: Document,
+    order: &Order,
+    components: &[Component],
+    planned_outputs: Vec<outputs::OrderOutput>,
+    input: CompleteInput,
+) -> Result<DocumentView> {
+    let mut inputs = vec![];
+    for (index, named) in input.components.iter().enumerate() {
+        let Some(component) = components.iter().find(|c| c.id == named.line_id) else {
+            return Err(Error::line(
+                "components",
+                index + 1,
+                Some("line_id"),
+                "not a component line of this order",
+            ));
+        };
+        inputs.push(batch::InputLine {
+            id: None,
+            item_id: component.item_id,
+            qty: named.qty,
+            lots: named.lots.clone(),
+            hu_id: named.hu_id,
+        });
+    }
+    inputs.extend(input.inputs);
+    let mut made = vec![batch::OutputLine {
+        id: None,
+        item_id: None,
+        qty: input.qty.unwrap_or(order.qty),
+        lots: input.lots,
+        hu_id: input.hu_id,
+        provisional_unit_cost: input.provisional_unit_cost,
+    }];
+    for planned in &planned_outputs {
+        if !input.outputs.iter().any(|o| o.item_id == Some(planned.item_id)) {
+            made.push(batch::OutputLine {
+                id: None,
+                item_id: Some(planned.item_id),
+                qty: planned.qty,
+                lots: vec![],
+                hu_id: None,
+                provisional_unit_cost: None,
+            });
+        }
+    }
+    made.extend(input.outputs);
+    let body = json!({
+        "order_id": doc.id,
+        "backflush": true,
+        "finish": true,
+        "inputs": inputs,
+        "outputs": made,
+    });
+    let date = input.posting_date.unwrap_or(doc.doc_date);
+    batch::create_and_post(ctx, doc.company_id, date, doc.memo.clone(), body).await?;
+    let doc = document::header(ctx, PRODUCTION_ORDER, doc.id).await?;
+    document::view(ctx, doc).await
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReverseInput {
@@ -1638,7 +1840,8 @@ impl Command for Reverse {
             "production_order.reverse",
             "Cancel a completed production order by a second posting that takes the product \
              out of stock and puts every component back at the value it left for, in both \
-             ledgers. Refused if the product has since left the warehouse.",
+             ledgers. An order completed by production batches has each of its batches \
+             reversed. Refused if the product has since left the warehouse.",
         )
         .from_states(&["completed"])
         .destructive()
@@ -1657,11 +1860,19 @@ impl Command for Reverse {
                 doc.status
             )));
         }
-        let original = document::original_posting(&mut *ctx.conn, &doc).await?;
-        let memo = input
-            .memo
-            .or_else(|| doc.number.as_ref().map(|n| format!("Reversal of {n}")));
-        document::reverse_posting(ctx, original.id, input.posting_date, memo).await?;
+        let own = document::postings_for(&mut *ctx.conn, doc.id).await?;
+        if !own.iter().any(|p| p.reverses_id.is_none())
+            && batch::has_posted_batches(&mut *ctx.conn, doc.id).await?
+        {
+            // Completed by batches: each is reversed.
+            batch::reverse_all(ctx, doc.id, input.posting_date).await?;
+        } else {
+            let original = document::original_posting(&mut *ctx.conn, &doc).await?;
+            let memo = input
+                .memo
+                .or_else(|| doc.number.as_ref().map(|n| format!("Reversal of {n}")));
+            document::reverse_posting(ctx, original.id, input.posting_date, memo).await?;
+        }
         document::transition(ctx, &mut doc, "reversed").await?;
         document::view(ctx, doc).await
     }

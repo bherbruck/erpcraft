@@ -13,6 +13,8 @@
 //! or made, and from whom. It suggests; it orders nothing by itself, but
 //! drafts purchase and production orders when asked.
 
+pub mod forecast;
+pub mod forecast_cmd;
 pub mod mrp;
 pub mod mrp_run;
 
@@ -72,6 +74,16 @@ impl Module for PlanningModule {
                 version: 4,
                 name: "mrp",
                 sql: include_str!("../migrations/0004_mrp.sql"),
+            },
+            Migration {
+                version: 5,
+                name: "forecast",
+                sql: include_str!("../migrations/0005_forecast.sql"),
+            },
+            Migration {
+                version: 6,
+                name: "forecast_bounds",
+                sql: include_str!("../migrations/0006_forecast_bounds.sql"),
             },
         ]
     }
@@ -212,6 +224,8 @@ impl Module for PlanningModule {
                 .order_by(&["item_id", "vendor_id"])
                 .plural("Item vendors")
                 .company_field("company_id"),
+            forecast_cmd::version_entity(),
+            forecast_cmd::entry_entity(),
         ]
     }
 
@@ -222,6 +236,14 @@ impl Module for PlanningModule {
             command(DraftPurchaseOrders),
             command(DraftProductionOrders),
             command(mrp_run::Mrp),
+            command(forecast_cmd::CreateVersion),
+            command(forecast_cmd::UpdateVersion),
+            command(forecast_cmd::Activate),
+            command(forecast_cmd::Archive),
+            command(forecast_cmd::DeleteVersion),
+            command(forecast_cmd::ReplaceEntries),
+            command(forecast_cmd::CompareActual),
+            command(forecast_cmd::CompareVersions),
         ]
     }
 
@@ -254,6 +276,9 @@ pub struct AvailabilityInput {
     /// below zero.
     #[serde(default)]
     short_only: bool,
+    /// Forecast entries starting by this day count in the forecast columns;
+    /// every one not wholly past when omitted.
+    forecast_until: Option<NaiveDate>,
 }
 
 #[derive(Debug, Default, Serialize, JsonSchema)]
@@ -296,6 +321,17 @@ pub struct AvailabilityRow {
     /// in: not on order yet, and not in `projected`, but planned, so that
     /// planning does not suggest it again.
     pub planned: Decimal,
+    /// What the active forecast versions expect to be needed from today
+    /// (to `forecast_until`), less what sales orders consume of it. Absent
+    /// for a caller who may not read forecasts.
+    pub forecast_demand: Option<Decimal>,
+    /// What the active forecast versions expect to come in from today (to
+    /// `forecast_until`). Absent for a caller who may not read forecasts.
+    pub forecast_supply: Option<Decimal>,
+    /// Projected less the forecast demand plus the forecast supply: what is
+    /// left once every open order is done and the forecast comes true.
+    /// Absent for a caller who may not read forecasts.
+    pub projected_with_forecast: Option<Decimal>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -322,7 +358,10 @@ impl Command for Availability {
              their way (in_transit; goods in a transit warehouse count there, not where they \
              wait), and what is left once every open order is done (projected; below zero the \
              item falls short); and apart from that, what \
-             draft purchase and production orders would bring in (planned). Quantities are in \
+             draft purchase and production orders would bring in (planned). With the right to \
+             read forecasts, also what the active forecast versions expect from today (to \
+             forecast_until): demand less what sales orders consume of it, supply, and the \
+             projection with both (projected_with_forecast). Quantities are in \
              each item's unit. Takes the right to read stock entries, sales orders, purchase orders \
              and production orders of the company.",
         )
@@ -331,8 +370,19 @@ impl Command for Availability {
     }
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: AvailabilityInput) -> Result<AvailabilityOutput> {
-        let rows = availability(ctx, input.company_id, input.item_id, input.warehouse_id)
-            .await?
+        let mut rows =
+            availability(ctx, input.company_id, input.item_id, input.warehouse_id).await?;
+        if ctx.actor.can(mrp_run::FORECAST_READ, input.company_id) {
+            with_forecast(
+                ctx,
+                input.company_id,
+                &mut rows,
+                (input.item_id, input.warehouse_id),
+                input.forecast_until,
+            )
+            .await?;
+        }
+        let rows = rows
             .into_iter()
             .filter(|row| !input.short_only || row.projected < Decimal::ZERO)
             .collect();
@@ -341,6 +391,84 @@ impl Command for Availability {
             rows,
         })
     }
+}
+
+/// Add the active forecasts to availability rows: the forecast columns of
+/// every row, and a row for each item and warehouse only a forecast names.
+async fn with_forecast(
+    ctx: &mut Ctx<'_>,
+    company: Uuid,
+    rows: &mut Vec<AvailabilityRow>,
+    (only_item, only_warehouse): (Option<Uuid>, Option<Uuid>),
+    until: Option<NaiveDate>,
+) -> Result<()> {
+    let today = chrono::Utc::now().date_naive();
+    let totals = forecast::open_totals(
+        &mut *ctx.conn,
+        company,
+        today,
+        until,
+        (only_item, only_warehouse),
+    )
+    .await?;
+    let added: Vec<(Uuid, Uuid)> = totals
+        .keys()
+        .filter(|(item_id, warehouse_id)| {
+            !rows
+                .iter()
+                .any(|r| r.item_id == *item_id && r.warehouse_id == *warehouse_id)
+        })
+        .copied()
+        .collect();
+    // Their codes, all at once.
+    let item_ids: Vec<Uuid> = added.iter().map(|a| a.0).collect();
+    let warehouse_ids: Vec<Uuid> = added.iter().map(|a| a.1).collect();
+    let items: BTreeMap<Uuid, (String, String)> =
+        if added.is_empty() || !ctx.actor.can_any("item:read") {
+            BTreeMap::new()
+        } else {
+            sqlx::query_as::<_, (Uuid, String, String)>(
+                "SELECT id, code, name FROM item WHERE id = ANY($1)",
+            )
+            .bind(&item_ids)
+            .fetch_all(&mut *ctx.conn)
+            .await?
+            .into_iter()
+            .map(|(id, code, name)| (id, (code, name)))
+            .collect()
+        };
+    let warehouses: BTreeMap<Uuid, String> =
+        if added.is_empty() || !ctx.actor.can("warehouse:read", company) {
+            BTreeMap::new()
+        } else {
+            sqlx::query_as::<_, (Uuid, String)>("SELECT id, code FROM warehouse WHERE id = ANY($1)")
+                .bind(&warehouse_ids)
+                .fetch_all(&mut *ctx.conn)
+                .await?
+                .into_iter()
+                .collect()
+        };
+    for (item_id, warehouse_id) in added {
+        let item = items.get(&item_id);
+        rows.push(AvailabilityRow {
+            item_id,
+            item_code: item.map(|i| i.0.clone()),
+            item_name: item.map(|i| i.1.clone()),
+            warehouse_id,
+            warehouse_code: warehouses.get(&warehouse_id).cloned(),
+            ..AvailabilityRow::default()
+        });
+    }
+    for row in rows.iter_mut() {
+        let (demand, supply) = totals
+            .get(&(row.item_id, row.warehouse_id))
+            .copied()
+            .unwrap_or_default();
+        row.forecast_demand = Some(demand.normalize());
+        row.forecast_supply = Some(supply.normalize());
+        row.projected_with_forecast = Some((row.projected - demand + supply).normalize());
+    }
+    Ok(())
 }
 
 /// Every item and warehouse of `company` that has stock or open orders,

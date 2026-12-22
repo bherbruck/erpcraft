@@ -15,6 +15,8 @@ use erpcraft_kernel::{Decimal, JsonSchema, schemars};
 use serde::Serialize;
 use uuid::Uuid;
 
+use crate::forecast;
+
 /// An item at a warehouse: what is planned on its own.
 pub type Node = (Uuid, Uuid);
 
@@ -42,6 +44,8 @@ pub enum Peg {
     SalesOrder { document_id: Uuid, line_id: Uuid },
     /// A released production order's component.
     ProductionOrder { document_id: Uuid },
+    /// A demand forecast entry, what sales orders have not consumed of it.
+    Forecast { version_id: Uuid, entry_id: Uuid },
     /// What is kept on hand beyond every need.
     SafetyStock,
     /// A component of a planned order to make, by its place in the plan.
@@ -64,6 +68,9 @@ pub enum ReceiptKind {
     ProductionOrder,
     DraftPurchaseOrder,
     DraftProductionOrder,
+    /// A supply forecast entry: expected in, not ordered. The receipt's
+    /// `document_id` is the entry's id.
+    Forecast,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +100,10 @@ pub struct Input {
     pub params: BTreeMap<Node, Params>,
     /// Every active bill, by its id.
     pub bills: BTreeMap<Uuid, Bill>,
+    /// The entries of the active forecast versions at planned nodes.
+    pub forecasts: Vec<forecast::Line>,
+    /// What sales orders asked for, to consume the demand forecasts.
+    pub ordered: Vec<forecast::Ordered>,
 }
 
 /// One demand a planned order serves, and how much of it.
@@ -119,6 +130,9 @@ pub struct PlannedOrder {
     /// When it is to be in stock.
     pub due_date: NaiveDate,
     pub pegs: Vec<Pegged>,
+    /// It serves a demand forecast, directly or through the order it is a
+    /// component of: made or bought for what is expected, not ordered.
+    pub forecast_driven: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -140,10 +154,36 @@ pub struct Exception {
     pub qty: Decimal,
 }
 
+/// A forecast entry as the plan counted it.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+pub struct ForecastUse {
+    pub version_id: Uuid,
+    pub entry_id: Uuid,
+    pub item_id: Uuid,
+    pub warehouse_id: Uuid,
+    pub kind: forecast::Kind,
+    /// The first day of its period.
+    pub date: NaiveDate,
+    /// The last day of its period.
+    pub period_end: NaiveDate,
+    /// As forecast, in stock units.
+    pub qty: Decimal,
+    /// Of a demand entry, what sales orders consume.
+    pub consumed: Decimal,
+    /// What the plan counts: demand left once consumed, needed on the
+    /// period's first day (or the run's day, if that is later); supply in
+    /// full, in on the period's last day. Zero for a period wholly past.
+    pub net: Decimal,
+    /// The day it is counted on; none when nothing is.
+    pub planned_date: Option<NaiveDate>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct Plan {
     pub planned_orders: Vec<PlannedOrder>,
     pub exceptions: Vec<Exception>,
+    /// The forecast entries planned with, and what each came to.
+    pub forecasts: Vec<ForecastUse>,
     /// The lowest level each item is used at in any bill: 0 for what is
     /// made of others and in none, 1 for their components, and so on.
     pub levels: BTreeMap<Uuid, u32>,
@@ -201,6 +241,9 @@ struct Supply {
     /// The receipt it is, if it is one; else on hand or a planned order.
     receipt: Option<usize>,
     planned: Option<usize>,
+    /// It comes when it comes: a forecast. It meets only what is needed on
+    /// or after its date.
+    fixed: bool,
 }
 
 fn lot(short: Decimal, params: &Params) -> Decimal {
@@ -219,12 +262,58 @@ pub fn plan(input: &Input) -> Result<Plan, Vec<Uuid>> {
     nodes.sort_by_key(|n| (level_of(&n.0), *n));
 
     let mut demands: Vec<Demand> = input.demands.clone();
+    let mut receipts_all: Vec<Receipt> = input.receipts.clone();
     let mut out = Plan {
         levels: levels.clone(),
         ..Plan::default()
     };
+    // Forecasts: demand less what orders consume, from its first day;
+    // supply in on its last. A period wholly past counts for nothing.
+    let consumed = forecast::consume(&input.forecasts, &input.ordered);
+    for (line, used) in input.forecasts.iter().zip(consumed) {
+        let current = line.period_end >= input.as_of && input.params.contains_key(&line.node);
+        let (net, date) = match line.kind {
+            forecast::Kind::Demand => (line.qty - used, line.date.max(input.as_of)),
+            forecast::Kind::Supply => (line.qty, line.period_end),
+        };
+        let net = if current { net } else { Decimal::ZERO };
+        if net > Decimal::ZERO {
+            match line.kind {
+                forecast::Kind::Demand => demands.push(Demand {
+                    node: line.node,
+                    date,
+                    qty: net,
+                    peg: Peg::Forecast {
+                        version_id: line.version_id,
+                        entry_id: line.entry_id,
+                    },
+                }),
+                forecast::Kind::Supply => receipts_all.push(Receipt {
+                    node: line.node,
+                    date,
+                    qty: net,
+                    kind: ReceiptKind::Forecast,
+                    document_id: line.entry_id,
+                }),
+            }
+        }
+        out.forecasts.push(ForecastUse {
+            version_id: line.version_id,
+            entry_id: line.entry_id,
+            item_id: line.node.0,
+            warehouse_id: line.node.1,
+            kind: line.kind,
+            date: line.date,
+            period_end: line.period_end,
+            qty: line.qty.normalize(),
+            consumed: used,
+            net: net.normalize(),
+            planned_date: (net > Decimal::ZERO).then_some(date),
+        });
+    }
+    let receipts_all = receipts_all;
     // Per receipt: the earliest date anything needed it.
-    let mut needed: Vec<Option<NaiveDate>> = vec![None; input.receipts.len()];
+    let mut needed: Vec<Option<NaiveDate>> = vec![None; receipts_all.len()];
 
     for node in nodes {
         let params = &input.params[&node];
@@ -236,10 +325,10 @@ pub fn plan(input: &Input) -> Result<Plan, Vec<Uuid>> {
                 left: on_hand,
                 receipt: None,
                 planned: None,
+                fixed: false,
             });
         }
-        let mut receipts: Vec<(usize, &Receipt)> = input
-            .receipts
+        let mut receipts: Vec<(usize, &Receipt)> = receipts_all
             .iter()
             .enumerate()
             .filter(|(_, r)| r.node == node)
@@ -251,6 +340,7 @@ pub fn plan(input: &Input) -> Result<Plan, Vec<Uuid>> {
                 left: r.qty,
                 receipt: Some(*index),
                 planned: None,
+                fixed: r.kind == ReceiptKind::Forecast,
             });
             if r.date < input.as_of
                 && matches!(
@@ -291,7 +381,10 @@ pub fn plan(input: &Input) -> Result<Plan, Vec<Uuid>> {
             let mut short = demand.qty;
             // What exists or is planned already, earliest first.
             supplies.sort_by_key(|s| (s.date, s.receipt.is_none() && s.planned.is_none()));
-            for supply in supplies.iter_mut().filter(|s| s.left > Decimal::ZERO) {
+            for supply in supplies
+                .iter_mut()
+                .filter(|s| s.left > Decimal::ZERO && !(s.fixed && s.date > demand.date))
+            {
                 if short <= Decimal::ZERO {
                     break;
                 }
@@ -335,6 +428,7 @@ pub fn plan(input: &Input) -> Result<Plan, Vec<Uuid>> {
                     date: demand.date,
                     qty: short.normalize(),
                 }],
+                forecast_driven: false,
             });
             if release < input.as_of {
                 out.exceptions.push(Exception {
@@ -355,6 +449,7 @@ pub fn plan(input: &Input) -> Result<Plan, Vec<Uuid>> {
                     left: qty - short,
                     receipt: None,
                     planned: Some(index),
+                    fixed: false,
                 });
             }
             // What it takes, needed when it starts.
@@ -379,9 +474,10 @@ pub fn plan(input: &Input) -> Result<Plan, Vec<Uuid>> {
         }
     }
 
-    // Scheduled receipts against when they are needed.
-    for (index, r) in input.receipts.iter().enumerate() {
-        if !input.params.contains_key(&r.node) {
+    // Scheduled receipts against when they are needed. A forecast is not
+    // an order: nobody expedites, defers or cancels it.
+    for (index, r) in receipts_all.iter().enumerate() {
+        if !input.params.contains_key(&r.node) || r.kind == ReceiptKind::Forecast {
             continue;
         }
         let due = r.date.max(input.as_of);
@@ -404,6 +500,18 @@ pub fn plan(input: &Input) -> Result<Plan, Vec<Uuid>> {
                 qty: r.qty,
             });
         }
+    }
+    // Driven by a forecast: pegged to one, or to a planned order that is.
+    // A component's planned order comes after the order it serves.
+    for i in 0..out.planned_orders.len() {
+        let driven = out.planned_orders[i].pegs.iter().any(|p| match p.peg {
+            Peg::Forecast { .. } => true,
+            Peg::PlannedOrder { planned } => {
+                planned < i && out.planned_orders[planned].forecast_driven
+            }
+            _ => false,
+        });
+        out.planned_orders[i].forecast_driven = driven;
     }
     Ok(out)
 }
@@ -626,5 +734,83 @@ mod tests {
         assert_eq!(e(803).unwrap().kind, "defer");
         assert_eq!(e(803).unwrap().to_date, Some(day(20)));
         assert_eq!(e(804).unwrap().kind, "cancel");
+    }
+
+    #[test]
+    fn forecast_demand_left_after_orders_and_forecast_supply_are_planned() {
+        let mut input = input();
+        let line = |n: u128, kind: forecast::Kind, from: u32, to: u32, qty: &str| forecast::Line {
+            version_id: id(60),
+            entry_id: id(n),
+            node: (id(BIKE), id(WH)),
+            site: None,
+            date: day(from),
+            period_end: day(to),
+            qty: dec(qty),
+            kind,
+            back_days: 0,
+            forward_days: 0,
+        };
+        // 25 bikes forecast in the week of the 22nd; the sales order of 10
+        // on the 20th, within three days before it, consumes 10 of them. 6
+        // bikes expected in on the 22nd from elsewhere (supply). A forecast
+        // for a week past is nothing.
+        input.forecasts = vec![
+            forecast::Line {
+                forward_days: 3,
+                ..line(61, forecast::Kind::Demand, 22, 28, "25")
+            },
+            line(62, forecast::Kind::Supply, 22, 22, "6"),
+            line(63, forecast::Kind::Demand, 20, 20, "0"),
+        ];
+        input.forecasts.push(forecast::Line {
+            date: NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+            period_end: NaiveDate::from_ymd_opt(2026, 11, 7).unwrap(),
+            ..line(64, forecast::Kind::Demand, 1, 1, "99")
+        });
+        input.ordered = vec![forecast::Ordered {
+            node: (id(BIKE), id(WH)),
+            site: None,
+            date: day(20),
+            qty: dec("10"),
+        }];
+        let plan = plan(&input).unwrap();
+        let uses: Vec<(u128, Decimal, Decimal)> = plan
+            .forecasts
+            .iter()
+            .map(|f| (f.entry_id.as_u128(), f.consumed, f.net))
+            .collect();
+        assert_eq!(
+            uses,
+            vec![
+                (61, dec("10"), dec("15")),
+                (62, dec("0"), dec("6")),
+                (63, dec("0"), dec("0")),
+                (64, dec("0"), dec("0")),
+            ]
+        );
+        let bikes: Vec<&PlannedOrder> = plan
+            .planned_orders
+            .iter()
+            .filter(|p| p.item_id == id(BIKE))
+            .collect();
+        // The order's 10 on the 20th: the 6 coming in on the 22nd are too
+        // late for it, and no exception. The forecast's 15 on the 22nd: 6
+        // of them come in, 9 are made.
+        assert_eq!(bikes.len(), 2, "{bikes:?}");
+        assert_eq!((bikes[0].qty, bikes[0].due_date), (dec("10"), day(20)));
+        assert!(!bikes[0].forecast_driven);
+        assert_eq!((bikes[1].qty, bikes[1].due_date), (dec("9"), day(22)));
+        assert!(bikes[1].forecast_driven);
+        assert!(matches!(bikes[1].pegs[0].peg, Peg::Forecast { .. }));
+        // The frames and tubes for the forecast bikes are driven by it too.
+        let frames: Vec<&PlannedOrder> = plan
+            .planned_orders
+            .iter()
+            .filter(|p| p.item_id == id(FRAME))
+            .collect();
+        assert!(frames.iter().any(|p| p.forecast_driven));
+        assert!(frames.iter().any(|p| !p.forecast_driven));
+        assert!(plan.exceptions.is_empty(), "{:?}", plan.exceptions);
     }
 }

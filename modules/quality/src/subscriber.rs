@@ -4,9 +4,11 @@
 //!   inspections their items' plans call for are opened
 //!   (`inspection.open_for`), and what they inspect is held;
 //! - a signature task about an inspection was completed: the inspection
-//!   completes (`inspection.complete`).
+//!   completes (`inspection.complete`);
+//! - an inspection passed: what its results set of item properties is
+//!   recorded (`item_property.record`, see [`crate::properties`]).
 //!
-//! Both run as the user the company's quality settings name. While a
+//! All run as the user the company's quality settings name. While a
 //! company with plans names nobody, its receipts wait in the outbox (an
 //! error says why) and are taken up once someone is named; a signed
 //! inspection is then left for a person to complete.
@@ -31,6 +33,7 @@ fn bringing_in(topic: &str) -> Option<(&'static str, &'static [&'static str])> {
 }
 
 const TASK_COMPLETE: &str = "task.complete";
+const INSPECTION_COMPLETE: &str = "inspection.complete";
 
 #[async_trait]
 impl Subscriber for Inspector {
@@ -39,12 +42,18 @@ impl Subscriber for Inspector {
     }
 
     fn wants(&self, topic: &str) -> bool {
-        topic == TASK_COMPLETE || bringing_in(topic).is_some()
+        topic == TASK_COMPLETE || topic == INSPECTION_COMPLETE || bringing_in(topic).is_some()
     }
 
     async fn handle(&self, kernel: &Kernel, event: &Event) -> Result<()> {
         let output = &event.payload["output"];
         let uuid = |v: &serde_json::Value| v.as_str().and_then(|v| Uuid::parse_str(v).ok());
+        if event.topic == INSPECTION_COMPLETE {
+            return match uuid(&output["id"]) {
+                Some(inspection) => crate::properties::record_passed(kernel, inspection).await,
+                None => Ok(()),
+            };
+        }
         let Some(company) = erpcraft_kernel::events::company_of(&event.payload) else {
             return Ok(());
         };

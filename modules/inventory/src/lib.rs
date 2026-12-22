@@ -24,9 +24,12 @@ use uuid::Uuid;
 const STOCK_ADJUSTMENT: &str = "stock_adjustment";
 const STOCK_TRANSFER: &str = "stock_transfer";
 
+mod consumption;
 mod count;
 mod hu;
 mod transit;
+
+pub use consumption::CONSUMPTION_ACCOUNT;
 
 pub use transit::{InTransit, in_transit};
 
@@ -92,6 +95,11 @@ impl Module for InventoryModule {
                 name: "handling_units",
                 sql: include_str!("../migrations/0009_handling_units.sql"),
             },
+            Migration {
+                version: 10,
+                name: "consumption",
+                sql: include_str!("../migrations/0010_consumption.sql"),
+            },
         ]
     }
 
@@ -106,6 +114,7 @@ impl Module for InventoryModule {
             Arc::new(transit::TransferReceipt),
             Arc::new(count::StockCount),
             Arc::new(hu::HuMovement),
+            Arc::new(consumption::StockConsumption),
         ]
     }
 
@@ -144,6 +153,16 @@ impl Module for InventoryModule {
             command(hu::Pack),
             command(hu::Unpack),
             command(hu::Move),
+            command(consumption::PostConsumption),
+            command(Reverse {
+                doc_type: consumption::STOCK_CONSUMPTION,
+                label: "stock consumption",
+                name: "stock_consumption.reverse",
+                permission: "stock_consumption:reverse",
+                description: "Cancel a posted stock consumption by a second posting that takes back \
+                              exactly what the first recorded, in both ledgers: the goods return \
+                              to stock at the value they left at.",
+            }),
         ]
     }
 }

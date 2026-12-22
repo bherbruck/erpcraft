@@ -11,10 +11,18 @@ use erpcraft_kernel::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::forecast;
 use crate::mrp::{
-    self, Bill, Demand, Exception, Input, Node, Params, Peg, Plan, PlannedOrder, Receipt,
-    ReceiptKind, Source,
+    self, Bill, Demand, Exception, ForecastUse, Input, Node, Params, Peg, Plan, PlannedOrder,
+    Receipt, ReceiptKind, Source,
 };
+
+/// The right to read forecasts. The `planning.mrp` report plans with the
+/// active forecast versions for a caller who holds it, and without them
+/// for one who does not (its output says which). Orders drafted from the
+/// plan are planned with them whoever asks: what is drafted does not vary
+/// with the caller's rights, and shows no forecast.
+pub const FORECAST_READ: &str = "forecast_version:read";
 
 /// The rights a plan is read with: what availability takes, and the
 /// rules and bills.
@@ -63,15 +71,26 @@ pub struct Gathered {
 }
 
 /// The nodes MRP plans: those whose rule says `mrp`, and every component
-/// node their bills reach at the same warehouse.
-pub async fn gather(ctx: &mut Ctx<'_>, company: Uuid, as_of: NaiveDate) -> Result<Gathered> {
+/// node their bills reach at the same warehouse. With the active forecasts
+/// when `with_forecasts`.
+pub async fn gather(
+    ctx: &mut Ctx<'_>,
+    company: Uuid,
+    as_of: NaiveDate,
+    with_forecasts: bool,
+) -> Result<Gathered> {
     for right in RIGHTS {
         ctx.require(right, company)?;
     }
-    collect(ctx, company, as_of).await
+    collect(ctx, company, as_of, with_forecasts).await
 }
 
-async fn collect(ctx: &mut Ctx<'_>, company: Uuid, as_of: NaiveDate) -> Result<Gathered> {
+async fn collect(
+    ctx: &mut Ctx<'_>,
+    company: Uuid,
+    as_of: NaiveDate,
+    with_forecasts: bool,
+) -> Result<Gathered> {
     let conn = &mut *ctx.conn;
     let rules: Vec<RuleRow> = sqlx::query_as(
         "SELECT item_id, warehouse_id, method, multiple, vendor_id, procure, safety_stock,
@@ -200,7 +219,7 @@ async fn collect(ctx: &mut Ctx<'_>, company: Uuid, as_of: NaiveDate) -> Result<G
     .await?;
     let sales: Vec<(Uuid, Uuid, Uuid, Uuid, NaiveDate, Decimal)> = sqlx::query_as(
         "SELECT l.document_id, l.id, l.item_id, l.warehouse_id,
-                COALESCE(o.requested_date, d.doc_date),
+                COALESCE(l.requested_date, o.requested_date, d.doc_date),
                 GREATEST(l.qty - COALESCE(p.qty_delivered - p.qty_returned, 0), 0) * l.factor
          FROM sales_order_line l
          JOIN sales_order o ON o.document_id = l.document_id
@@ -266,6 +285,12 @@ async fn collect(ctx: &mut Ctx<'_>, company: Uuid, as_of: NaiveDate) -> Result<G
     .fetch_all(&mut *conn)
     .await?;
 
+    let (forecasts, ordered) = if with_forecasts && !items.is_empty() {
+        forecast::active(&mut *conn, company, Some(items.as_slice()), None).await?
+    } else {
+        (vec![], vec![])
+    };
+
     let planned = |item: Uuid, warehouse: Uuid| params.contains_key(&(item, warehouse));
     let mut input = Input {
         as_of,
@@ -276,6 +301,13 @@ async fn collect(ctx: &mut Ctx<'_>, company: Uuid, as_of: NaiveDate) -> Result<G
             .collect(),
         params: params.clone(),
         bills,
+        forecasts: forecasts
+            .into_iter()
+            .filter(|l| planned(l.node.0, l.node.1))
+            .collect(),
+        // Every order of the items: one at an unplanned warehouse still
+        // consumes an entry of its site.
+        ordered,
         ..Input::default()
     };
     for (document_id, line_id, item, warehouse, date, qty) in sales {
@@ -332,9 +364,15 @@ async fn collect(ctx: &mut Ctx<'_>, company: Uuid, as_of: NaiveDate) -> Result<G
     Ok(Gathered { input, bills_of })
 }
 
-/// The plan for a company on a day.
-pub async fn run(ctx: &mut Ctx<'_>, company: Uuid, as_of: NaiveDate) -> Result<Plan> {
-    let gathered = gather(ctx, company, as_of).await?;
+/// The plan for a company on a day, with the active forecasts when
+/// `with_forecasts`.
+pub async fn run(
+    ctx: &mut Ctx<'_>,
+    company: Uuid,
+    as_of: NaiveDate,
+    with_forecasts: bool,
+) -> Result<Plan> {
+    let gathered = gather(ctx, company, as_of, with_forecasts).await?;
     mrp::plan(&gathered.input).map_err(|cycle| {
         Error::validation(format!(
             "the bills of materials lead back to themselves through {} item(s): a product is \
@@ -356,7 +394,7 @@ pub async fn nodes(ctx: &mut Ctx<'_>, company: Uuid) -> Result<BTreeSet<Node>> {
         return Ok(BTreeSet::new());
     }
     // Which nodes, not what they need: no right beyond the caller's own.
-    let gathered = collect(ctx, company, Utc::now().date_naive()).await?;
+    let gathered = collect(ctx, company, Utc::now().date_naive(), false).await?;
     Ok(gathered.input.params.keys().copied().collect())
 }
 
@@ -391,11 +429,24 @@ pub struct ExceptionOut {
 }
 
 #[derive(Serialize, JsonSchema)]
+pub struct ForecastOut {
+    #[serde(flatten)]
+    pub forecast: ForecastUse,
+    pub item_code: Option<String>,
+}
+
+#[derive(Serialize, JsonSchema)]
 pub struct MrpOutput {
     pub company_id: Uuid,
     pub as_of: NaiveDate,
     pub planned_orders: Vec<PlannedOut>,
     pub exceptions: Vec<ExceptionOut>,
+    /// Whether the active forecast versions were planned with: only for a
+    /// caller who may read forecasts.
+    pub forecast_included: bool,
+    /// The forecast entries planned with: what was forecast, what sales
+    /// orders consume of a demand entry, and what the plan counts.
+    pub forecasts: Vec<ForecastOut>,
     /// Each item's low-level code.
     pub levels: BTreeMap<Uuid, u32>,
 }
@@ -418,8 +469,13 @@ impl Command for Mrp {
              in (open and draft purchase and production orders, at their expected and due \
              dates), with safety stock, minimum order quantities and lead times; and the \
              exceptions: an order to expedite or defer (to what date), to cancel, past due, \
-             or a planned order whose release date has passed. Takes the rights to read \
-             stock, sales, purchase and production orders and reorder rules.",
+             or a planned order whose release date has passed. With the right to read \
+             forecasts, the active forecast versions count too: demand entries less what sales \
+             orders consume of them (within each version's consumption window), as demand \
+             pegged `forecast`, and supply entries as receipts expected; planned orders that \
+             serve a forecast say so (forecast_driven), and `forecasts` lists each entry with \
+             what was consumed and what was counted. Takes the rights to read stock, sales, \
+             purchase and production orders and reorder rules.",
         )
         .report("Material requirements")
         .label("Material requirements")
@@ -428,12 +484,14 @@ impl Command for Mrp {
 
     async fn run(&self, ctx: &mut Ctx<'_>, input: MrpInput) -> Result<MrpOutput> {
         let as_of = input.as_of.unwrap_or_else(|| Utc::now().date_naive());
-        let plan = run(ctx, input.company_id, as_of).await?;
+        let forecast_included = ctx.actor.can(FORECAST_READ, input.company_id);
+        let plan = run(ctx, input.company_id, as_of, forecast_included).await?;
         let item_ids: Vec<Uuid> = plan
             .planned_orders
             .iter()
             .map(|p| p.item_id)
             .chain(plan.exceptions.iter().map(|e| e.item_id))
+            .chain(plan.forecasts.iter().map(|f| f.item_id))
             .collect();
         let codes: BTreeMap<Uuid, String> = if ctx.actor.can_any("item:read") {
             sqlx::query_as::<_, (Uuid, String)>("SELECT id, code FROM item WHERE id = ANY($1)")
@@ -497,12 +555,24 @@ impl Command for Mrp {
                     exception,
                 })
                 .collect(),
+            forecast_included,
+            forecasts: plan
+                .forecasts
+                .into_iter()
+                .filter(|f| wanted(&f.item_id))
+                .map(|forecast| ForecastOut {
+                    item_code: codes.get(&forecast.item_id).cloned(),
+                    forecast,
+                })
+                .collect(),
             levels: plan.levels,
         })
     }
 }
 
-/// The planned orders of one source (`buy` or `make`) to release by a day.
+/// The planned orders of one source (`buy` or `make`) to release by a day,
+/// planned with the active forecasts whatever the caller may read: the
+/// orders drafted from them are the same for everyone who drafts.
 pub async fn to_release(
     ctx: &mut Ctx<'_>,
     company: Uuid,
@@ -519,10 +589,19 @@ pub async fn to_release(
     if !any_mrp {
         return Ok(vec![]);
     }
-    Ok(run(ctx, company, as_of)
+    // What serves which forecast stays with those who may read forecasts.
+    let reveal = ctx.actor.can(FORECAST_READ, company);
+    Ok(run(ctx, company, as_of, true)
         .await?
         .planned_orders
         .into_iter()
         .filter(|p| p.source == source && p.release_date <= release_by)
+        .map(|mut p| {
+            if !reveal {
+                p.pegs.retain(|g| !matches!(g.peg, Peg::Forecast { .. }));
+                p.forecast_driven = false;
+            }
+            p
+        })
         .collect())
 }

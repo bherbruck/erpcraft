@@ -37,6 +37,7 @@ mod report_views;
 mod amend;
 mod credit;
 mod policy;
+mod quality;
 mod returns;
 
 const PURCHASE_ORDER: &str = "purchase_order";
@@ -150,6 +151,21 @@ impl Module for PurchasingModule {
                 name: "report_views",
                 sql: include_str!("../migrations/0018_report_views.sql"),
             },
+            Migration {
+                version: 19,
+                name: "discount_schedules",
+                sql: include_str!("../migrations/0019_discount_schedules.sql"),
+            },
+            Migration {
+                version: 20,
+                name: "receipt_quality",
+                sql: include_str!("../migrations/0020_receipt_quality.sql"),
+            },
+            Migration {
+                version: 21,
+                name: "invoice_due_date",
+                sql: include_str!("../migrations/0021_invoice_due_date.sql"),
+            },
         ]
     }
 
@@ -192,6 +208,9 @@ impl Module for PurchasingModule {
                 .field(created())
                 .company_field("company_id"),
         ]
+        .into_iter()
+        .chain(quality::entities())
+        .collect()
     }
 
     fn doc_types(&self) -> Vec<Arc<dyn DocumentHandler>> {
@@ -208,6 +227,7 @@ impl Module for PurchasingModule {
     fn policies(&self) -> Vec<erpcraft_kernel::PolicyPoint> {
         let mut points = policy::points();
         points.push(amend::point());
+        points.extend(quality::points());
         points
     }
 
@@ -268,6 +288,7 @@ impl Module for PurchasingModule {
             command(credit::PostCredit),
             command(credit::ReverseCredit),
             command(amend::Amend),
+            command(quality::Evaluate),
         ]
     }
 
@@ -1400,17 +1421,48 @@ impl Command for Follow {
                 .map(|l| json!({ "order_line_id": l.id, "qty": l.qty - l.qty_received }))
                 .collect()
         } else {
-            lines
-                .iter()
-                .filter(|l| l.qty_invoiced < l.qty_received)
-                .map(|l| {
-                    json!({
-                        "order_line_id": l.id,
-                        "qty": l.qty_received - l.qty_invoiced,
-                        "unit_price": l.unit_price,
-                    })
-                })
-                .collect()
+            let currency: String = sqlx::query_scalar(
+                "SELECT COALESCE(o.currency, c.base_currency) FROM purchase_order o
+                 JOIN company c ON c.id = $2 WHERE o.document_id = $1",
+            )
+            .bind(order.id)
+            .bind(order.company_id)
+            .fetch_one(&mut *ctx.conn)
+            .await?;
+            let decimals = erpcraft_gl::currency_decimals(&mut *ctx.conn, &currency).await?;
+            let mut rows = vec![];
+            for l in lines.iter().filter(|l| l.qty_invoiced < l.qty_received) {
+                let open = l.qty_received - l.qty_invoiced;
+                let mut row = json!({
+                    "order_line_id": l.id,
+                    "qty": open,
+                    "unit_price": l.unit_price,
+                });
+                // Quality adjustments of the goods received: a discount
+                // on a line without discounts of its own is taken off as
+                // an amount, to the cent; otherwise the price moves by
+                // the adjustment per unit.
+                let adjust = quality::open_amount(
+                    &mut *ctx.conn,
+                    l.id,
+                    l.qty_invoiced,
+                    open,
+                    decimals,
+                )
+                .await?;
+                if !adjust.is_zero() {
+                    let plain = l.discount_percent.is_none() && l.discount_amount.is_none();
+                    let gross = round_money(open * l.unit_price, decimals);
+                    if plain && adjust.is_sign_negative() && -adjust <= gross {
+                        row["discount_amount"] = json!(-adjust);
+                    } else {
+                        row["unit_price"] =
+                            json!((l.unit_price + adjust / open).round_dp(6).max(Decimal::ZERO));
+                    }
+                }
+                rows.push(row);
+            }
+            rows
         };
         if rows.is_empty() {
             return Err(Error::validation(if self.doc_type == PURCHASE_RECEIPT {
@@ -1446,6 +1498,10 @@ struct ReceiptBody {
     fx_rate: Option<Decimal>,
     #[serde(default)]
     lines: Vec<ReceiptLineInput>,
+    /// Worked out from the lines' measures; what is sent is ignored.
+    #[serde(default)]
+    #[allow(dead_code)]
+    adjustments: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1461,6 +1517,14 @@ struct ReceiptLineInput {
     cost_object_id: Option<Uuid>,
     /// The handling unit the goods are received into.
     hu_id: Option<Uuid>,
+    /// The quantity measured (weighed) before shrink. With it, or with
+    /// measures, `qty` is worked out: see `crate::quality`.
+    measured_qty: Option<Decimal>,
+    /// The attributes measured, by key: `{"moisture": 15.4}`.
+    measures: Option<BTreeMap<String, Decimal>>,
+    /// The agreement (a contract) the goods are delivered on, by its reference (number or id): picks
+    /// the discount schedules made for it.
+    agreement_ref: Option<String>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -1471,6 +1535,9 @@ struct ReceiptLine {
     qty: Decimal,
     value: Option<Decimal>,
     cost_object_id: Option<Uuid>,
+    measured_qty: Option<Decimal>,
+    measures: Option<sqlx::types::Json<BTreeMap<String, Decimal>>>,
+    agreement_ref: Option<String>,
 }
 
 /// The cost object goods of an order line were received for: that of its
@@ -1506,7 +1573,9 @@ pub(crate) fn for_cost_object(line: GlLine, value: Option<Uuid>) -> GlLine {
 
 async fn receipt_lines(conn: &mut PgConnection, document_id: Uuid) -> Result<Vec<ReceiptLine>> {
     let lines = sqlx::query_as(
-        "SELECT id, line_no, order_line_id, qty, value, cost_object_id FROM purchase_receipt_line
+        "SELECT id, line_no, order_line_id, qty, value, cost_object_id, measured_qty, measures,
+                agreement_ref
+         FROM purchase_receipt_line
          WHERE document_id = $1 ORDER BY line_no",
     )
     .bind(document_id)
@@ -1830,6 +1899,60 @@ impl DocumentHandler for PurchaseReceipt {
                     lots::field(),
                     erpcraft_gl::cost_object_field(),
                     erpcraft_stock::hu::field(),
+                    FieldMeta::new("measured_qty", "Quantity measured", FieldType::Decimal)
+                        .quantity()
+                        .help(
+                            "What was measured (weighed) before shrink. With it, or with \
+                             measures, the quantity received is worked out from the discount \
+                             schedules: what is paid for and booked to stock.",
+                        ),
+                    FieldMeta::new("measures", "Measures", FieldType::Json).help(
+                        "The attributes measured, by key, as numbers: {\"moisture\": 15.4}. \
+                         They pick the discount schedules' steps.",
+                    ),
+                    FieldMeta::new("agreement_ref", "Agreement", FieldType::Text).help(
+                        "The agreement (a contract) the goods are delivered on, by its reference (number or id): picks \
+                         the discount schedules made for it.",
+                    ),
+                ],
+            },
+            CollectionMeta {
+                name: "adjustments".into(),
+                label: "Quality adjustments".into(),
+                fields: vec![
+                    FieldMeta::line_id(),
+                    FieldMeta::line_no(),
+                    FieldMeta::new("receipt_line_no", "Line", FieldType::Int).readonly(),
+                    FieldMeta::new(
+                        "kind",
+                        "Kind",
+                        FieldType::options(&["schedule", "handling"]),
+                    )
+                    .readonly(),
+                    FieldMeta::new(
+                        "schedule_id",
+                        "Schedule",
+                        FieldType::link("discount_schedule"),
+                    )
+                    .readonly(),
+                    FieldMeta::new("attribute", "Attribute", FieldType::Text).readonly(),
+                    FieldMeta::new("measured", "Measured", FieldType::Decimal)
+                        .rate(6)
+                        .readonly(),
+                    FieldMeta::new("shrink_percent", "Shrink %", FieldType::Decimal)
+                        .percent(4)
+                        .readonly(),
+                    FieldMeta::new("shrink_qty", "Shrink", FieldType::Decimal)
+                        .quantity()
+                        .readonly(),
+                    FieldMeta::new("price_adjustment", "Price adjustment", FieldType::Decimal)
+                        .unit_price()
+                        .readonly(),
+                    FieldMeta::new("amount", "Amount", FieldType::Decimal)
+                        .money()
+                        .readonly()
+                        .help("Part of what the goods are received for, in the order's currency."),
+                    FieldMeta::new("charge_id", "Charge", FieldType::link("charge")).readonly(),
                 ],
             }],
             states: states(StateMeta::editable("draft", "Draft")),
@@ -1858,7 +1981,7 @@ impl DocumentHandler for PurchaseReceipt {
     }
 
     async fn save_body(&self, ctx: &mut Ctx<'_>, doc: &Document, body: &Value) -> Result<()> {
-        let body: ReceiptBody =
+        let mut body: ReceiptBody =
             erpcraft_kernel::input::parse(body.clone(), "purchase receipt body")?;
         for (index, line) in body.lines.iter().enumerate() {
             if line.qty <= Decimal::ZERO {
@@ -1882,6 +2005,7 @@ impl DocumentHandler for PurchaseReceipt {
         state_rate(ctx, "purchase_receipt", doc, body.fx_rate).await?;
         let ids: Vec<Uuid> = body.lines.iter().map(|l| l.order_line_id).collect();
         check_order_lines(ctx, body.purchase_order_id, &ids).await?;
+        let measured = measure_lines(ctx, doc, &mut body).await?;
         for (index, line) in body.lines.iter().enumerate() {
             if let Some(refusal) = erpcraft_gl::cost_object_refusal(
                 &mut *ctx.conn,
@@ -1906,6 +2030,10 @@ impl DocumentHandler for PurchaseReceipt {
             body.lines.iter().map(|l| l.id),
         )
         .await?;
+        sqlx::query("DELETE FROM purchase_receipt_adjustment WHERE document_id = $1")
+            .bind(doc.id)
+            .execute(&mut *ctx.conn)
+            .await?;
         sqlx::query("DELETE FROM purchase_receipt_line WHERE document_id = $1")
             .bind(doc.id)
             .execute(&mut *ctx.conn)
@@ -1938,6 +2066,39 @@ impl DocumentHandler for PurchaseReceipt {
             )
             .execute(&mut *ctx.conn)
             .await?;
+        }
+        // What was measured, and what the schedules made of it.
+        for (index, ((line, id), evaluated)) in
+            body.lines.iter().zip(&line_ids).zip(&measured).enumerate()
+        {
+            if line.agreement_ref.is_some() || evaluated.is_some() {
+                sqlx::query(
+                    "UPDATE purchase_receipt_line SET measured_qty = $2, measures = $3,
+                        agreement_ref = $4
+                     WHERE id = $1",
+                )
+                .bind(id)
+                .bind(evaluated.as_ref().map(|e| e.measured_qty))
+                .bind(
+                    line.measures
+                        .as_ref()
+                        .filter(|m| !m.is_empty())
+                        .map(sqlx::types::Json),
+                )
+                .bind(&line.agreement_ref)
+                .execute(&mut *ctx.conn)
+                .await?;
+            }
+            if let Some(evaluated) = evaluated {
+                quality::save(
+                    &mut *ctx.conn,
+                    doc.id,
+                    *id,
+                    index as i32 + 1,
+                    &evaluated.adjustments,
+                )
+                .await?;
+            }
         }
         let named: Vec<(Uuid, &[LineLot])> = line_ids
             .iter()
@@ -2002,8 +2163,85 @@ impl DocumentHandler for PurchaseReceipt {
         });
         lots::attach(conn, doc.id, &mut body, "lines").await?;
         erpcraft_stock::hu::attach(conn, doc.id, &mut body, "lines", false).await?;
+        quality::attach(conn, doc.id, &mut body).await?;
         Ok(body)
     }
+}
+
+/// Work out the lines of a receipt that carry what was measured: each
+/// one's quantity becomes what the discount schedules (and the company's
+/// handling shrink) leave of the quantity measured. Gives, line by line,
+/// what was worked out; `None` for a line that measured nothing.
+async fn measure_lines(
+    ctx: &mut Ctx<'_>,
+    doc: &Document,
+    body: &mut ReceiptBody,
+) -> Result<Vec<Option<quality::Evaluated>>> {
+    let mut out = Vec::with_capacity(body.lines.len());
+    if !body
+        .lines
+        .iter()
+        .any(|l| l.measured_qty.is_some() || l.measures.as_ref().is_some_and(|m| !m.is_empty()))
+    {
+        out.resize(body.lines.len(), None);
+        return Ok(out);
+    }
+    let ordered: BTreeMap<Uuid, OrderLine> = order_lines(&mut *ctx.conn, body.purchase_order_id)
+        .await?
+        .into_iter()
+        .map(|l| (l.id, l))
+        .collect();
+    let (vendor, vendor_code): (Uuid, String) = sqlx::query_as(
+        "SELECT v.id, v.code FROM purchase_order o JOIN vendor v ON v.id = o.vendor_id
+         WHERE o.document_id = $1",
+    )
+    .bind(body.purchase_order_id)
+    .fetch_one(&mut *ctx.conn)
+    .await?;
+    let (currency, _) = currency_of(&mut *ctx.conn, "purchase_receipt", doc).await?;
+    let decimals = erpcraft_gl::currency_decimals(&mut *ctx.conn, &currency).await?;
+    let handling = ctx.policy(quality::HANDLING_SHRINK, doc.company_id).await?;
+    for (index, line) in body.lines.iter_mut().enumerate() {
+        let measures = line.measures.clone().unwrap_or_default();
+        if line.measured_qty.is_none() && measures.is_empty() {
+            out.push(None);
+            continue;
+        }
+        let item = ordered.get(&line.order_line_id).and_then(|l| l.item_id);
+        let item_code: String = match item {
+            Some(item) => sqlx::query_scalar("SELECT code FROM item WHERE id = $1")
+                .bind(item)
+                .fetch_one(&mut *ctx.conn)
+                .await?,
+            None => String::new(),
+        };
+        let measured_qty = line.measured_qty.unwrap_or(line.qty);
+        let percent = handling
+            .value(json!({
+                "vendor_code": vendor_code,
+                "item_code": item_code,
+                "measured_qty": measured_qty.normalize().to_string(),
+            }))?
+            .decimal()?;
+        let evaluated = quality::work_out(
+            &mut *ctx.conn,
+            &quality::For {
+                company_id: doc.company_id,
+                item_id: item,
+                vendor_id: Some(vendor),
+                agreement_ref: line.agreement_ref.clone(),
+            },
+            measured_qty,
+            &measures,
+            percent,
+            decimals,
+        )
+        .await
+        .map_err(|e| e.with_line("lines", index + 1))?;
+        line.qty = evaluated.qty;
+        out.push(Some(evaluated));
+    }
+    Ok(out)
 }
 
 struct PostReceipt;
@@ -2088,6 +2326,8 @@ impl Command for PostReceipt {
         .await?;
         let named = lots::of_document(&mut *ctx.conn, doc.id).await?;
         let hus = erpcraft_stock::hu::of_document(&mut *ctx.conn, doc.id).await?;
+        // Quality adjustments, in the order's currency, by line.
+        let adjusted = quality::amounts(&mut *ctx.conn, doc.id).await?;
         let mut movements = vec![];
         // The inventory account of each line, by what is received where.
         let mut inventory = vec![];
@@ -2175,6 +2415,31 @@ impl Command for PostReceipt {
                 Cost::Total(round_money(line.qty * ordered.unit_price, base_decimals))
             } else {
                 Cost::Unit(ordered.unit_price)
+            };
+            // Quality premiums and discounts are part of what the goods
+            // are received for.
+            let cost = match adjusted.get(&line.id).copied().unwrap_or_default() {
+                adjust if adjust.is_zero() => cost,
+                adjust => {
+                    let adjust = if foreign {
+                        value_of(adjust, rate, base_decimals)
+                    } else {
+                        adjust
+                    };
+                    let total = match cost {
+                        Cost::Total(total) => total,
+                        Cost::Unit(price) => round_money(line.qty * price, base_decimals),
+                    } + adjust;
+                    if total.is_sign_negative() {
+                        return Err(Error::line(
+                            "lines",
+                            line.line_no as usize,
+                            Some("measures"),
+                            "the quality discounts come to more than the goods are worth",
+                        ));
+                    }
+                    Cost::Total(total)
+                }
             };
             let stock_qty = ordered.in_stock_units(line.qty, line.line_no)?;
             let lots = lots::resolve(
@@ -2421,6 +2686,9 @@ struct InvoiceBody {
     fx_rate: Option<Decimal>,
     /// The order's terms when omitted.
     payment_terms_id: Option<Uuid>,
+    /// A deferred payment: the day the invoice is due, whatever its terms
+    /// say. Its terms decide when omitted.
+    due_date: Option<NaiveDate>,
     /// One of the vendor's addresses; the order's, else the vendor's
     /// default billing address, when omitted.
     billing_address_id: Option<Uuid>,
@@ -2521,6 +2789,11 @@ impl DocumentHandler for VendorInvoice {
                 terms_field(
                     "The order's terms when left out. They set when the invoice is due and the \
                      discount for paying it early.",
+                ),
+                FieldMeta::new("due_date", "Due date", FieldType::Date).help(
+                    "A deferred payment agreed with the vendor: the invoice is due this day, \
+                     whatever its terms say, with no discount for paying early. Its terms \
+                     decide when left out.",
                 ),
                 vendor_address_field(),
             ],
@@ -2692,7 +2965,7 @@ impl DocumentHandler for VendorInvoice {
         }
         // The order's terms and address unless the invoice names others.
         sqlx::query(
-            "UPDATE vendor_invoice i SET vendor_reference = $2,
+            "UPDATE vendor_invoice i SET vendor_reference = $2, due_date = $5,
                 payment_terms_id = COALESCE($3, (SELECT o.payment_terms_id FROM purchase_order o
                                                  WHERE o.document_id = i.purchase_order_id),
                                             (SELECT v.payment_terms_id FROM vendor v
@@ -2706,6 +2979,7 @@ impl DocumentHandler for VendorInvoice {
         .bind(reference)
         .bind(body.payment_terms_id)
         .bind(body.billing_address_id)
+        .bind(body.due_date)
         .execute(&mut *ctx.conn)
         .await?;
         let ids: Vec<Uuid> = body.lines.iter().filter_map(|l| l.order_line_id).collect();
@@ -2960,15 +3234,16 @@ impl DocumentHandler for VendorInvoice {
 
     async fn load_body(&self, conn: &mut PgConnection, doc: &Document) -> Result<Value> {
         #[allow(clippy::type_complexity)]
-        let (order, vendor, reference, terms, billing): (
+        let (order, vendor, reference, terms, billing, due_date): (
             Option<Uuid>,
             Option<Uuid>,
             Option<String>,
             Option<Uuid>,
             Option<Uuid>,
+            Option<NaiveDate>,
         ) = sqlx::query_as(
             "SELECT purchase_order_id, vendor_id, vendor_reference, payment_terms_id,
-                    billing_address_id
+                    billing_address_id, due_date
              FROM vendor_invoice WHERE document_id = $1",
         )
         .bind(doc.id)
@@ -2980,6 +3255,7 @@ impl DocumentHandler for VendorInvoice {
             "vendor_id": vendor,
             "vendor_reference": reference,
             "payment_terms_id": terms,
+            "due_date": due_date,
             "billing_address_id": billing,
             "currency": currency,
             "fx_rate": fx_rate,
@@ -3598,8 +3874,9 @@ impl Command for PostInvoice {
             .await?;
         }
         if !owed.is_zero() {
-            let (party_id, terms): (Uuid, Option<Uuid>) = sqlx::query_as(
-                "SELECT COALESCE(i.vendor_id, o.vendor_id), i.payment_terms_id
+            let (party_id, terms, due_date): (Uuid, Option<Uuid>, Option<NaiveDate>) =
+                sqlx::query_as(
+                "SELECT COALESCE(i.vendor_id, o.vendor_id), i.payment_terms_id, i.due_date
                  FROM vendor_invoice i
                  LEFT JOIN purchase_order o ON o.document_id = i.purchase_order_id
                  WHERE i.document_id = $1",
@@ -3616,9 +3893,10 @@ impl Command for PostInvoice {
                     party_id,
                     account_id: accounts.payable_account_id,
                     amount: owed_value,
-                    // Without terms, due on its date.
-                    due_date: Some(posting.posting_date),
-                    terms,
+                    // A deferred payment's own date, whatever the terms;
+                    // without terms, due on its date.
+                    due_date: Some(due_date.unwrap_or(posting.posting_date)),
+                    terms: if due_date.is_some() { None } else { terms },
                     foreign: conversion.as_ref().map(|c| (c.currency.clone(), owed)),
                 },
             )

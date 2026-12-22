@@ -59,6 +59,12 @@ pub fn modules(pool: PgPool) -> KernelBuilder {
         .module(erpcraft_warehouse::WarehouseModule)
         .module(erpcraft_quality::QualityModule)
         .module(erpcraft_shipping::ShippingModule)
+        .module(erpcraft_formulation::FormulationModule)
+        .module(erpcraft_weighing::WeighingModule)
+        // After weighing, whose scale tickets it applies when present.
+        .module(erpcraft_commodity_contracts::CommodityContractsModule)
+        // After commodity contracts, whose unpriced exposure it nets.
+        .module(erpcraft_hedging::HedgingModule)
 }
 
 /// The kernel with every in-tree module.

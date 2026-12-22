@@ -768,8 +768,9 @@ async fn a_production_order_follows_its_workflow() {
         0
     );
 
-    // A bill without components cannot be released. A company that has not
-    // said which account carries its stock can plan, but not complete.
+    // A bill without components is a collect step and can be released
+    // (production_batches.rs). A company that has not said which account
+    // carries its stock can plan, but not complete.
     let empty = t
         .create(
             "bom",
@@ -778,8 +779,8 @@ async fn a_production_order_follows_its_workflow() {
         .await;
     let (_, draft) = p.draft_with(&t, &empty, "1").await;
     let (status, body) = step(&t, "release", &draft).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(message(&body), "bill of materials CAKE-2 has no components");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["body"]["components"].as_array().unwrap().len(), 0);
     let (status, draft) = t
         .post(
             &t.admin,
